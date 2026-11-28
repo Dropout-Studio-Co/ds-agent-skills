@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # tests/ui-routing-smoke.sh - fakes-only UI gate, implementer and premerge routing tests; temp HOME, no model, no network.
-set -uo pipefail
-ROOT=$(cd "$(dirname "$0")/.." && pwd -P); GATE=$ROOT/scripts/gate.sh
+set -uo pipefail; ROOT=$(cd "$(dirname "$0")/.." && pwd -P); GATE=$ROOT/scripts/gate.sh
 rt() { python3 -I "$ROOT/scripts/routing_lib.py" "$@"; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/ui-smoke.XXXXXX"); T=$(cd "$T" && pwd -P); FAILED=0
 export T HOME="$T/home" PATH="$T/bin:$PATH"; mkdir -p "$HOME" "$T/bin"; trap 'rm -rf "$T"' EXIT
@@ -195,5 +194,4 @@ pmc "premerge rejects non-boolean ui" 1 "$PM" medium "$ROOT/routing.json" "$P1RO
 pmc "premerge rejects non-UI Opus plan" 1 "$PM" medium "$ROOT/routing.json" "$P1ROUTE" absent "$OP_EFF" medium "$R3ROUTE" absent "$RV_M" -
 pmc "premerge rejects non-UI Opus review" 1 "$PM" medium "$ROOT/routing.json" "$P3ROUTE" absent "$NEON_M" medium "$P1ROUTE" false "$RV_M" -
 pm_ev "pm-opus-dk" medium "$ROOT/routing.json" "$P1ROUTE" true "$OP_EFF" medium "$P1ROUTE" true "$RV_M" -; python3 -c 'import json,sys; p=sys.argv[1]; dk=sys.argv[2]; r=[json.loads(l) for l in open(p)]; [x.update(driver_kind=dk) for x in r if x.get("route")=="opus"]; open(p,"w").write("".join(json.dumps(x)+"\n" for x in r))' "$T/pm-opus-dk/gates.log" "$P3DK"; pmrun "pm-opus-dk" "$PM"; chk "premerge rejects Opus on Neon's driver_kind" bash -c "[ $PRC = 1 ] && grep -q 'provenance' '$T/pout'"
-printf '\n%s\n' "$([ $FAILED = 0 ] && echo 'UI ROUTING TESTS PASSED' || echo 'UI ROUTING TESTS FAILED')"
-exit $FAILED
+printf '\n%s\n' "$([ $FAILED = 0 ] && echo 'UI ROUTING TESTS PASSED' || echo 'UI ROUTING TESTS FAILED')"; exit $FAILED
