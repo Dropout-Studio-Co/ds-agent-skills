@@ -59,8 +59,10 @@ def load(skill_dir=None):
             if "model" not in route or "option_key" not in route or model is not None or option is not None: raise ValueError("route %s is half-configured: model and option_key must both be null (catalog-pending)" % key)
         else: ident(model, "route %s model" % key); ident(option, "route %s option_key" % key)
         if "accounts" in route: raise ValueError("route %s must use driver_kind, never legacy accounts" % key)
-        ident(route.get("driver_kind"), "route %s driver_kind" % key)
-        if "max_cost_usd" in route and (isinstance(route["max_cost_usd"], bool) or not isinstance(route["max_cost_usd"], (int, float)) or not math.isfinite(route["max_cost_usd"]) or route["max_cost_usd"] < 0): raise ValueError("route %s max_cost_usd must be a non-negative number" % key)
+        ident(route.get("driver_kind"), "route %s driver_kind" % key); suffix = route.get("executed_model_suffix")
+        if suffix is not None and suffix != "-{effort}": raise ValueError("route %s executed_model_suffix must be '-{effort}'" % key)
+        cost = route.get("max_cost_usd")
+        if "max_cost_usd" in route and (isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost) or cost < 0): raise ValueError("route %s max_cost_usd must be a non-negative number" % key)
     for role, fields in (("conductor", ("model", "option_key")), ("implementer", ("model_id",))):
         spec = cfg.get(role); route = routes.get(spec.get("route")) if isinstance(spec, dict) and isinstance(spec.get("route"), str) else None
         if not isinstance(route, dict) or any(field not in route for field in fields) or pending(route) or not effort(spec.get("effort"), allowed, "%s effort" % role): raise ValueError("%s must name an active route with %s" % (role, " and ".join(fields)))
