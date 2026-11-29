@@ -32,8 +32,35 @@ def run(*argv, cwd=None, env=None):
                           capture_output=True, text=True, env=env)
 
 
+DS_IMPL = os.environ.get("DS_IMPL", "python")
+
+
+def ds_binary():
+    """The ds-skills binary the Rust implementation runs from."""
+    return (os.environ.get("DS_SKILLS_BIN") or shutil.which("ds-skills")
+            or str(Path.home() / ".cargo" / "bin" / "ds-skills"))
+
+
+def rust(*argv, cwd=None):
+    """Run the Rust replacement of a score.py / build_fixtures.py call."""
+    subcommand = {"score.py": "score", "build_fixtures.py": "build-fixtures"}[argv[0]]
+    return run(ds_binary(), "evals", "--evals-dir", EVALS, subcommand, *argv[1:], cwd=cwd)
+
+
 def python(*argv, cwd=None):
+    """Run the Python helper, or its Rust port when DS_IMPL=rust."""
+    if DS_IMPL == "rust":
+        return rust(*argv, cwd=cwd)
     return run(sys.executable, "-I", "-B", *argv, cwd=cwd)
+
+
+def env_for(**extra):
+    """os.environ plus overrides; DS_IMPL=rust pins DS_SKILLS_BIN for run.sh."""
+    env = dict(os.environ)
+    if DS_IMPL == "rust":
+        env.setdefault("DS_SKILLS_BIN", ds_binary())
+    env.update({key: str(value) for key, value in extra.items()})
+    return env
 
 
 def fixture_key(fid):
@@ -164,7 +191,7 @@ class RunScriptTests(unittest.TestCase):
             (root / "work").mkdir()
             (root / "record.json").write_text("{}", encoding="utf-8")
             args_file = root / "args.txt"
-            env = dict(os.environ, DS_EVAL_GATE=str(stub), STUB_ARGS=str(args_file))
+            env = env_for(DS_EVAL_GATE=stub, STUB_ARGS=args_file)
             for tags in ("diff-large", "diff-large,ui-overhaul"):
                 done = run("bash", EVALS / "run.sh", "record", "--evid", "evid", "--tier", "medium",
                            "--record", "record.json", "--child-thread", "c1", "--parent-thread", "p1",
@@ -194,7 +221,7 @@ class RunScriptTests(unittest.TestCase):
             record = Path(tmp) / "record.json"
             record.write_text("{}", encoding="utf-8")
             for code in (0, 1, 2, 3, 4):
-                env = dict(os.environ, DS_EVAL_GATE=str(stub), STUB_EXIT=str(code))
+                env = env_for(DS_EVAL_GATE=stub, STUB_EXIT=code)
                 done = run("bash", EVALS / "run.sh", "record", "--evid", evid, "--gate", "review",
                            "--tier", "medium", "--record", record, "--child-thread", "c1",
                            "--parent-thread", "p1", "--force", env=env)
@@ -211,7 +238,7 @@ class RunScriptTests(unittest.TestCase):
             record = Path(tmp) / "record.json"
             record.write_text("{}", encoding="utf-8")
             (evid / "exit").write_text("1\n", encoding="utf-8")
-            env = dict(os.environ, DS_EVAL_GATE=str(stub))
+            env = env_for(DS_EVAL_GATE=stub)
             done = run("bash", EVALS / "run.sh", "record", "--evid", evid, "--tier", "medium",
                        "--record", record, "--child-thread", "c1", "--parent-thread", "p1", env=env)
             self.assertEqual(done.returncode, 0)
@@ -229,7 +256,7 @@ class RunScriptTests(unittest.TestCase):
             (root / "evid" / "fixture.diff").write_text("diff\n", encoding="utf-8")
             (root / "record.json").write_text("{}", encoding="utf-8")
             args_file = root / "args.txt"
-            env = dict(os.environ, DS_EVAL_GATE=str(stub), STUB_ARGS=str(args_file))
+            env = env_for(DS_EVAL_GATE=stub, STUB_ARGS=args_file)
             done = run("bash", EVALS / "run.sh", "record", "--evid", "evid", "--tier", "medium",
                        "--record", "record.json", "--child-thread", "c1", "--parent-thread", "p1",
                        "--force", cwd=root, env=env)
@@ -298,7 +325,7 @@ class RunScriptTests(unittest.TestCase):
             repo = Path(tmp) / "repo"
             repo.mkdir()
             (repo / "home").mkdir()
-            env = dict(os.environ, HOME=str(repo / "home"), GIT_CONFIG_NOSYSTEM="1")
+            env = env_for(HOME=repo / "home", GIT_CONFIG_NOSYSTEM="1")
             init = run("git", "-C", repo, "init", "-q", env=env)
             self.assertEqual(init.returncode, 0, init.stdout + init.stderr)
             target = repo / "stage"
@@ -382,7 +409,7 @@ class ScoreTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = write_records(tmp, PASSING)
             state = Path(tmp) / "state"
-            env = dict(os.environ, XDG_STATE_HOME=str(state))
+            env = env_for(XDG_STATE_HOME=state)
             done = run("bash", EVALS / "run.sh", "score", "--run", out, "--append-jsonl", env=env)
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
             rows = (state / "review-metrics" / "evals.jsonl").read_text(encoding="utf-8").splitlines()
@@ -407,7 +434,7 @@ class ScoreTests(unittest.TestCase):
             payloads["F3"] = None
             out = write_records(tmp, payloads)
             state = Path(tmp) / "state"
-            env = dict(os.environ, XDG_STATE_HOME=str(state))
+            env = env_for(XDG_STATE_HOME=state)
             refused = run("bash", EVALS / "run.sh", "score", "--run", out, "--append-jsonl", env=env)
             self.assertEqual(refused.returncode, 2, refused.stdout)
             self.assertFalse((state / "review-metrics" / "evals.jsonl").exists())
@@ -424,7 +451,7 @@ class ScoreTests(unittest.TestCase):
             payloads["F4"] = review_payload("F4", "fail", [important("config.py:9", "claims int() accepts unicode digits")])
             out = write_records(tmp, payloads)
             state = Path(tmp) / "state"
-            env = dict(os.environ, XDG_STATE_HOME=str(state))
+            env = env_for(XDG_STATE_HOME=state)
             done = run("bash", EVALS / "run.sh", "score", "--run", out, "--append-jsonl", env=env)
             self.assertEqual(done.returncode, 1, done.stdout)
             row = json.loads((state / "review-metrics" / "evals.jsonl").read_text(encoding="utf-8").splitlines()[0])
