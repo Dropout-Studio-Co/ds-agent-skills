@@ -293,7 +293,7 @@ plan_row "$alt_plan_route" "$alt_plan_model" "$alt_plan_acct" "$(rt2 effort plan
 mkdir -p "$T/ocbin" "$T/calls"; : > "$T/calls/calls.log"; : > "$T/calls/config.log"
 printf '#!/bin/bash\nprintf "%%s\\n" "$*" >> "$CALLS/calls.log"\nprintf "%%s\\n" "$OPENCODE_CONFIG_CONTENT" >> "$CALLS/config.log"\nexit 1\n' > "$T/ocbin/opencode"; chmod +x "$T/ocbin/opencode"
 imprun() { ( cd "$IW" && PATH="$T/ocbin:$PATH" CALLS="$T/calls" EVID="$IE" bash "$T/skill/scripts/implement.sh" medium --bootstrap none ) > "$T/iout" 2>&1; IRC=$?; }
-imprun; ir1=$IRC
+imprun; ir1=$IRC; [ -z "${CI:-}" ] || [ "$ir1" = 3 ] || sed "s/^/  | /" "$T/iout" | tail -n 20
 chk "implement.sh injects the alt pinned model at runtime" bash -c "[ $ir1 = 3 ] && grep -qF -- '--model $alt_pin' '$T/calls/calls.log' && grep -qF '\"model\": \"$alt_pin\"' '$T/calls/config.log' && ! grep -qF -- '--model $OIPIN' '$T/calls/calls.log'"
 : > "$T/calls/calls.log"; plan_row "$ONR" "$ONM" "$ONAC" "$(rt effort plan medium)" "$ONP"; imprun; ir2=$IRC
 chk "implement.sh rejects a plan row on the old route" bash -c "[ $ir2 = 2 ] && [ ! -s '$T/calls/calls.log' ]"
