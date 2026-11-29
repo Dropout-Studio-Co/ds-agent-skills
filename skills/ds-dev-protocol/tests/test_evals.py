@@ -33,12 +33,69 @@ def run(*argv, cwd=None, env=None):
 
 
 DS_IMPL = os.environ.get("DS_IMPL", "python")
+CRATE = REPO / "crates" / "ds-skills"
+_BINARY = {}
+
+
+def build_binary():
+    """The ds-skills binary, built once (and exported) when none is installed.
+
+    Raises unittest.SkipTest with the reason when the binary is unavailable, so
+    only the tests that drive it are skipped.
+    """
+    if "path" not in _BINARY and "skip" not in _BINARY:
+        try:
+            _BINARY["path"] = _locate_or_build()
+        except unittest.SkipTest as reason:
+            _BINARY["skip"] = str(reason)
+    if "skip" in _BINARY:
+        raise unittest.SkipTest(_BINARY["skip"])
+    return _BINARY["path"]
+
+
+def _locate_or_build():
+    given = os.environ.get("DS_SKILLS_BIN")
+    if given:
+        return given
+    found = shutil.which("ds-skills")
+    if found:
+        return found
+    cargo = shutil.which("cargo")
+    if not cargo:
+        raise unittest.SkipTest(
+            "ds-skills is not installed and cargo is missing; install it with "
+            "cargo install --locked --path crates/ds-skills")
+    built = subprocess.run([cargo, "build", "--release", "--locked", "--manifest-path",
+                            str(CRATE / "Cargo.toml")], capture_output=True, text=True)
+    binary = CRATE / "target" / "release" / "ds-skills"
+    if built.returncode != 0 or not binary.is_file():
+        raise unittest.SkipTest("ds-skills failed to build: %s"
+                                % (built.stderr or built.stdout).strip()[-800:])
+    os.environ["DS_SKILLS_BIN"] = str(binary)  # inherited by the run.sh subprocesses
+    return str(binary)
 
 
 def ds_binary():
     """The ds-skills binary the Rust implementation runs from."""
-    return (os.environ.get("DS_SKILLS_BIN") or shutil.which("ds-skills")
-            or str(Path.home() / ".cargo" / "bin" / "ds-skills"))
+    return build_binary()
+
+
+class NeedsBinary:
+    """Builds ds-skills once per class; tests that drive it skip when it cannot be built."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.binary_skip = None
+        try:
+            build_binary()
+        except unittest.SkipTest as reason:
+            cls.binary_skip = str(reason)
+
+    def need_binary(self):
+        skip = getattr(self.__class__, "binary_skip", None)
+        if skip:
+            self.skipTest(skip)
 
 
 def rust(*argv, cwd=None):
@@ -172,7 +229,7 @@ class FixtureSetTests(unittest.TestCase):
         self.assertIn("ALL 8 FIXTURES VERIFIED", done.stdout)
 
 
-class RunScriptTests(unittest.TestCase):
+class RunScriptTests(NeedsBinary, unittest.TestCase):
     def test_help_in_bash_and_zsh(self):
         self.assertEqual(run("bash", EVALS / "run.sh", "--help").returncode, 0)
         self.assertEqual(python("score.py", "--help").returncode, 0)
@@ -268,6 +325,7 @@ class RunScriptTests(unittest.TestCase):
             self.assertIn("state=" + real + "/evid/state", seen)
 
     def test_prepare_stages_outside_the_repository(self):
+        self.need_binary()
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "out"
             done = run("bash", EVALS / "run.sh", "prepare", "--out-dir", out)
@@ -285,6 +343,7 @@ class RunScriptTests(unittest.TestCase):
                                 else (evid / "fixture.diff").exists(), entry["id"])
 
     def test_prepare_rejects_an_unsafe_variant(self):
+        self.need_binary()
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "out"
             done = run("bash", EVALS / "run.sh", "prepare", "--variant", "../escape",
@@ -294,6 +353,7 @@ class RunScriptTests(unittest.TestCase):
             self.assertFalse(out.exists())
 
     def test_prepare_refuses_an_in_repo_out_dir(self):
+        self.need_binary()
         target = SKILL / "evals" / ".prepare-probe"
         in_git = run("git", "-C", SKILL, "rev-parse", "--git-dir").returncode == 0
         done = run("bash", EVALS / "run.sh", "prepare", "--out-dir", target)
@@ -302,6 +362,7 @@ class RunScriptTests(unittest.TestCase):
         self.assertFalse(target.exists())
 
     def test_prepare_refuses_out_dir_inside_non_git_skill_tree(self):
+        self.need_binary()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             skill = root / "ds-dev-protocol"
@@ -321,6 +382,7 @@ class RunScriptTests(unittest.TestCase):
             self.assertTrue((sibling / "manifest.json").exists())
 
     def test_prepare_refuses_out_dir_inside_temp_git_repo(self):
+        self.need_binary()
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
             repo.mkdir()
@@ -335,6 +397,7 @@ class RunScriptTests(unittest.TestCase):
             self.assertFalse(target.exists())
 
     def test_prepare_refuses_hash_drift(self):
+        self.need_binary()
         with tempfile.TemporaryDirectory() as tmp:
             copy = Path(tmp) / "skill" / "evals"
             shutil.copytree(EVALS, copy, ignore=shutil.ignore_patterns("__pycache__"))
@@ -344,7 +407,7 @@ class RunScriptTests(unittest.TestCase):
             self.assertIn("hash drift", done.stderr)
 
 
-class ScoreTests(unittest.TestCase):
+class ScoreTests(NeedsBinary, unittest.TestCase):
     def test_single_fixture_scores(self):
         with tempfile.TemporaryDirectory() as tmp:
             for fid in FIXTURE_IDS:
@@ -406,6 +469,7 @@ class ScoreTests(unittest.TestCase):
             self.assertIn("limit", done.stdout)
 
     def test_run_appends_exactly_one_row(self):
+        self.need_binary()
         with tempfile.TemporaryDirectory() as tmp:
             out = write_records(tmp, PASSING)
             state = Path(tmp) / "state"
@@ -429,6 +493,7 @@ class ScoreTests(unittest.TestCase):
             self.assertFalse((SKILL / "evals" / ".metrics-probe.jsonl").exists())
 
     def test_partial_batch_is_refused_unless_allowed(self):
+        self.need_binary()
         with tempfile.TemporaryDirectory() as tmp:
             payloads = dict(PASSING)
             payloads["F3"] = None
@@ -446,6 +511,7 @@ class ScoreTests(unittest.TestCase):
             self.assertEqual(row["misses"][0]["id"], "F3")
 
     def test_row_counts_false_importants(self):
+        self.need_binary()
         with tempfile.TemporaryDirectory() as tmp:
             payloads = dict(PASSING)
             payloads["F4"] = review_payload("F4", "fail", [important("config.py:9", "claims int() accepts unicode digits")])

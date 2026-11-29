@@ -59,3 +59,13 @@ jobs:
 
       - name: cargo test
         run: cargo test --manifest-path "$MANIFEST_PATH" --locked
+
+      # The behaviour eval suite drives run.sh, which builds ds-skills itself when
+      # it is not installed. Both modes run: the Python helpers and their ports.
+      - name: eval tests (default mode)
+        run: python3 -I -B -m unittest discover -s skills/ds-dev-protocol/tests -p test_evals.py
+
+      - name: eval tests (DS_IMPL=rust)
+        run: python3 -I -B -m unittest discover -s skills/ds-dev-protocol/tests -p test_evals.py
+        env:
+          DS_IMPL: rust
