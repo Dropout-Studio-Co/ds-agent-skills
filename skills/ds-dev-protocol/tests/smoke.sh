@@ -3,7 +3,7 @@
 # Fakes only: temp HOME/PATH, local bare origin, no model call, no network. Every check runs outside the skill tree.
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P); export ROOT
-export RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup} CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}; CRATE=$(cd "$ROOT/../.." && pwd -P)/crates/ds-skills; cargo build -q --release --locked --manifest-path "$CRATE/Cargo.toml" || { printf 'FAIL ds-skills build\n'; exit 1; }
+export RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup} CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}; CRATE=$(cd "$ROOT/../.." && pwd -P)/crates/ds-skills; cargo build -q --release --locked --target-dir "$CRATE/target" --manifest-path "$CRATE/Cargo.toml" || { printf 'FAIL ds-skills build\n'; exit 1; }
 export DS_SKILLS_BIN=$CRATE/target/release/ds-skills; . "$ROOT/scripts/ds-skills.sh"; rt() { ds_skills routing --skill-dir "$ROOT" "$@"; }; export -f ds_skills
 T=$(mktemp -d "${TMPDIR:-/tmp}/ds-smoke.XXXXXX"); T=$(cd "$T" && pwd -P); export T HOME="$T/home"; mkdir -p "$HOME" "$T/py"
 FAILED=0; trap 'rm -rf "$T"' EXIT
@@ -345,26 +345,27 @@ hookrepo() { local d=$1; rm -rf "$d"; mkdir -p "$d/skills" "$d/.githooks" "$d/cr
   git init -q "$d"; git -C "$d" config user.name t; git -C "$d" config user.email t@e; git -C "$d" config core.hooksPath .githooks
   git -C "$d" add -A; git -C "$d" commit -qm base >/dev/null 2>&1; }
 hrun() { ( cd "$1" && bash .githooks/pre-commit ) >/dev/null 2>&1; HRC=$?; }
-D=$T/hook1; hookrepo "$D"; printf 'unrelated\n' > "$D/notes.txt"; git -C "$D" add notes.txt; hrun "$D"
-chk "pre-commit passes an unrelated commit" test "$HRC" = 0
+D=$T/hook1; hookrepo "$D"; printf 'unrelated\n' > "$D/notes.txt"; git -C "$D" add notes.txt; hrun "$D"; chk "pre-commit passes an unrelated commit" test "$HRC" = 0
 D=$T/hook2; hookrepo "$D"; python3 -I - "$D" <<'PY'
 import json, sys
 p = sys.argv[1] + "/skills/ds-dev-protocol/routing.json"; d = json.load(open(p)); d["routes"]["neon"]["label"] = "Hook Planner"; d["routes"]["deepseek"]["model_id"] = "hook-code-1"; open(p, "w").write(json.dumps(d, indent=1) + "\n")
 PY
-git -C "$D" add skills/ds-dev-protocol/routing.json; hrun "$D"
-chk "pre-commit auto-syncs and stages the derived files" bash -c "[ '$HRC' = 0 ] && git -C '$D' diff --cached --name-only | grep -qx skills/ds-dev-protocol/opencode/opencode.json && git -C '$D' diff --cached --name-only | grep -qx skills/ds-dev-protocol/SKILL.md"
-D=$T/hook3; hookrepo "$D"; printf '{"model": "hand/edit#low"}\n' > "$D/skills/ds-dev-protocol/opencode/opencode.json"; git -C "$D" add skills/ds-dev-protocol/opencode/opencode.json; hrun "$D"
-chk "pre-commit refuses hand-edited derived files" test "$HRC" = 1
-D=$T/hook4; hookrepo "$D"; printf '{' > "$D/skills/ds-dev-protocol/routing.json"; git -C "$D" add skills/ds-dev-protocol/routing.json
-A=$(shasum -a 256 "$D/skills/ds-dev-protocol/opencode/opencode.json" "$D/skills/ds-dev-protocol/SKILL.md"); hrun "$D"
-B=$(shasum -a 256 "$D/skills/ds-dev-protocol/opencode/opencode.json" "$D/skills/ds-dev-protocol/SKILL.md")
-chk "pre-commit refuses invalid routing.json without touching files" bash -c "[ '$HRC' = 1 ] && [ '$A' = '$B' ]"
+git -C "$D" add skills/ds-dev-protocol/routing.json; hrun "$D"; chk "pre-commit auto-syncs and stages the derived files" bash -c "[ '$HRC' = 0 ] && git -C '$D' diff --cached --name-only | grep -qx skills/ds-dev-protocol/opencode/opencode.json && git -C '$D' diff --cached --name-only | grep -qx skills/ds-dev-protocol/SKILL.md"
+D=$T/hook3; hookrepo "$D"; printf '{"model": "hand/edit#low"}\n' > "$D/skills/ds-dev-protocol/opencode/opencode.json"; git -C "$D" add skills/ds-dev-protocol/opencode/opencode.json; hrun "$D"; chk "pre-commit refuses hand-edited derived files" test "$HRC" = 1
+D=$T/hook4; hookrepo "$D"; printf '{' > "$D/skills/ds-dev-protocol/routing.json"; git -C "$D" add skills/ds-dev-protocol/routing.json; A=$(shasum -a 256 "$D/skills/ds-dev-protocol/opencode/opencode.json" "$D/skills/ds-dev-protocol/SKILL.md"); hrun "$D"
+B=$(shasum -a 256 "$D/skills/ds-dev-protocol/opencode/opencode.json" "$D/skills/ds-dev-protocol/SKILL.md"); chk "pre-commit refuses invalid routing.json without touching files" bash -c "[ '$HRC' = 1 ] && [ '$A' = '$B' ]"
 D=$T/hook5; hookrepo "$D"; python3 -I - "$D" <<'PY'
 import json, sys
 p = sys.argv[1] + "/skills/ds-dev-protocol/routing.json"; d = json.load(open(p)); d["routes"]["opus"]["label"] = "Staged Reviewer"; open(p, "w").write(json.dumps(d, indent=1) + "\n")
 PY
-git -C "$D" add skills/ds-dev-protocol/routing.json; printf 'unstaged\n' >> "$D/skills/ds-dev-protocol/SKILL.md"; hrun "$D"
-chk "pre-commit refuses unstaged edits in a watched file" test "$HRC" = 1
+git -C "$D" add skills/ds-dev-protocol/routing.json; printf 'unstaged\n' >> "$D/skills/ds-dev-protocol/SKILL.md"; hrun "$D"; chk "pre-commit refuses unstaged edits in a watched file" test "$HRC" = 1
+D=$T/hook6; hookrepo "$D"; export CARGO_TARGET_DIR=$T/cargo-alt; python3 -I - "$D/skills/ds-dev-protocol/routing.json" <<'PY'
+import json, sys
+p = sys.argv[1]; d = json.load(open(p)); d["routes"]["neon"]["label"] = "Hook Planner"; open(p, "w").write(json.dumps(d, indent=1) + "\n")
+PY
+git -C "$D" add skills/ds-dev-protocol/routing.json; hrun "$D"; ATC=0; [ -e "$T/cargo-alt/release/ds-skills" ] && ATC=1; chk "pre-commit builds into the crate target dir, never CARGO_TARGET_DIR" bash -c "[ '$HRC' = 0 ] && [ $ATC = 0 ]"
+printf '{' > "$D/skills/ds-dev-protocol/routing.json"; git -C "$D" add skills/ds-dev-protocol/routing.json; hrun "$D"; unset CARGO_TARGET_DIR; chk "pre-commit catches invalid routing.json with CARGO_TARGET_DIR set" test "$HRC" = 1
+chk "every build site pins the crate target dir" bash -c "for f in '$HOOK' '$TESTS/ds-skills-env.sh' '$TESTS/smoke.sh'; do grep -q -- '--target-dir' \"\$f\" || exit 1; done"
 # --- split suites ---
 printf '\n'; for s in gate-smoke.sh premerge-smoke.sh implement-smoke.sh ui-routing-smoke.sh; do
   if bash "$TESTS/$s"; then ok "$s passed"; else bad "$s failed"; fi

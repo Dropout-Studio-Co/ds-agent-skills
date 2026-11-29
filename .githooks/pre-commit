@@ -4,7 +4,7 @@
 set -uo pipefail
 ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 D=skills/ds-dev-protocol
-W=("$D/routing.json" "$D/opencode/opencode.json" "$D/SKILL.md" "crates/ds-skills/src/routing.rs")
+W=("$D/routing.json" "$D/opencode/opencode.json" "$D/SKILL.md" "crates/ds-skills/src/routing.rs" "crates/ds-skills/src/pyjson.rs" "crates/ds-skills/src/main.rs")
 staged=$(git -C "$ROOT" diff --cached --name-only -- "${W[@]}")
 [ -n "$staged" ] || exit 0
 for f in "${W[@]}"; do
@@ -17,7 +17,7 @@ if ! command -v cargo >/dev/null 2>&1; then
   printf 'pre-commit: cargo is missing; install the Rust toolchain to build crates/ds-skills and check ds-dev-protocol routing\n' >&2
   exit 1
 fi
-if ! cargo build -q --release --locked --manifest-path "$ROOT/crates/ds-skills/Cargo.toml"; then
+if ! cargo build -q --release --locked --target-dir "$ROOT/crates/ds-skills/target" --manifest-path "$ROOT/crates/ds-skills/Cargo.toml"; then
   printf 'pre-commit: cannot build crates/ds-skills; run cargo build --release --locked --manifest-path crates/ds-skills/Cargo.toml\n' >&2
   exit 1
 fi

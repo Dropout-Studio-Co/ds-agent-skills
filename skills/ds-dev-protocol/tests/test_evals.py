@@ -78,7 +78,8 @@ def _locate_or_build():
     if not cargo:
         _unavailable("ds-skills failed to build: cargo is missing; install Rust from "
                      "https://rustup.rs")
-    built = subprocess.run([cargo, "build", "--release", "--locked", "--manifest-path",
+    built = subprocess.run([cargo, "build", "--release", "--locked", "--target-dir",
+                            str(CRATE / "target"), "--manifest-path",
                             str(CRATE / "Cargo.toml")], capture_output=True, text=True)
     binary = CRATE / "target" / "release" / "ds-skills"
     output = (built.stderr or built.stdout).strip()[-800:]

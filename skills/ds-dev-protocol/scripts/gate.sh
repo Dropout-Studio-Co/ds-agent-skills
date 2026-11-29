@@ -64,7 +64,7 @@ if [ -n "$high_effort" ]; then
   ds_skills routing --skill-dir "$SKILL" check-triggers "$gate" "$high_effort" >/dev/null || die "invalid --high-effort tags: $high_effort"
 fi
 etrig=$trigger; [ -z "$high_effort" ] || etrig=1; cmd=effort; [ "$ui" = 0 ] || cmd=ui-effort
-effort=$(ds_skills routing --skill-dir "$SKILL" "$cmd" "$gate" "$tier" "$etrig" 2>/dev/null) || effort=""
+if effout=$(ds_skills routing --skill-dir "$SKILL" "$cmd" "$gate" "$tier" "$etrig" 2>&1); then effort=$effout; else rc=$?; if [ "$rc" = 127 ]; then die "$effout"; fi; effort=""; fi
 repo=0; git rev-parse --git-dir >/dev/null 2>&1 && repo=1 || true
 reponame=outside; head=""; base_ref=""; mb=""; dsha=""; repocheck=0
 tmpd=$(mktemp -d "${TMPDIR:-/tmp}/gate.XXXXXX"); trap 'rm -rf "$tmpd"' EXIT; want=$tmpd/source

@@ -7,9 +7,14 @@
 //! leave byte-identical derived files.
 //!
 //! The mutations are the ones `skills/ds-dev-protocol/tests/smoke.sh` drives
-//! through its `mutate.py` heredoc, plus drifted derived files, invalid JSON, a
-//! missing `routing.json` and unknown gates, tiers, triggers and argument
-//! shapes. A missing `python3` skips the suite with a notice.
+//! through its `mutate.py` heredoc (read from that file at run time, so the two
+//! suites cannot drift apart and every case is asserted to be one CPython
+//! rejects), plus drifted derived files, invalid JSON, a missing
+//! `routing.json`, unknown gates, tiers, triggers and argument shapes, a UTF-8
+//! BOM, an over-long integer literal and lone surrogates in every field.
+//!
+//! The suite needs `python3` 3.9 or newer: a missing or older interpreter
+//! fails it, unless `DS_SKILLS_SKIP_PYTHON_DIFF=1` asks for a skip.
 
 use std::fs;
 use std::io;
@@ -18,53 +23,6 @@ use std::process::{Command, Output};
 use std::sync::OnceLock;
 
 const BIN: &str = env!("CARGO_BIN_EXE_ds-skills");
-
-/// Verbatim copy of the `mutate.py` heredoc in `tests/smoke.sh`.
-const MUTATE: &str = r#"import json, os, sys
-skill, case = sys.argv[1], sys.argv[2]
-rp = os.path.join(skill, "routing.json"); sp = os.path.join(skill, "SKILL.md"); op = os.path.join(skill, "opencode/opencode.json")
-def save(d): open(rp, "w").write(json.dumps(d, indent=1) + "\n")
-d = json.load(open(rp)); d.setdefault("routes", {})["pt"] = {"label": "Pending Tier", "provider": "pending-provider", "model": None, "option_key": None, "driver_kind": "pending-driver"}
-if case == "missing": os.remove(rp)
-elif case == "corrupt": open(rp, "w").write("{")
-elif case == "schema": d["schema_version"] = 2; save(d)
-elif case == "low": d["allowed_efforts"] = ["low"]; save(d)
-elif case == "max": d["allowed_efforts"] = ["max"]; save(d)
-elif case == "tab-model": d["routes"]["neon"]["model"] = "bad\tmodel"; save(d)
-elif case == "hash-model": d["routes"]["neon"]["model"] = "bad#model"; save(d)
-elif case == "legacy-accounts": d["routes"]["opus"]["accounts"] = ["legacy"]; save(d)
-elif case == "suffix": d["routes"]["neon"]["executed_model_suffix"] = "-{thought}"; save(d)
-elif case == "bad-driver": d["routes"]["neon"]["driver_kind"] = "bad\tdriver"; save(d)
-elif case == "empty-driver": del d["routes"]["deepseek"]["driver_kind"]; save(d)
-elif case == "cost": d["routes"]["deepseek"]["max_cost_usd"] = -1; save(d)
-elif case == "symlink":
-    open(os.path.join(skill, "alt-routing.json"), "w").write(json.dumps(d, indent=1) + "\n"); os.remove(rp)
-    os.symlink(os.path.join(skill, "alt-routing.json"), rp)
-elif case == "no-marker":
-    t = open(sp).read(); open(sp, "w").write(t.replace("<!-- routing:end -->", ""))
-elif case == "dup-marker": open(sp, "a").write("<!-- routing:start -->\n")
-elif case == "desc": d["routes"]["neon"]["label"] = "X" * 460; save(d)
-elif case == "huge": open(sp, "a").write("x" * 2000)
-elif case == "oc": open(op, "w").write("{}\n")
-elif case == "conductor-option":
-    d["routes"]["solo"] = {"label": "Solo Conductor", "provider": "solo-conductor", "model": "solo-model", "driver_kind": "solo-driver"}
-    d["conductor"] = {"route": "solo", "effort": "medium"}; save(d)
-elif case == "allowed-unhashable": d["allowed_efforts"] = [{}]; save(d)
-elif case == "nan-cost": d["routes"][d["implementer"]["route"]]["max_cost_usd"] = float("nan"); save(d)
-elif case == "pending-model": d["routes"]["pt"]["model"] = "half-model"; save(d)
-elif case == "pending-option": d["routes"]["pt"]["option_key"] = "effort"; save(d)
-elif case == "pending-conductor": d["conductor"] = {"route": "pt", "effort": "medium"}; save(d)
-elif case == "pending-gate": d["gates"]["plan"]["route"] = "pt"; save(d)
-elif case == "ui-primary": d["ui_gates"]["plan"][0] = {"route": "pt", "efforts": d["ui_gates"]["plan"][0]["efforts"]}; save(d)
-elif case == "ui-missing": del d["ui_gates"]["review"]; save(d)
-elif case == "ui-extra": d["ui_gates"]["security"] = []; save(d)
-elif case == "ui-empty": d["ui_gates"]["plan"] = []; save(d)
-elif case == "ui-dup": d["ui_gates"]["plan"][1]["route"] = "opus"; save(d)
-elif case == "ui-model-id": d["ui_gates"]["plan"][1]["route"] = "deepseek"; save(d)
-elif case == "ui-effort": d["ui_gates"]["plan"][0]["efforts"]["low"] = "max"; save(d)
-elif case == "gate-nonmono": d["gates"]["plan"]["efforts"]["low"] = "high"; save(d)
-elif case == "ui-nonmono": d["ui_gates"]["review"][0]["efforts"]["low"] = "high"; save(d)
-"#;
 
 /// Every mutation case `tests/smoke.sh` runs through `invalid_case`.
 const MUTATIONS: &[&str] = &[
@@ -145,14 +103,45 @@ fn skill_dir() -> PathBuf {
         .join("ds-dev-protocol")
 }
 
-fn python_available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        Command::new("python3")
-            .arg("--version")
+/// `(major, minor)` of the local `python3`, or `None` when it does not run.
+fn python_version() -> Option<(u32, u32)> {
+    static VERSION: OnceLock<Option<(u32, u32)>> = OnceLock::new();
+    *VERSION.get_or_init(|| {
+        let output = Command::new("python3")
+            .args(["-c", "import sys; print('%d.%d' % sys.version_info[:2])"])
             .output()
-            .is_ok_and(|output| output.status.success())
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut parts = text.trim().split('.');
+        Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
     })
+}
+
+/// The differential suite is only meaningful against a real CPython 3.9+.
+fn require_python() -> bool {
+    let skip = std::env::var_os("DS_SKILLS_SKIP_PYTHON_DIFF").is_some_and(|value| value == "1");
+    if skip {
+        eprintln!("routing_diff: DS_SKILLS_SKIP_PYTHON_DIFF=1; skipping the differential test");
+        return false;
+    }
+    match python_version() {
+        Some(version) if version >= (3, 9) => true,
+        Some((major, minor)) => panic!(
+            "routing_diff needs python3 3.9 or newer; python3 is {major}.{minor}. Set DS_SKILLS_SKIP_PYTHON_DIFF=1 to skip."
+        ),
+        None => panic!(
+            "routing_diff needs python3 3.9 or newer on PATH. Set DS_SKILLS_SKIP_PYTHON_DIFF=1 to skip."
+        ),
+    }
+}
+
+/// True when the interpreter has `sys.set_int_max_str_digits` (3.11+), which is
+/// what makes an over-long integer literal a CPython error.
+fn python_has_int_digit_limit() -> bool {
+    python_version().is_some_and(|version| version >= (3, 11))
 }
 
 /// A scratch directory that removes itself.
@@ -312,15 +301,6 @@ fn compare(temp: &Temp, label: &str, args: &[&str], failures: &mut Vec<String>) 
     }
 }
 
-fn require_python() -> bool {
-    if python_available() {
-        true
-    } else {
-        eprintln!("routing_diff: python3 is absent; skipping the differential test");
-        false
-    }
-}
-
 /// Build a pristine template from the real skill, then apply `build` to it.
 fn fixture(label: &str, build: impl Fn(&Path)) -> Temp {
     let temp = Temp::new(label);
@@ -329,10 +309,30 @@ fn fixture(label: &str, build: impl Fn(&Path)) -> Temp {
     temp
 }
 
+/// The `mutate.py` heredoc `tests/smoke.sh` runs, taken from that file.
+fn mutate_script() -> String {
+    let smoke = skill_dir().join("tests").join("smoke.sh");
+    let text = fs::read_to_string(&smoke).expect("read smoke.sh");
+    let mut body: Vec<&str> = Vec::new();
+    let mut inside = false;
+    for line in text.lines() {
+        if !inside {
+            inside = line.contains("<<'PY'") && line.contains("mutate.py");
+            continue;
+        }
+        if line == "PY" {
+            assert!(!body.is_empty(), "the mutate.py heredoc is empty");
+            return body.join("\n");
+        }
+        body.push(line);
+    }
+    panic!("smoke.sh holds no mutate.py heredoc");
+}
+
 fn mutate_case(label: &str, case: &str) -> Temp {
     fixture(label, |dir| {
         let script = dir.parent().expect("temp root").join("mutate.py");
-        fs::write(&script, MUTATE).expect("write mutate.py");
+        fs::write(&script, mutate_script()).expect("write mutate.py");
         let status = Command::new("python3")
             .arg("-I")
             .arg(&script)
@@ -403,6 +403,9 @@ fn every_command_matches_on_the_real_skill() {
 }
 
 /// The smoke suite's mutation matrix, every command, `sync` files included.
+///
+/// Each case is asserted to be one CPython itself rejects, so a case that
+/// stopped being invalid fails here instead of passing quietly.
 #[test]
 fn mutations_match_the_python_helper() {
     if !require_python() {
@@ -411,6 +414,13 @@ fn mutations_match_the_python_helper() {
     let mut failures = Vec::new();
     for case in MUTATIONS {
         let temp = mutate_case(case, case);
+        let rejected = temp.run_python(&["check"]);
+        assert_eq!(
+            rejected.code,
+            Some(2),
+            "python3 must reject the {case:?} mutation: {}",
+            text(&rejected.stderr)
+        );
         for args in COMMANDS {
             compare(&temp, case, args, &mut failures);
         }
@@ -488,6 +498,188 @@ fn invalid_json_matches_the_python_helper() {
         );
     }
     failures.sort();
+    assert!(
+        failures.is_empty(),
+        "differential mismatches:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// A `routing.json` edit through `serde_json`, written back like Python's
+/// `json.dumps(indent=1)`, so a case can mutate values `smoke.sh` never does.
+fn edit_routing(dir: &Path, edit: impl Fn(&mut serde_json::Value)) {
+    let path = dir.join("routing.json");
+    let text = fs::read_to_string(&path).expect("read routing.json");
+    let mut value: serde_json::Value = serde_json::from_str(&text).expect("routing.json parses");
+    edit(&mut value);
+    let rendered = ds_skills::pyjson::dumps(
+        &value,
+        &ds_skills::pyjson::DumpOpts {
+            indent: Some(1),
+            ..ds_skills::pyjson::DumpOpts::default()
+        },
+    );
+    fs::write(&path, format!("{rendered}\n")).expect("write routing.json");
+}
+
+/// A lone `\ud800` escape CPython decodes but cannot encode.
+///
+/// Rust stores it as a placeholder instead of dropping it to U+FFFD, so every
+/// command that would write it fails closed with CPython's exit code and codec
+/// message, and nothing is rewritten.
+#[test]
+fn lone_surrogates_fail_closed_like_cpython() {
+    if !require_python() {
+        return;
+    }
+    let mut failures = Vec::new();
+    for field in ["label", "provider", "model_id", "option_key", "model"] {
+        let temp = fixture("surrogate", |dir| {
+            let path = dir.join("routing.json");
+            let text = fs::read_to_string(&path).expect("read routing.json");
+            let needle = format!("\"{field}\": \"");
+            assert!(text.contains(&needle), "routing.json holds {field}");
+            let marked = text.replacen(&needle, &format!("{needle}\\ud800"), 1);
+            fs::write(&path, marked).expect("write routing.json");
+        });
+        for args in COMMANDS {
+            compare(&temp, field, args, &mut failures);
+        }
+        // The port must never fall back to U+FFFD, and must never write.
+        for args in [&["check"][..], &["sync"][..], &["conductor-tsv"][..]] {
+            let rust = temp.run_rust(args);
+            assert!(
+                !text(&rust.stdout).contains('\u{fffd}')
+                    && !text(&rust.stderr).contains('\u{fffd}'),
+                "{field} {args:?} leaked U+FFFD: {rust:?}"
+            );
+        }
+    }
+    // A real surrogate pair is an ordinary character in both implementations.
+    let paired = fixture("surrogate-pair", |dir| {
+        let path = dir.join("routing.json");
+        let text = fs::read_to_string(&path).expect("read routing.json");
+        let marked = text.replacen("\"label\": \"", "\"label\": \"\\ud83d\\ude00 ", 1);
+        fs::write(&path, marked).expect("write routing.json");
+    });
+    for args in [&["check"][..], &["sync"][..], &["conductor-tsv"][..]] {
+        compare(&paired, "surrogate-pair", args, &mut failures);
+    }
+    // The derived files are read as JSON too, so a surrogate there has to
+    // follow CPython through the same re-encoding.
+    for (label, needle, value) in [
+        (
+            "opencode-model-surrogate",
+            "\"model\": \"",
+            "\"model\": \"\\ud800",
+        ),
+        (
+            "opencode-schema-surrogate",
+            "\"$schema\": \"",
+            "\"$schema\": \"\\ud800",
+        ),
+    ] {
+        let derived = fixture(label, |dir| {
+            let path = dir.join("opencode").join("opencode.json");
+            let text = fs::read_to_string(&path).expect("read opencode.json");
+            assert!(text.contains(needle), "opencode.json holds {needle}");
+            fs::write(&path, text.replacen(needle, value, 1)).expect("write opencode.json");
+        });
+        for args in [&["check"][..], &["sync"][..], &["opencode-config"][..]] {
+            compare(&derived, label, args, &mut failures);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "differential mismatches:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// `ui_gates` routes that are not strings keep CPython's `%r` message.
+#[test]
+fn non_string_ui_routes_are_reported_like_cpython() {
+    if !require_python() {
+        return;
+    }
+    let mut failures = Vec::new();
+    let one = fixture("ui-route-7", |dir| {
+        edit_routing(dir, |cfg| {
+            let plan = cfg["ui_gates"]["plan"].as_array_mut().expect("plan list");
+            plan.push(serde_json::json!({"route": 7}));
+        });
+    });
+    for args in COMMANDS {
+        compare(&one, "ui-route-7", args, &mut failures);
+    }
+    let two = fixture("ui-routes-7-8", |dir| {
+        edit_routing(dir, |cfg| {
+            let plan = cfg["ui_gates"]["plan"].as_array_mut().expect("plan list");
+            plan.push(serde_json::json!({"route": 7}));
+            plan.push(serde_json::json!({"route": 8}));
+        });
+    });
+    for args in COMMANDS {
+        compare(&two, "ui-routes-7-8", args, &mut failures);
+    }
+    assert!(
+        failures.is_empty(),
+        "differential mismatches:\n{}",
+        failures.join("\n")
+    );
+    // The message names the value, not `None`.
+    let rust = one.run_rust(&["check"]);
+    assert_eq!(rust.code, Some(2), "rust check: {rust:?}");
+    assert_eq!(
+        text(&rust.stderr),
+        "routing_lib: ui_gates plan route 7 is not an active model/option_key route or is a pending primary\n"
+    );
+    let rust = two.run_rust(&["check"]);
+    assert_eq!(
+        text(&rust.stderr),
+        "routing_lib: ui_gates plan route 7 is not an active model/option_key route or is a pending primary\n"
+    );
+}
+
+/// A UTF-8 BOM and an over-long integer literal carry CPython's own messages.
+#[test]
+fn bom_and_int_digit_limit_match_cpython() {
+    if !require_python() {
+        return;
+    }
+    let mut failures = Vec::new();
+    let bom = fixture("bom", |dir| {
+        let path = dir.join("routing.json");
+        let text = fs::read_to_string(&path).expect("read routing.json");
+        fs::write(&path, format!("\u{feff}{text}")).expect("write routing.json");
+    });
+    for args in COMMANDS {
+        compare(&bom, "bom", args, &mut failures);
+    }
+    let rust = bom.run_rust(&["check"]);
+    assert_eq!(rust.code, Some(2), "rust check on a BOM: {rust:?}");
+    assert_eq!(
+        text(&rust.stderr),
+        "routing_lib: Unexpected UTF-8 BOM (decode using utf-8-sig): line 1 column 1 (char 0)\n"
+    );
+    if python_has_int_digit_limit() {
+        let huge = fixture("int-limit", |dir| {
+            let path = dir.join("routing.json");
+            let text = fs::read_to_string(&path).expect("read routing.json");
+            let digits = format!("\"schema_version\": 1{}", "0".repeat(5000));
+            let replaced = text.replacen("\"schema_version\": 1", &digits, 1);
+            fs::write(&path, replaced).expect("write routing.json");
+        });
+        for args in COMMANDS {
+            compare(&huge, "int-limit", args, &mut failures);
+        }
+        let rust = huge.run_rust(&["check"]);
+        assert_eq!(rust.code, Some(2), "rust check on 5001 digits: {rust:?}");
+        assert_eq!(
+            text(&rust.stderr),
+            "routing_lib: Exceeds the limit (4300 digits) for integer string conversion: value has 5001 digits; use sys.set_int_max_str_digits() to increase the limit\n"
+        );
+    }
     assert!(
         failures.is_empty(),
         "differential mismatches:\n{}",

@@ -11,9 +11,12 @@
 //! [`cli`] reproduces the Python CLI's stdout, stderr and exit codes so the
 //! differential test can compare them byte for byte.
 //!
-//! The JSON reader here is CPython-compatible rather than `serde_json`'s: it
-//! accepts the `NaN`/`Infinity` literals CPython accepts and reports the same
-//! decoder messages, which the CLI prints verbatim.
+//! The JSON reader is [`pyjson::loads_cpython`], a CPython-compatible scanner
+//! rather than `serde_json`'s: it accepts the `NaN`/`Infinity` literals CPython
+//! accepts and reports the same decoder messages, which the CLI prints verbatim.
+//! A lone surrogate it decodes stays un-encodable exactly like CPython's, so
+//! `check`, `sync` and the `*-tsv` queries fail closed with CPython's
+//! `UnicodeEncodeError` text instead of writing U+FFFD.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -179,6 +182,11 @@ fn py_repr_str(text: &str) -> String {
     let mut out = String::new();
     out.push(quote);
     for letter in text.chars() {
+        if let Some(unit) = pyjson::lone_surrogate(letter) {
+            // CPython prints a lone surrogate as `\ud800` in `repr`.
+            out.push_str(&format!("\\u{unit:04x}"));
+            continue;
+        }
         match letter {
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
@@ -219,327 +227,6 @@ fn py_number_text(number: &Number) -> String {
         "-Infinity" => "-inf".to_string(),
         "NaN" => "nan".to_string(),
         _ => text,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// CPython-compatible JSON reader
-// ---------------------------------------------------------------------------
-
-/// Build a number that keeps its source text, the way `arbitrary_precision`
-/// (and CPython) do; `pyjson::dumps` then renders it exactly like Python.
-fn number_from(text: &str) -> Value {
-    Value::Number(Number::from_string_unchecked(text.to_string()))
-}
-
-/// Parse one JSON document exactly like CPython's `json.loads`.
-///
-/// Object keys keep insertion order, a duplicate key keeps its first position
-/// and takes the last value, and failures carry CPython's decoder messages.
-pub fn py_loads(text: &str) -> Result<Value, String> {
-    let chars: Vec<char> = text.chars().collect();
-    let reader = Reader { chars: &chars };
-    let start = reader.skip_whitespace(0);
-    let (value, end) = reader.value(start)?;
-    let end = reader.skip_whitespace(end);
-    if end != chars.len() {
-        return Err(reader.error("Extra data", end));
-    }
-    Ok(value)
-}
-
-struct Reader<'a> {
-    chars: &'a [char],
-}
-
-impl Reader<'_> {
-    /// `message: line L column C (char N)`, with CPython's 1-based line/column.
-    fn error(&self, message: &str, position: usize) -> String {
-        let mut line = 1usize;
-        let mut column = 1usize;
-        for letter in self.chars.iter().take(position) {
-            if *letter == '\n' {
-                line += 1;
-                column = 0;
-            }
-            column += 1;
-        }
-        format!("{message}: line {line} column {column} (char {position})")
-    }
-
-    fn skip_whitespace(&self, mut index: usize) -> usize {
-        while matches!(self.chars.get(index), Some(' ' | '\t' | '\n' | '\r')) {
-            index += 1;
-        }
-        index
-    }
-
-    fn starts_with(&self, index: usize, text: &str) -> bool {
-        let letters: Vec<char> = text.chars().collect();
-        self.chars.len() >= index + letters.len()
-            && self.chars[index..index + letters.len()] == letters[..]
-    }
-
-    fn value(&self, index: usize) -> Result<(Value, usize), String> {
-        let index = self.skip_whitespace(index);
-        let Some(&letter) = self.chars.get(index) else {
-            return Err(self.error("Expecting value", index));
-        };
-        match letter {
-            '"' => self.string(index),
-            '{' => self.object(index),
-            '[' => self.array(index),
-            _ => self.scalar(index),
-        }
-    }
-
-    fn scalar(&self, index: usize) -> Result<(Value, usize), String> {
-        for (text, value) in [
-            ("null", Value::Null),
-            ("true", Value::Bool(true)),
-            ("false", Value::Bool(false)),
-        ] {
-            if self.starts_with(index, text) {
-                return Ok((value, index + text.len()));
-            }
-        }
-        // CPython accepts these three constants by default; keep them numeric.
-        if self.starts_with(index, "-Infinity") {
-            return Ok((number_from("-1e999"), index + 9));
-        }
-        if self.starts_with(index, "Infinity") {
-            return Ok((number_from("1e999"), index + 8));
-        }
-        if self.starts_with(index, "NaN") {
-            return Ok((number_from("NaN"), index + 3));
-        }
-        match self.number_end(index) {
-            Some(end) => Ok((self.number(index, end), end)),
-            None => Err(self.error("Expecting value", index)),
-        }
-    }
-
-    /// `-?(?:0|[1-9]\d*)(\.\d+)?([eE][-+]?\d+)?`, returning the end offset.
-    fn number_end(&self, index: usize) -> Option<usize> {
-        let mut cursor = index;
-        if self.chars.get(cursor) == Some(&'-') {
-            cursor += 1;
-        }
-        match self.chars.get(cursor) {
-            Some('0') => cursor += 1,
-            Some('1'..='9') => {
-                cursor += 1;
-                while matches!(self.chars.get(cursor), Some('0'..='9')) {
-                    cursor += 1;
-                }
-            }
-            _ => return None,
-        }
-        if self.chars.get(cursor) == Some(&'.') {
-            let digits = cursor + 1;
-            if !matches!(self.chars.get(digits), Some('0'..='9')) {
-                return Some(cursor);
-            }
-            cursor = digits + 1;
-            while matches!(self.chars.get(cursor), Some('0'..='9')) {
-                cursor += 1;
-            }
-        }
-        if matches!(self.chars.get(cursor), Some('e' | 'E')) {
-            let mut exponent = cursor + 1;
-            if matches!(self.chars.get(exponent), Some('+' | '-')) {
-                exponent += 1;
-            }
-            if matches!(self.chars.get(exponent), Some('0'..='9')) {
-                cursor = exponent + 1;
-                while matches!(self.chars.get(cursor), Some('0'..='9')) {
-                    cursor += 1;
-                }
-            }
-        }
-        Some(cursor)
-    }
-
-    fn number(&self, index: usize, end: usize) -> Value {
-        let text: String = self.chars[index..end].iter().collect();
-        let integral = !text.contains(['.', 'e', 'E']);
-        if integral && text != "-0" {
-            number_from(&text)
-        } else if integral {
-            number_from("0")
-        } else {
-            number_from(&text)
-        }
-    }
-
-    fn string(&self, index: usize) -> Result<(Value, usize), String> {
-        let start = index;
-        let mut out = String::new();
-        let mut position = index + 1;
-        loop {
-            let Some(&letter) = self.chars.get(position) else {
-                return Err(self.error("Unterminated string starting at", start));
-            };
-            match letter {
-                '"' => return Ok((Value::String(out), position + 1)),
-                '\\' => {
-                    let escape = position;
-                    position += 1;
-                    let Some(&code) = self.chars.get(position) else {
-                        return Err(self.error("Unterminated string starting at", start));
-                    };
-                    match code {
-                        '"' => {
-                            out.push('"');
-                            position += 1;
-                        }
-                        '\\' => {
-                            out.push('\\');
-                            position += 1;
-                        }
-                        '/' => {
-                            out.push('/');
-                            position += 1;
-                        }
-                        'b' => {
-                            out.push('\u{08}');
-                            position += 1;
-                        }
-                        'f' => {
-                            out.push('\u{0c}');
-                            position += 1;
-                        }
-                        'n' => {
-                            out.push('\n');
-                            position += 1;
-                        }
-                        'r' => {
-                            out.push('\r');
-                            position += 1;
-                        }
-                        't' => {
-                            out.push('\t');
-                            position += 1;
-                        }
-                        'u' => match self.hex4(position + 1) {
-                            None => {
-                                // CPython keeps a malformed `\u` escape literally.
-                                out.push('\\');
-                                out.push('u');
-                                position += 1;
-                            }
-                            Some((first, next)) => {
-                                let (letter, next) = self.combine_surrogates(first, next);
-                                out.push(letter);
-                                position = next;
-                            }
-                        },
-                        _ => return Err(self.error("Invalid \\escape", escape)),
-                    }
-                }
-                control if (control as u32) < 0x20 => {
-                    return Err(self.error("Invalid control character at", position));
-                }
-                other => {
-                    out.push(other);
-                    position += 1;
-                }
-            }
-        }
-    }
-
-    fn hex4(&self, index: usize) -> Option<(u32, usize)> {
-        let mut value = 0u32;
-        for offset in 0..4 {
-            let digit = self.chars.get(index + offset)?.to_digit(16)?;
-            value = value * 16 + digit;
-        }
-        Some((value, index + 4))
-    }
-
-    /// Join a `\uXXXX` pair into one letter; a lone surrogate becomes U+FFFD
-    /// (Rust strings stay valid UTF-8, CPython would keep the surrogate).
-    fn combine_surrogates(&self, first: u32, next: usize) -> (char, usize) {
-        if (0xd800..0xdc00).contains(&first)
-            && self.chars.get(next) == Some(&'\\')
-            && self.chars.get(next + 1) == Some(&'u')
-            && let Some((second, after)) = self.hex4(next + 2)
-            && (0xdc00..0xe000).contains(&second)
-        {
-            let code = 0x1_0000 + ((first - 0xd800) << 10) + (second - 0xdc00);
-            return (char::from_u32(code).unwrap_or('\u{fffd}'), after);
-        }
-        let letter = char::from_u32(first).unwrap_or('\u{fffd}');
-        let letter = if (0xd800..0xe000).contains(&first) {
-            '\u{fffd}'
-        } else {
-            letter
-        };
-        (letter, next)
-    }
-
-    fn object(&self, index: usize) -> Result<(Value, usize), String> {
-        let mut map = Map::new();
-        let mut position = self.skip_whitespace(index + 1);
-        if self.chars.get(position) == Some(&'}') {
-            return Ok((Value::Object(map), position + 1));
-        }
-        loop {
-            if self.chars.get(position) != Some(&'"') {
-                return Err(self.error(
-                    "Expecting property name enclosed in double quotes",
-                    position,
-                ));
-            }
-            let (key, next) = self.string(position)?;
-            let Value::String(key) = key else {
-                unreachable!("string() returns a string");
-            };
-            position = self.skip_whitespace(next);
-            if self.chars.get(position) != Some(&':') {
-                return Err(self.error("Expecting ':' delimiter", position));
-            }
-            let (value, next) = self.value(position + 1)?;
-            map.insert(key, value);
-            position = self.skip_whitespace(next);
-            match self.chars.get(position) {
-                Some('}') => return Ok((Value::Object(map), position + 1)),
-                Some(',') => {
-                    let comma = position;
-                    position = self.skip_whitespace(position + 1);
-                    if self.chars.get(position) == Some(&'}') {
-                        return Err(
-                            self.error("Illegal trailing comma before end of object", comma)
-                        );
-                    }
-                }
-                _ => return Err(self.error("Expecting ',' delimiter", position)),
-            }
-        }
-    }
-
-    fn array(&self, index: usize) -> Result<(Value, usize), String> {
-        let mut items = Vec::new();
-        let mut position = self.skip_whitespace(index + 1);
-        if self.chars.get(position) == Some(&']') {
-            return Ok((Value::Array(items), position + 1));
-        }
-        loop {
-            let (value, next) = self.value(position)?;
-            items.push(value);
-            position = self.skip_whitespace(next);
-            match self.chars.get(position) {
-                Some(']') => return Ok((Value::Array(items), position + 1)),
-                Some(',') => {
-                    let comma = position;
-                    position = self.skip_whitespace(position + 1);
-                    if self.chars.get(position) == Some(&']') {
-                        return Err(self.error("Illegal trailing comma before end of array", comma));
-                    }
-                }
-                _ => return Err(self.error("Expecting ',' delimiter", position)),
-            }
-        }
     }
 }
 
@@ -663,7 +350,7 @@ fn check_efforts(spec: &Value, gate: &str, allowed: &[String]) -> Result<(), Str
 /// Validate `routing.json` in `skill_dir` and return it, failing closed.
 pub fn load(skill_dir: &Path) -> Result<Value, String> {
     let text = read(&abspath(skill_dir).join("routing.json"))?;
-    let cfg = py_loads(&text)?;
+    let cfg = pyjson::loads_cpython(&text)?;
     if !cfg.is_object()
         || cfg
             .get("schema_version")
@@ -839,9 +526,9 @@ pub fn load(skill_dir: &Path) -> Result<Value, String> {
         let Some(specs) = ui[gate].as_array().filter(|specs| !specs.is_empty()) else {
             return Err(list_problem);
         };
-        let mut seen: Vec<Option<&str>> = Vec::new();
+        let mut seen: Vec<Option<&Value>> = Vec::new();
         for spec in specs {
-            let name = spec.get("route").and_then(Value::as_str);
+            let name = spec.get("route");
             if seen.contains(&name) {
                 return Err(list_problem.clone());
             }
@@ -857,7 +544,9 @@ pub fn load(skill_dir: &Path) -> Result<Value, String> {
                     && !(position == 0 && pending(value))
             });
             if !ready {
-                let shown = name.map_or_else(|| "None".to_string(), py_repr_str);
+                let shown = spec
+                    .get("route")
+                    .map_or_else(|| "None".to_string(), py_repr);
                 return Err(format!(
                     "ui_gates {gate} route {shown} is not an active model/option_key route or is a pending primary"
                 ));
@@ -1497,10 +1186,11 @@ pub fn render_skill(text: &str, cfg: &Value) -> Result<String, String> {
     let block: Vec<String> = render_block(cfg)?.split('\n').map(str::to_string).collect();
     rendered.splice(top..=bottom, block);
     let out = rendered.join("\n");
-    if out.len() > MAX_SKILL {
+    let encoded = pyjson::encode_utf8(&out)?;
+    if encoded.len() > MAX_SKILL {
         return Err(format!(
             "rendered SKILL.md is {} bytes (max {MAX_SKILL})",
-            out.len()
+            encoded.len()
         ));
     }
     Ok(out)
@@ -1509,7 +1199,7 @@ pub fn render_skill(text: &str, cfg: &Value) -> Result<String, String> {
 /// Re-pin the `model` field of `opencode/opencode.json`, keeping its layout.
 pub fn render_opencode(text: &str, cfg: &Value) -> Result<String, String> {
     let problem = "opencode/opencode.json is not valid JSON".to_string();
-    let data = py_loads(text).map_err(|_| problem.clone())?;
+    let data = pyjson::loads_cpython(text).map_err(|_| problem.clone())?;
     let Some(agents) = data.get("agents").filter(|value| value.is_object()) else {
         return Err("opencode/opencode.json needs an agents.implementer entry".to_string());
     };
@@ -1580,13 +1270,14 @@ pub fn write(path: &Path, text: &str) -> Result<(), String> {
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
     let fail = |error: &std::io::Error| format!("cannot write {name}: {}", os_error(error, &tmp));
+    let bytes = pyjson::encode_utf8(text)?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&tmp)
         .map_err(|error| fail(&error))?;
-    let written = file.write_all(text.as_bytes());
+    let written = file.write_all(bytes.as_bytes());
     drop(file);
     if let Err(error) = written {
         let _ = fs::remove_file(&tmp);
@@ -1616,6 +1307,18 @@ pub fn sync(skill_dir: &Path) -> Result<Value, String> {
 
 fn tsv(fields: &[&str]) -> String {
     fields.join("\t")
+}
+
+/// `print()` one line.
+///
+/// CPython encodes the whole argument before writing it, so a lone surrogate
+/// fails here with its codec message, after the lines already printed.
+fn emit(line: &str) -> Result<(), String> {
+    let bytes = pyjson::encode_utf8(line)?;
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(bytes.as_bytes());
+    let _ = stdout.write_all(b"\n");
+    Ok(())
 }
 
 /// Run one `ds-skills routing --skill-dir DIR <cmd>` invocation.
@@ -1658,14 +1361,15 @@ fn dispatch(skill_dir: &Path, args: &[String]) -> Result<u8, String> {
             if rest.len() != 2 || rest[1].is_empty() {
                 return Err("check-triggers needs GATE and a non-empty RAW".to_string());
             }
-            println!("{}", parse_triggers(&rest[0], &rest[1], false)?.join(","));
+            emit(&parse_triggers(&rest[0], &rest[1], false)?.join(","))?;
             Ok(0)
         }
         "opencode-config" => {
             let path = abspath(skill_dir).join("opencode").join("opencode.json");
             let text = render_opencode(&read(&path)?, &load(skill_dir)?)?;
+            let bytes = pyjson::encode_utf8(&text)?;
             let mut stdout = std::io::stdout().lock();
-            let _ = stdout.write_all(text.as_bytes());
+            let _ = stdout.write_all(bytes.as_bytes());
             if !text.ends_with('\n') {
                 let _ = stdout.write_all(b"\n");
             }
@@ -1678,63 +1382,51 @@ fn dispatch(skill_dir: &Path, args: &[String]) -> Result<u8, String> {
                 "impl-tsv" => {
                     let imp = implementer(&cfg)?;
                     let max_cost = imp.max_cost_text();
-                    println!(
-                        "{}",
-                        tsv(&[
-                            &imp.route,
-                            &imp.provider,
-                            &imp.model,
-                            &imp.model_id,
-                            &imp.effort,
-                            &imp.pinned,
-                            &imp.driver_kind,
-                            &max_cost,
-                        ])
-                    );
+                    emit(&tsv(&[
+                        &imp.route,
+                        &imp.provider,
+                        &imp.model,
+                        &imp.model_id,
+                        &imp.effort,
+                        &imp.pinned,
+                        &imp.driver_kind,
+                        &max_cost,
+                    ]))?;
                     Ok(0)
                 }
                 "gate-tsv" if rest.len() == 1 => {
                     let contract = gate_contract(&cfg, &rest[0])?;
-                    println!("{}", tsv(&contract.fields()));
+                    emit(&tsv(&contract.fields()))?;
                     Ok(0)
                 }
                 "ui-gate-tsv" if rest.len() == 1 => {
                     for contract in gate_contracts(&cfg, &rest[0], true)? {
-                        println!("{}", tsv(&contract.fields()));
+                        emit(&tsv(&contract.fields()))?;
                     }
                     Ok(0)
                 }
                 "conductor-tsv" => {
                     let cond = conductor(&cfg)?;
-                    println!(
-                        "{}",
-                        tsv(&[
-                            &cond.provider,
-                            &cond.route,
-                            &cond.model,
-                            &cond.option_key,
-                            &cond.effort,
-                            &cond.label,
-                            &cond.driver_kind,
-                        ])
-                    );
+                    emit(&tsv(&[
+                        &cond.provider,
+                        &cond.route,
+                        &cond.model,
+                        &cond.option_key,
+                        &cond.effort,
+                        &cond.label,
+                        &cond.driver_kind,
+                    ]))?;
                     Ok(0)
                 }
                 "effort" if matches!(rest.len(), 2 | 3) => {
                     let trigger = rest.len() == 3 && !matches!(rest[2].as_str(), "" | "0");
-                    println!(
-                        "{}",
-                        effort_for(&cfg, &rest[0], &rest[1], trigger, false, None)?
-                    );
+                    emit(&effort_for(&cfg, &rest[0], &rest[1], trigger, false, None)?)?;
                     Ok(0)
                 }
                 "ui-effort" if matches!(rest.len(), 2..=4) => {
                     let trigger = rest.len() >= 3 && !matches!(rest[2].as_str(), "" | "0");
                     let route = rest.get(3).map(String::as_str);
-                    println!(
-                        "{}",
-                        effort_for(&cfg, &rest[0], &rest[1], trigger, true, route)?
-                    );
+                    emit(&effort_for(&cfg, &rest[0], &rest[1], trigger, true, route)?)?;
                     Ok(0)
                 }
                 _ => {
