@@ -1,0 +1,612 @@
+//! CPython-compatible `json.dumps` and `json.loads` for [`serde_json::Value`].
+//!
+//! The ports call this module instead of `serde_json::to_string` so their
+//! output stays byte-identical to the Python helpers they replace: same
+//! separators, indentation, key sorting, ASCII escaping and float `repr`.
+
+use std::cmp::Ordering;
+
+use serde_json::Value;
+
+/// Options mirroring the `json.dumps` keyword arguments the helpers use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DumpOpts {
+    /// Spaces per nesting level; `None` keeps everything on one line.
+    pub indent: Option<usize>,
+    /// Sort object keys by Unicode code point.
+    pub sort_keys: bool,
+    /// Escape every non-ASCII character as `\uXXXX`.
+    pub ensure_ascii: bool,
+    /// Explicit `(item_separator, key_separator)` pair.
+    pub separators: Option<(String, String)>,
+}
+
+impl Default for DumpOpts {
+    /// Python's defaults: no indent, insertion order, ASCII escapes.
+    fn default() -> Self {
+        Self {
+            indent: None,
+            sort_keys: false,
+            ensure_ascii: true,
+            separators: None,
+        }
+    }
+}
+
+/// Render `value` exactly like CPython's `json.dumps` with these options.
+pub fn dumps(value: &Value, opts: &DumpOpts) -> String {
+    let mut out = String::new();
+    let (item_sep, key_sep) = separators(opts);
+    write_value(&mut out, value, opts, item_sep, key_sep, 0);
+    out
+}
+
+/// Parse one JSON document, keeping object keys in insertion order.
+///
+/// Duplicate keys resolve like a Python dict: the first position is kept and
+/// the last value wins.
+///
+/// `serde_json` runs with `arbitrary_precision` so a number keeps its source
+/// text: its own fast float parser is up to one ulp off, which would break the
+/// byte-identical guarantee, while the text path uses Rust's correctly rounded
+/// `f64` parser.
+pub fn loads(text: &str) -> Result<Value, String> {
+    serde_json::from_str(text).map_err(|error| error.to_string())
+}
+
+/// Python's default separators depend on whether output is indented.
+fn separators(opts: &DumpOpts) -> (&str, &str) {
+    match &opts.separators {
+        Some((item, key)) => (item.as_str(), key.as_str()),
+        None if opts.indent.is_some() => (",", ": "),
+        None => (", ", ": "),
+    }
+}
+
+fn write_value(
+    out: &mut String,
+    value: &Value,
+    opts: &DumpOpts,
+    item_sep: &str,
+    key_sep: &str,
+    level: usize,
+) {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(true) => out.push_str("true"),
+        Value::Bool(false) => out.push_str("false"),
+        Value::Number(number) => write_number(out, number),
+        Value::String(text) => write_string(out, text, opts.ensure_ascii),
+        Value::Array(items) => write_array(out, items, opts, item_sep, key_sep, level),
+        Value::Object(map) => write_object(out, map, opts, item_sep, key_sep, level),
+    }
+}
+
+fn write_array(
+    out: &mut String,
+    items: &[Value],
+    opts: &DumpOpts,
+    item_sep: &str,
+    key_sep: &str,
+    level: usize,
+) {
+    if items.is_empty() {
+        out.push_str("[]");
+        return;
+    }
+    out.push('[');
+    if let Some(indent) = opts.indent {
+        let newline_indent = newline_indent(indent, level + 1);
+        out.push_str(&newline_indent);
+        for (index, item) in items.iter().enumerate() {
+            if index > 0 {
+                out.push_str(item_sep);
+                out.push_str(&newline_indent);
+            }
+            write_value(out, item, opts, item_sep, key_sep, level + 1);
+        }
+        out.push('\n');
+        out.push_str(&" ".repeat(indent * level));
+        out.push(']');
+    } else {
+        for (index, item) in items.iter().enumerate() {
+            if index > 0 {
+                out.push_str(item_sep);
+            }
+            write_value(out, item, opts, item_sep, key_sep, level);
+        }
+        out.push(']');
+    }
+}
+
+fn write_object(
+    out: &mut String,
+    map: &serde_json::Map<String, Value>,
+    opts: &DumpOpts,
+    item_sep: &str,
+    key_sep: &str,
+    level: usize,
+) {
+    if map.is_empty() {
+        out.push_str("{}");
+        return;
+    }
+    let mut keys: Vec<&String> = map.keys().collect();
+    if opts.sort_keys {
+        // `str` orders by UTF-8 bytes, which is Unicode code point order.
+        keys.sort();
+    }
+    out.push('{');
+    if let Some(indent) = opts.indent {
+        let newline_indent = newline_indent(indent, level + 1);
+        out.push_str(&newline_indent);
+        for (index, key) in keys.iter().enumerate() {
+            if index > 0 {
+                out.push_str(item_sep);
+                out.push_str(&newline_indent);
+            }
+            write_string(out, key, opts.ensure_ascii);
+            out.push_str(key_sep);
+            let value = map.get(key.as_str()).expect("key from the same map");
+            write_value(out, value, opts, item_sep, key_sep, level + 1);
+        }
+        out.push('\n');
+        out.push_str(&" ".repeat(indent * level));
+        out.push('}');
+    } else {
+        for (index, key) in keys.iter().enumerate() {
+            if index > 0 {
+                out.push_str(item_sep);
+            }
+            write_string(out, key, opts.ensure_ascii);
+            out.push_str(key_sep);
+            let value = map.get(key.as_str()).expect("key from the same map");
+            write_value(out, value, opts, item_sep, key_sep, level);
+        }
+        out.push('}');
+    }
+}
+
+fn newline_indent(indent: usize, level: usize) -> String {
+    let mut text = String::with_capacity(indent * level + 1);
+    text.push('\n');
+    text.push_str(&" ".repeat(indent * level));
+    text
+}
+
+fn write_number(out: &mut String, number: &serde_json::Number) {
+    if let Some(int) = number.as_i64() {
+        out.push_str(&int.to_string());
+    } else if let Some(uint) = number.as_u64() {
+        out.push_str(&uint.to_string());
+    } else if let Some(float) = number.as_f64() {
+        out.push_str(&format_float(float));
+    } else {
+        // `arbitrary_precision` keeps out-of-range literals (`1e999`) verbatim
+        // and hides them from `as_f64`, so parse the text Python-style.
+        let text = number.to_string();
+        match text.parse::<f64>() {
+            Ok(float) => out.push_str(&format_float(float)),
+            Err(_) => out.push_str(&text),
+        }
+    }
+}
+
+const HEX_DIGITS: [u8; 16] = *b"0123456789abcdef";
+
+fn write_string(out: &mut String, text: &str, ensure_ascii: bool) {
+    out.push('"');
+    for letter in text.chars() {
+        match letter {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            control if (control as u32) < 0x20 => push_unicode_escape(out, control as u32),
+            wide if ensure_ascii && (wide as u32) > 0x7e => {
+                let code = wide as u32;
+                if code < 0x1_0000 {
+                    push_unicode_escape(out, code);
+                } else {
+                    let offset = code - 0x1_0000;
+                    push_unicode_escape(out, 0xd800 + (offset >> 10));
+                    push_unicode_escape(out, 0xdc00 + (offset & 0x3ff));
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+}
+
+fn push_unicode_escape(out: &mut String, code: u32) {
+    out.push_str("\\u");
+    for shift in [12, 8, 4, 0] {
+        out.push(HEX_DIGITS[((code >> shift) & 0xf) as usize] as char);
+    }
+}
+
+/// Python's `float.__repr__`: shortest round-trip digits, scientific notation
+/// outside decimal exponents `-4..16`, integral values keep a `.0`.
+fn format_float(number: f64) -> String {
+    if number.is_nan() {
+        return "NaN".to_string();
+    }
+    if number.is_infinite() {
+        return if number.is_sign_negative() {
+            "-Infinity".to_string()
+        } else {
+            "Infinity".to_string()
+        };
+    }
+    let negative = number.is_sign_negative();
+    let magnitude = number.abs();
+    if magnitude == 0.0 {
+        return if negative { "-0.0" } else { "0.0" }.to_string();
+    }
+    let (digits, exponent) = shortest_digits(magnitude);
+    let mut out = String::new();
+    if negative {
+        out.push('-');
+    }
+    if !(-4..16).contains(&exponent) {
+        out.push(char::from(digits[0] + b'0'));
+        if digits.len() > 1 {
+            out.push('.');
+            push_digits(&mut out, &digits[1..]);
+        }
+        push_exponent(&mut out, exponent);
+    } else if exponent >= 0 {
+        let int_len = exponent as usize + 1;
+        if digits.len() <= int_len {
+            push_digits(&mut out, &digits);
+            for _ in digits.len()..int_len {
+                out.push('0');
+            }
+            out.push_str(".0");
+        } else {
+            push_digits(&mut out, &digits[..int_len]);
+            out.push('.');
+            push_digits(&mut out, &digits[int_len..]);
+        }
+    } else {
+        out.push_str("0.");
+        for _ in 0..(-exponent - 1) {
+            out.push('0');
+        }
+        push_digits(&mut out, &digits);
+    }
+    out
+}
+
+fn push_digits(out: &mut String, digits: &[u8]) {
+    for digit in digits {
+        out.push(char::from(*digit + b'0'));
+    }
+}
+
+/// Shortest round-trip decimal digits of a finite, positive float, plus the
+/// decimal exponent `E` of the leading digit (`value = d.ddd * 10^E`).
+///
+/// This is CPython's `dtoa` mode 0, which is *not* the same as Rust's shortest
+/// form: when several decimal strings of the same length round-trip, `dtoa`
+/// keeps the truncated one whenever it already sits inside the rounding
+/// interval, so `{:e}` disagrees on the last digit for some floats. Precision
+/// `p` is the first whose truncation, or its upper neighbour, lies inside the
+/// half-ulp interval of the float.
+fn shortest_digits(value: f64) -> (Vec<u8>, i32) {
+    let bits = value.to_bits();
+    let biased = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = bits & ((1u64 << 52) - 1);
+    let (mantissa, exponent) = if biased == 0 {
+        (fraction, -1074)
+    } else {
+        ((1u64 << 52) | fraction, biased - 1075)
+    };
+    // A decimal exactly halfway between two floats rounds to the even one.
+    let inclusive = mantissa % 2 == 0;
+    // At a power of two the gap below is half the gap above.
+    let power_of_two = mantissa == (1u64 << 52) && biased != 0;
+
+    // value = mantissa * 2^exponent = digits * 10^decimal_exponent, exactly.
+    let mut integer = Big::from_u64(mantissa);
+    let decimal_exponent = if exponent >= 0 {
+        integer.mul_pow(2, exponent as u32);
+        0
+    } else {
+        integer.mul_pow(5, exponent.unsigned_abs());
+        exponent
+    };
+    let digits = integer.digits();
+    let leading = digits.len() as i32 - 1 + decimal_exponent;
+
+    // Half an ulp in the units used by the stopping tests, where the tail is
+    // the digits after the current precision: 2^(exponent-1) * 10^(-decimal_exponent).
+    // That is a half-integer when `exponent <= 0`, so the tests scale by 10.
+    let (bound, half_unit) = if exponent >= 1 {
+        let mut bound = Big::from_u64(1);
+        bound.mul_pow(2, (exponent - 1) as u32);
+        (bound, 1u32)
+    } else {
+        // 5^(1-exponent) / 10
+        let mut bound = Big::from_u64(5);
+        bound.mul_pow(5, exponent.unsigned_abs());
+        (bound, 10u32)
+    };
+
+    let length = digits.len();
+    for precision in 1..=17usize {
+        let taken = precision.min(length);
+        let mut value = parse_digits(&digits[..taken]);
+        if precision > length {
+            value *= 10u128.pow((precision - length) as u32);
+        }
+        let tail = &digits[taken..];
+        let tail_digits = Big::from_digits(tail);
+        let tail_scale = powers_of_ten(tail.len());
+
+        // `tail` is the fraction after the truncation, in units of 10^-len(tail);
+        // both comparisons below are against the same bound.
+        let low_multiplier = half_unit * if power_of_two { 2 } else { 1 };
+        let low = match compare_scaled(&tail_digits, low_multiplier, &bound) {
+            Ordering::Less => true,
+            Ordering::Equal => inclusive,
+            Ordering::Greater => false,
+        };
+        let mut complement = tail_scale.clone();
+        complement.sub(&tail_digits);
+        let high = match compare_scaled(&complement, half_unit, &bound) {
+            Ordering::Less => true,
+            Ordering::Equal => inclusive,
+            Ordering::Greater => false,
+        };
+        if !low && !high {
+            continue;
+        }
+        let round_up = if low && high {
+            let mut twice = tail_digits.clone();
+            twice.mul_small(2);
+            match twice.cmp(&tail_scale) {
+                Ordering::Less => false,
+                Ordering::Greater => true,
+                Ordering::Equal => value % 2 == 1,
+            }
+        } else {
+            high
+        };
+        if round_up {
+            value += 1;
+        }
+        let mut rendered = value.to_string();
+        let mut exponent_out = leading;
+        if rendered.len() > precision {
+            // 999 -> 1000: one more digit, so the leading exponent moves up.
+            rendered.truncate(1);
+            exponent_out += 1;
+        }
+        let digit_values = rendered.bytes().map(|byte| byte - b'0').collect();
+        return (digit_values, exponent_out);
+    }
+    (digits, leading)
+}
+
+fn parse_digits(digits: &[u8]) -> u128 {
+    digits
+        .iter()
+        .fold(0u128, |value, digit| value * 10 + u128::from(*digit))
+}
+
+fn powers_of_ten(power: usize) -> Big {
+    let mut value = Big::from_u64(1);
+    value.mul_pow(10, power as u32);
+    value
+}
+
+/// Compare `value * factor` with `bound`.
+fn compare_scaled(value: &Big, factor: u32, bound: &Big) -> Ordering {
+    let mut value = value.clone();
+    value.mul_small(factor);
+    value.cmp(bound)
+}
+
+/// Base-10^9 unsigned integer: exact decimal arithmetic for [`shortest_digits`].
+///
+/// Floats need at most 767 significant digits, so a handful of limbs is enough;
+/// only multiplication by small factors, subtraction and comparison are needed.
+#[derive(Clone, PartialEq, Eq)]
+struct Big {
+    /// Little-endian base-10^9 limbs, with no trailing zero limb.
+    limbs: Vec<u32>,
+}
+
+const BIG_BASE: u64 = 1_000_000_000;
+
+impl Big {
+    fn from_u64(value: u64) -> Self {
+        let mut limbs = Vec::new();
+        let mut rest = value;
+        while rest > 0 {
+            limbs.push((rest % BIG_BASE) as u32);
+            rest /= BIG_BASE;
+        }
+        Self { limbs }
+    }
+
+    fn from_digits(digits: &[u8]) -> Self {
+        let mut limbs = Vec::new();
+        let mut chunk = 0u64;
+        let mut width = 0u32;
+        for digit in digits.iter().rev() {
+            chunk += u64::from(*digit) * 10u64.pow(width);
+            width += 1;
+            if width == 9 {
+                limbs.push(chunk as u32);
+                chunk = 0;
+                width = 0;
+            }
+        }
+        if width > 0 {
+            limbs.push(chunk as u32);
+        }
+        let mut value = Self { limbs };
+        value.normalize();
+        value
+    }
+
+    fn digits(&self) -> Vec<u8> {
+        let mut digits = Vec::new();
+        if let Some((last, rest)) = self.limbs.split_last() {
+            digits.extend(last.to_string().bytes().map(|byte| byte - b'0'));
+            for limb in rest.iter().rev() {
+                digits.extend(format!("{limb:09}").bytes().map(|byte| byte - b'0'));
+            }
+        }
+        digits
+    }
+
+    fn normalize(&mut self) {
+        while self.limbs.last() == Some(&0) {
+            self.limbs.pop();
+        }
+    }
+
+    fn mul_small(&mut self, factor: u32) {
+        if self.limbs.is_empty() || factor == 1 {
+            return;
+        }
+        let mut carry = 0u64;
+        for limb in &mut self.limbs {
+            let product = u64::from(*limb) * u64::from(factor) + carry;
+            *limb = (product % BIG_BASE) as u32;
+            carry = product / BIG_BASE;
+        }
+        while carry > 0 {
+            self.limbs.push((carry % BIG_BASE) as u32);
+            carry /= BIG_BASE;
+        }
+    }
+
+    fn mul_pow(&mut self, base: u32, times: u32) {
+        for _ in 0..times {
+            self.mul_small(base);
+        }
+    }
+
+    fn cmp(&self, other: &Self) -> Ordering {
+        if self.limbs.len() != other.limbs.len() {
+            return self.limbs.len().cmp(&other.limbs.len());
+        }
+        for (left, right) in self.limbs.iter().rev().zip(other.limbs.iter().rev()) {
+            match left.cmp(right) {
+                Ordering::Equal => {}
+                other => return other,
+            }
+        }
+        Ordering::Equal
+    }
+
+    /// `self -= other`; `other` must not be larger than `self`.
+    fn sub(&mut self, other: &Self) {
+        let mut borrow = 0i64;
+        for (index, limb) in self.limbs.iter_mut().enumerate() {
+            let subtrahend = other.limbs.get(index).copied().unwrap_or(0) as i64;
+            let mut difference = i64::from(*limb) - subtrahend - borrow;
+            if difference < 0 {
+                difference += BIG_BASE as i64;
+                borrow = 1;
+            } else {
+                borrow = 0;
+            }
+            *limb = difference as u32;
+        }
+        self.normalize();
+    }
+}
+
+fn push_exponent(out: &mut String, exponent: i32) {
+    out.push('e');
+    out.push(if exponent < 0 { '-' } else { '+' });
+    let magnitude = exponent.unsigned_abs();
+    if magnitude < 10 {
+        out.push('0');
+    }
+    out.push_str(&magnitude.to_string());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn float(value: f64) -> String {
+        format_float(value)
+    }
+
+    fn string(text: &str, ensure_ascii: bool) -> String {
+        let mut out = String::new();
+        write_string(&mut out, text, ensure_ascii);
+        out
+    }
+
+    #[test]
+    fn floats_match_python_repr() {
+        let cases: &[(f64, &str)] = &[
+            (0.0, "0.0"),
+            (-0.0, "-0.0"),
+            (1.0, "1.0"),
+            (100.0, "100.0"),
+            (-2.5, "-2.5"),
+            (0.1, "0.1"),
+            (1e-4, "0.0001"),
+            (1e-5, "1e-05"),
+            (std::f64::consts::PI, "3.141592653589793"),
+            (1e15, "1000000000000000.0"),
+            (1e16, "1e+16"),
+            (1.5e16, "1.5e+16"),
+            (123456789012345678.0, "1.2345678901234568e+17"),
+            (5e-324, "5e-324"),
+            (1.7976931348623157e308, "1.7976931348623157e+308"),
+            (2.2250738585072014e-308, "2.2250738585072014e-308"),
+            (1e100, "1e+100"),
+            (1.2345678901234e-7, "1.2345678901234e-07"),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(&float(*value), expected, "float {value:?}");
+        }
+    }
+
+    #[test]
+    fn strings_escape_like_python() {
+        assert_eq!(string("plain", true), "\"plain\"");
+        assert_eq!(string("a\"b\\c", true), "\"a\\\"b\\\\c\"");
+        assert_eq!(string("\n\r\t\u{08}\u{0c}", true), "\"\\n\\r\\t\\b\\f\"");
+        assert_eq!(string("a\u{1}b", true), "\"a\\u0001b\"");
+        assert_eq!(string("\u{7f}", true), "\"\\u007f\"");
+        assert_eq!(string("\u{7f}", false), "\"\u{7f}\"");
+        assert_eq!(string("é", true), "\"\\u00e9\"");
+        assert_eq!(string("é", false), "\"é\"");
+        assert_eq!(string("中", true), "\"\\u4e2d\"");
+        assert_eq!(string("😀", true), "\"\\ud83d\\ude00\"");
+        assert_eq!(string("😀", false), "\"😀\"");
+        assert_eq!(string("~ <>&", true), "\"~ <>&\"");
+        assert_eq!(string("\u{2028}\u{2029}", true), "\"\\u2028\\u2029\"");
+    }
+
+    #[test]
+    fn integral_floats_keep_a_dot() {
+        let value = loads("[1.0, 1e15, -0.0]").expect("valid JSON");
+        assert_eq!(
+            dumps(&value, &DumpOpts::default()),
+            "[1.0, 1000000000000000.0, -0.0]"
+        );
+    }
+
+    #[test]
+    fn nan_and_infinity_fall_back_to_python_spelling() {
+        assert_eq!(float(f64::NAN), "NaN");
+        assert_eq!(float(f64::INFINITY), "Infinity");
+        assert_eq!(float(f64::NEG_INFINITY), "-Infinity");
+    }
+}

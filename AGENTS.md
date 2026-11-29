@@ -17,6 +17,10 @@ cargo test --manifest-path crates/ds-agent-docs/Cargo.toml  # Rust CLI tests
 cargo clippy --manifest-path crates/ds-agent-docs/Cargo.toml --all-targets -- -D warnings  # Rust lint gate
 cargo fmt --manifest-path crates/ds-agent-docs/Cargo.toml --check  # Rust formatting gate
 cargo install --path crates/ds-agent-docs  # install the ds-agent-docs CLI from this checkout
+cargo test --manifest-path crates/ds-skills/Cargo.toml  # ds-skills CLI tests (incl. the Python JSON differential)
+cargo clippy --manifest-path crates/ds-skills/Cargo.toml --all-targets -- -D warnings  # ds-skills lint gate
+cargo fmt --manifest-path crates/ds-skills/Cargo.toml --check  # ds-skills formatting gate
+cargo install --locked --path crates/ds-skills  # install the ds-skills CLI from this checkout
 bash skills/ds-dev-protocol/tests/smoke.sh  # ds-dev-protocol smoke tests (fake CLIs)
 python3 -I skills/ds-dev-protocol/scripts/routing_lib.py check  # routing.json vs its derived files: 0 in sync, 1 drifted
 python3 -I skills/ds-dev-protocol/scripts/routing_lib.py sync   # rewrite opencode/opencode.json + the SKILL.md routing block
@@ -95,6 +99,9 @@ skills/ds-media-cleanup/           SKILL.md, references/ (naming-and-jargon.md)
 skills/ds-storage-audit/           SKILL.md, references/ (os-locations.md, safety-classification.md)
 crates/ds-agent-docs/             Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, audit/, collect/,
                           git.rs, redact.rs, repo.rs)
+crates/ds-skills/                Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, pyjson.rs, routing.rs,
+                          task_protocol.rs, review_task.rs, depup.rs, gate.rs, implement.rs,
+                          premerge.rs, evals.rs), tests/ (pyjson_tests.rs, fixtures/)
 ```
 
 `.githooks/pre-commit` (executable 0755) keeps `routing.json` and its derived `opencode/opencode.json` and `SKILL.md`
@@ -108,9 +115,10 @@ regions staged together; enable it once per clone with `git config core.hooksPat
   skill loads `task-profile.json`.
 - `SKILL.md` frontmatter keeps `name` (matching the `ds-*` folder name) and `description`;
   `ds-deps-upgrade` also declares `allowed-tools`, `license` and `disable-model-invocation`.
-- Python helpers under `skills/` are stdlib-only and must run on 3.9+. `crates/ds-agent-docs/` is the
-  explicit exception: it is a Rust crate with its own `Cargo.toml`, `Cargo.lock` and dependencies, and it
-  stays outside `skills/` so the text-only skill sync never carries build output.
+- Python helpers under `skills/` are stdlib-only and must run on 3.9+. `crates/ds-agent-docs/` and
+  `crates/ds-skills/` are the explicit exceptions: each is one Rust crate per directory with its own
+  `Cargo.toml`, `Cargo.lock` and dependencies, and they stay outside `skills/` so the text-only skill
+  sync never carries build output.
 - `skills/ds-dev-protocol/routing.json` (`schema_version` 1) is the only place a model route, provider, option
   key, driver kind, cost cap, tier/trigger effort or UI gate chain is defined; live instances come only from
   T3 Code's `orchestrator_capabilities`. `scripts/routing_lib.py` validates it, fails closed,
@@ -131,6 +139,8 @@ regions staged together; enable it once per clone with `git config core.hooksPat
 - Run the collector and checker tests after touching `ds-agent-docs` scripts or tests.
 - Run `cargo test`, `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` after touching
   `crates/ds-agent-docs`.
+- Run `cargo test`, `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` after touching
+  `crates/ds-skills`.
 - Run `bash skills/ds-dev-protocol/tests/smoke.sh` after touching `ds-dev-protocol` scripts or tests.
 - Keep documentation accurate to the code: file names, commands and flags.
 
@@ -139,5 +149,6 @@ regions staged together; enable it once per clone with `git config core.hooksPat
 - Commit `__pycache__/`, `graft/.cache/`, run state, transcripts, secrets or home-directory paths.
 - Rename or move a skill folder without updating all sibling references and tests, or link whole
   skills directories into a harness root.
-- Add a dependency, a package manifest, or a build step under `skills/` (`crates/ds-agent-docs/` is the
-  explicit exception and keeps its own Cargo manifest, dependencies and release build).
+- Add a dependency, a package manifest, or a build step under `skills/` (`crates/ds-agent-docs/` and
+  `crates/ds-skills/` are the explicit exceptions: one Rust crate per directory, each keeping its own Cargo
+  manifest, dependencies and release build).
