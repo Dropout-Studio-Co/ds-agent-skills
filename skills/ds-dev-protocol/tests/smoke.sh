@@ -99,7 +99,7 @@ chk "build_fixtures --check" bash -c "cd '$EVALS' && python3 -I -B build_fixture
 chk "evals inputs.sha256" bash -c "cd '$EVALS' && shasum -a 256 -c inputs.sha256 >/dev/null"
 chk "tests/test_evals.py" bash -c "python3 -I -B -m unittest discover -s '$TESTS' -p 'test_evals.py' >/dev/null 2>&1"
 if [ -x /usr/bin/python3 ]; then chk "tests/test_evals.py (system /usr/bin/python3)" bash -c "/usr/bin/python3 -I -B -m unittest discover -s '$TESTS' -p 'test_evals.py' >/dev/null 2>&1"; fi
-if [ "${DS_SKIP_TIMING_FIXTURE:-}" = 1 ]; then printf 'skip evals/fixture-check.sh (DS_SKIP_TIMING_FIXTURE=1: review-race repro is timing-dependent)\n'; else chk "evals/fixture-check.sh" bash "$EVALS/fixture-check.sh"; fi
+chk "evals/fixture-check.sh" bash "$EVALS/fixture-check.sh"
 chk "zero __pycache__ before the suites" bash -c "[ -z \"\$(find '$ROOT' -name __pycache__ -print -quit)\" ]"
 # --- routing source of truth: static contract, guard, sync, validation, alt-routing and commit hook ---
 RLIB=$SCRIPT/routing_lib.py

@@ -250,8 +250,6 @@ class FixtureSetTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_fixture_check(self):
-        if os.environ.get("DS_SKIP_TIMING_FIXTURE") == "1":
-            self.skipTest("review-race repro is timing-dependent; tracked separately")
         done = run("bash", EVALS / "fixture-check.sh")
         self.assertEqual(done.returncode, 0, done.stdout[-3000:] + done.stderr)
         self.assertIn("ALL 8 FIXTURES VERIFIED", done.stdout)

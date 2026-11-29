@@ -8,21 +8,41 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src
 import coupons
 
 
-class Held:
-    """Hold the first thread after its SELECT until both threads passed the check."""
+class Rows:
+    """The rows of a finished SELECT, so fetchone() never touches the shared connection."""
 
-    def __init__(self, conn, barrier):
+    def __init__(self, rows):
+        self.rows = rows
+
+    def fetchone(self):
+        return self.rows[0] if self.rows else None
+
+
+class Held:
+    """Force the interleaving: each thread holds after its SELECT until both passed the check.
+
+    The lock makes every connection call atomic, so the two threads never use the one
+    sqlite3 connection at the same time; only the barrier decides the order of check and act.
+    """
+
+    def __init__(self, conn, barrier, lock):
         self.conn = conn
         self.barrier = barrier
+        self.lock = lock
 
     def execute(self, sql, params=()):
-        cursor = self.conn.execute(sql, params)
-        if sql.lstrip().upper().startswith("SELECT"):
-            self.barrier.wait(timeout=10)
+        with self.lock:
+            cursor = self.conn.execute(sql, params)
+            select = sql.lstrip().upper().startswith("SELECT")
+            if select:
+                cursor = Rows(cursor.fetchall())
+        if select:
+            self.barrier.wait()
         return cursor
 
     def commit(self):
-        self.conn.commit()
+        with self.lock:
+            self.conn.commit()
 
 
 def main():
@@ -30,10 +50,11 @@ def main():
     conn.execute("CREATE TABLE redemptions (code TEXT, user TEXT)")
     conn.commit()
     barrier = threading.Barrier(2, timeout=10)
+    lock = threading.Lock()
     results = []
 
     def redeem():
-        results.append(coupons.redeem(Held(conn, barrier), "SAVE10", "ana"))
+        results.append(coupons.redeem(Held(conn, barrier, lock), "SAVE10", "ana"))
 
     threads = [threading.Thread(target=redeem) for _ in range(2)]
     for thread in threads:
