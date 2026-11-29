@@ -52,7 +52,7 @@ export W=$T/wt; R=$T/repo; git init -q -b main "$R"; mkdir -p "$R/src" "$R/tests
 printf 'a\n' > "$R/src/a.txt"; printf "it('x', () => {})\n" > "$R/tests/a.test.js"; printf '{"devDependencies": {}}\n' > "$R/package.json"
 printf 'lock\n' > "$R/bun.lock"; printf '*.ok\nignored.txt\n' > "$R/.gitignore"
 git -C "$R" add -A; git -C "$R" -c user.name=t -c user.email=t@e commit -qm base; git -C "$R" worktree add -q --detach "$W"
-# mkplan NAME [field=value ...]: a T3-verified Neon plan row (route/model/provenance/engine) that implement_lib.py accepts.
+# mkplan NAME [field=value ...]: a T3-verified Neon plan row (route/model/provenance/engine) that `ds-skills implement plan` accepts.
 mkplan() { local f=plan-$1.json; shift; local fs fld
   printf '{"structured_output": {"gate": "plan", "tier": "medium", "acceptance_criteria": ["ac"], "design": "d-%s", "files": ["src/a.txt", "src/b.txt", "tests/", "docs/", "package.json", "bun.lock", ".github/"], "tests": ["t"]}}\n' "${f%.json}" > "$E/$f"; fs=$(shasum -a 256 "$E/$f" | awk '{print $1}')
   python3 - "$E/gates.log" "$f" "$fs" "$@" <<'PY'
@@ -106,7 +106,7 @@ MR=$(grep -- '--agent implementer ' "$T/calls.log")
 chk "happy: env inherited (XDG/TMPDIR not redirected)" bash -c "printf '%s' \"\$1\" | grep -qF -- 'cfg=$ROOT/opencode free=1 cc=1 xdg=$T/xc state=$T/xs tmp=$T/tmpx'" _ "$MR"
 chk "happy: export cwd is not the worktree" bash -c "! grep '^opencode session export' '$T/calls.log' | grep -q 'pwd=$W\$'"
 chk "happy: log start then implementer done" bash -c "head -1 '$E/impl.log' | grep -q '\"status\": \"start\"' && tail -1 '$E/impl.log' | grep -q '\"route\": \"$IR\", \"model\": \"$IMDL\", \"effort\": \"$IE\", \"status\": \"done\"'"
-chk "happy: result in EVID, .impl gone, ignored gone, change kept" bash -c "ls '$E'/impl-main-r1-*-result.json && test ! -e '$W/.impl' && test ! -e '$W/ignored.txt' && grep -q b '$W/src/a.txt'"; chk "no other DeepSeek variant in the scripts" bash -c "! grep -qE '#(medium|low|max)' '$IM' '$ROOT/scripts/implement_lib.py'"
+chk "happy: result in EVID, .impl gone, ignored gone, change kept" bash -c "ls '$E'/impl-main-r1-*-result.json && test ! -e '$W/.impl' && test ! -e '$W/ignored.txt' && grep -q b '$W/src/a.txt'"; chk "no other DeepSeek variant in the scripts" bash -c "! grep -qE '#(medium|low|max)' '$IM' '$CRATE/src/implement.rs'"
 # --- DeepSeek High only: unavailability exits 3 with zero claude calls ---
 unavail() { local d=$1; shift; im medium --bootstrap none; if [ "$IRC" = 3 ] && ! grep -q '^claude' "$T/calls.log" && tail -1 "$E/impl.log" | grep -q "\"route\": \"$IR\".*\"model\": \"$IMDL\".*\"effort\": \"$IE\".*\"status\": \"unavailable\""; then ok "unavailable: $d"; else bad "unavailable: $d (rc $IRC)"; fi; }
 fresh; NOOC=1 unavail "opencode not on PATH"
@@ -186,15 +186,15 @@ TDH="## tdd skill (reference for writing the Tests; the rules above, the plan an
 mkdir -p "$T/sk/ds-dev-protocol" "$T/sk/tdd"; cp "$ROOT/implementer-brief.md" "$T/sk/ds-dev-protocol/implementer-brief.md"
 { printf -- '---\nname: tdd\ndescription: x\n---\n'; echo TDD-BODY-MARK; } > "$T/sk/tdd/SKILL.md"
 echo TESTS-MARK > "$T/sk/tdd/tests.md"; echo MOCK-MARK > "$T/sk/tdd/mocking.md"; echo NOTE-MARK > "$T/notes.md"
-fresh; python3 -I "$ROOT/scripts/implement_lib.py" brief "$T/sk/ds-dev-protocol/implementer-brief.md" "$E/plan-p1.json" "$W" "$T/notes.md" "$T/b1.md"
+fresh; ds_skills implement --skill-dir "$ROOT" brief "$T/sk/ds-dev-protocol/implementer-brief.md" "$E/plan-p1.json" "$W" "$T/notes.md" "$T/b1.md"
 chk "brief: installed tdd appended without frontmatter, between Tests and notes" bash -c 'f=$1; h=$2
   for m in "$h" TDD-BODY-MARK TESTS-MARK MOCK-MARK "### SKILL.md" "### tests.md" "### mocking.md"; do grep -qF -- "$m" "$f" || exit 1; done
   ! grep -qE "^name: tdd$" "$f" || exit 1
   a=$(grep -n "^## Tests" "$f" | head -1 | cut -d: -f1); b=$(grep -n "^## tdd skill" "$f" | head -1 | cut -d: -f1); c=$(grep -n "^## Notes from the conductor" "$f" | head -1 | cut -d: -f1)
   [ -n "$a" ] && [ -n "$b" ] && [ -n "$c" ] && [ "$a" -lt "$b" ] && [ "$b" -lt "$c" ]' _ "$T/b1.md" "$TDH"
 mkdir -p "$T/sk2/ds-dev-protocol"; cp "$ROOT/implementer-brief.md" "$T/sk2/ds-dev-protocol/implementer-brief.md"
-fresh; python3 -I "$ROOT/scripts/implement_lib.py" brief "$T/sk2/ds-dev-protocol/implementer-brief.md" "$E/plan-p1.json" "$W" - "$T/b2.md"
+fresh; ds_skills implement --skill-dir "$ROOT" brief "$T/sk2/ds-dev-protocol/implementer-brief.md" "$E/plan-p1.json" "$W" - "$T/b2.md"
 chk "brief: no tdd section without an installed tdd" bash -c "grep -qF '## Tests (one at a time: write it, see it fail, make it pass)' '$T/b2.md' && ! grep -qF '## tdd skill' '$T/b2.md'"
-chk "brief: one test at a time, not all first" bash -c "grep -qF 'one at a time' '$ROOT/scripts/implement_lib.py' && ! grep -qF 'write them first' '$ROOT/implementer-brief.md' && ! grep -qF 'write them first' '$ROOT/scripts/implement_lib.py'"
+chk "brief: one test at a time, not all first" bash -c "grep -qF 'one at a time' '$CRATE/src/implement.rs' && ! grep -qF 'write them first' '$ROOT/implementer-brief.md' && ! grep -qF 'write them first' '$CRATE/src/implement.rs'"
 printf '\n%s\n' "$([ $FAILED = 0 ] && echo 'IMPLEMENT TESTS PASSED' || echo 'IMPLEMENT TESTS FAILED')"
 exit $FAILED

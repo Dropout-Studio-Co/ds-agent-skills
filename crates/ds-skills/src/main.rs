@@ -30,6 +30,12 @@ enum Commands {
     Evals(EvalsArgs),
     /// routing.json reader, validator and syncer (port of routing_lib.py).
     Routing(RoutingArgs),
+    /// gate.sh evidence helper (port of gate_lib.py).
+    Gate(LibArgs),
+    /// implement.sh helper (port of implement_lib.py).
+    Implement(LibArgs),
+    /// premerge-and-merge.sh helper (port of premerge_lib.py).
+    Premerge(LibArgs),
     /// Development-only helpers; not part of the supported surface.
     #[command(hide = true)]
     Dev {
@@ -74,6 +80,16 @@ struct EvalsScoreArgs {
         num_args = 0..,
         value_name = "ARGS"
     )]
+    args: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct LibArgs {
+    /// Skill directory that holds routing.json and the gate schemas.
+    #[arg(long, value_name = "DIR")]
+    skill_dir: std::path::PathBuf,
+    /// Command and its positional arguments, forwarded to the port.
+    #[arg(value_name = "CMD", allow_hyphen_values = true, num_args = 0..)]
     args: Vec<String>,
 }
 
@@ -164,6 +180,15 @@ fn main() -> ExitCode {
         },
         Some(Commands::Routing(args)) => {
             ExitCode::from(ds_skills::routing::cli(&args.skill_dir, &args.args))
+        }
+        Some(Commands::Gate(args)) => {
+            ExitCode::from(ds_skills::gate::cli(&args.skill_dir, &args.args))
+        }
+        Some(Commands::Implement(args)) => {
+            ExitCode::from(ds_skills::implement::cli(&args.skill_dir, &args.args))
+        }
+        Some(Commands::Premerge(args)) => {
+            ExitCode::from(ds_skills::premerge::cli(&args.skill_dir, &args.args))
         }
         Some(Commands::Dev { command }) => match command {
             DevCommands::JsonDumps(args) => json_dumps(&args),

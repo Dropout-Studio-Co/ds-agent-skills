@@ -1,1 +1,1359 @@
-//! Port of skills/ds-dev-protocol/scripts/premerge_lib.py
+//! Port of `skills/ds-dev-protocol/scripts/premerge_lib.py`.
+//!
+//! The pre-merge evidence audit: tier floor, `gates.log` provenance, the
+//! 4-stage chronology, round caps, epoch integrity, carry-forward across a
+//! byte-identical PR diff and stray gate files. Every finding is one `PASS ...`
+//! or `FAIL ...` line, and a `CARRY` line is printed when an earlier gate on the
+//! same diff is carried forward.
+//!
+//! The module also holds the two small helpers the shell runner used to inline:
+//! `premerge pr-fields` / `premerge pr-body` decode `gh pr view --json` output,
+//! and `premerge body-block` / `premerge body-has-key` write and verify the
+//! `<!-- premerge:start -->` block of the PR body.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::{Map, Value};
+
+use crate::pyjson::{self, DumpOpts};
+use crate::pytext;
+use crate::routing;
+
+const RANK: [(&str, u8); 3] = [("low", 0), ("medium", 1), ("high", 2)];
+
+const FIELDS: [&str; 27] = [
+    "ts",
+    "engine",
+    "provenance_mode",
+    "gate",
+    "tier",
+    "round",
+    "key",
+    "base_ref",
+    "base_sha",
+    "diff_sha256",
+    "head_sha",
+    "facts_sha256",
+    "route",
+    "model",
+    "effort",
+    "session_id",
+    "parent_thread_id",
+    "account",
+    "driver_kind",
+    "input_tokens",
+    "output_tokens",
+    "cost_usd",
+    "verdict",
+    "status",
+    "reason",
+    "file",
+    "file_sha256",
+];
+
+fn rank(value: &str) -> Option<u8> {
+    RANK.iter()
+        .find(|(name, _)| *name == value)
+        .map(|(_, order)| *order)
+}
+
+fn rank_or(value: Option<&Value>) -> i64 {
+    value
+        .and_then(Value::as_str)
+        .and_then(rank)
+        .map(i64::from)
+        .unwrap_or(-1)
+}
+
+/// Python truthiness of a JSON value.
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number.as_f64().is_some_and(|float| float != 0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+    }
+}
+
+/// `str(value or "")`.
+fn or_str(value: Option<&Value>) -> String {
+    match value {
+        Some(value) if truthy(value) => pytext::py_str(value),
+        _ => String::new(),
+    }
+}
+
+/// `str(d.get("gate") or "")`-style key naming.
+fn field_text(value: Option<&Value>) -> String {
+    match value {
+        None | Some(Value::Null) => String::new(),
+        Some(value) => pytext::py_str(value),
+    }
+}
+
+/// `os.path.basename(str(row.get("file") or "-"))`.
+fn file_name_of(row: &Value) -> String {
+    let raw = or_str(row.get("file"));
+    let name = if raw.is_empty() { "-".to_string() } else { raw };
+    pytext::basename(Path::new(&name))
+}
+
+fn rows(path: &Path) -> Vec<Option<Value>> {
+    let Some(text) = pytext::read_text(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(pytext::loads)
+        .collect()
+}
+
+fn dict_rows(path: &Path) -> Vec<Value> {
+    rows(path)
+        .into_iter()
+        .flatten()
+        .filter(Value::is_object)
+        .collect()
+}
+
+/// One run's routing state: `None` when `routing.json` itself is invalid.
+struct Setup {
+    cfg: Option<Value>,
+    problem: String,
+}
+
+impl Setup {
+    fn load(skill_dir: &Path) -> Self {
+        match routing::load(skill_dir) {
+            Ok(cfg) => Self {
+                cfg: Some(cfg),
+                problem: String::new(),
+            },
+            Err(problem) => Self { cfg: None, problem },
+        }
+    }
+}
+
+/// `[^.]+` inside a gate file name: a stem with no dot.
+fn gate_file_name(gate: &str, name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(&format!("{gate}-")) else {
+        return false;
+    };
+    let Some(stem) = rest.strip_suffix(".json") else {
+        return false;
+    };
+    !stem.is_empty() && !stem.contains('.')
+}
+
+/// `(plan|review|security|epoch)-[^.]+\.json` full match.
+fn is_gate_file(name: &str) -> bool {
+    ["plan", "review", "security", "epoch"]
+        .iter()
+        .any(|gate| gate_file_name(gate, name))
+}
+
+/// One `PASS` line.
+fn pass(out: &mut Vec<String>, text: impl Into<String>) {
+    out.push(format!("PASS {}", text.into()));
+}
+
+/// One `FAIL` line.
+fn fail(out: &mut Vec<String>, text: impl Into<String>) {
+    out.push(format!("FAIL {}", text.into()));
+}
+
+// ---------------------------------------------------------------------------
+// Tier floor
+// ---------------------------------------------------------------------------
+
+fn ascii_space(byte: u8) -> bool {
+    byte.is_ascii_whitespace()
+}
+
+fn is_word(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// `re.findall(r"\bTier:\s*\**\s*(low|medium|high)\b", text, re.I)`, lowercased.
+fn tier_lines(path: &str) -> Vec<String> {
+    let Some(text) = pytext::read_text(Path::new(path)) else {
+        return Vec::new();
+    };
+    let bytes = text.as_bytes();
+    let mut found: Vec<String> = Vec::new();
+    let mut index = 0usize;
+    while index + 5 <= bytes.len() {
+        if bytes[index..index + 5].eq_ignore_ascii_case(b"tier:")
+            && (index == 0 || !is_word(bytes[index - 1]))
+        {
+            let mut cursor = index + 5;
+            while cursor < bytes.len() && ascii_space(bytes[cursor]) {
+                cursor += 1;
+            }
+            while cursor < bytes.len() && bytes[cursor] == b'*' {
+                cursor += 1;
+            }
+            while cursor < bytes.len() && ascii_space(bytes[cursor]) {
+                cursor += 1;
+            }
+            for word in ["low", "medium", "high"] {
+                let end = cursor + word.len();
+                if end <= bytes.len()
+                    && bytes[cursor..end].eq_ignore_ascii_case(word.as_bytes())
+                    && (end == bytes.len() || !is_word(bytes[end]))
+                {
+                    found.push(word.to_string());
+                    break;
+                }
+            }
+        }
+        index += 1;
+    }
+    found
+}
+
+fn tiers_command(plan: &str, recheck: &str) -> u8 {
+    let plans = tier_lines(plan);
+    let checks = tier_lines(recheck);
+    let highest = |values: &[String]| -> Option<String> {
+        let mut best: Option<(u8, String)> = None;
+        for value in values {
+            let Some(order) = rank(value) else { continue };
+            if best.as_ref().is_none_or(|(known, _)| order > *known) {
+                best = Some((order, value.clone()));
+            }
+        }
+        best.map(|(_, value)| value)
+    };
+    let plan_tier = highest(&plans);
+    let check_tier = checks.last().cloned();
+    let final_tier = match (&plan_tier, &check_tier) {
+        (Some(plan), Some(check)) => {
+            if rank(check) >= rank(plan) {
+                Some(check.clone())
+            } else {
+                Some(plan.clone())
+            }
+        }
+        _ => None,
+    };
+    let lower = match (&plan_tier, &check_tier) {
+        (Some(plan), Some(check)) if rank(check) < rank(plan) => 1,
+        _ => 0,
+    };
+    println!(
+        "{} {} {} {lower}",
+        final_tier.as_deref().unwrap_or("none"),
+        check_tier.as_deref().unwrap_or("none"),
+        plan_tier.as_deref().unwrap_or("none")
+    );
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Evidence audit
+// ---------------------------------------------------------------------------
+
+struct Evidence {
+    cfg: Value,
+    evid: PathBuf,
+    key: String,
+    tier: String,
+    base: String,
+    mode: String,
+    rows: Vec<(usize, Value)>,
+    plans: Vec<(usize, Value)>,
+    epoch: i64,
+    first_plan_after: Option<usize>,
+    plan_ts: Option<i64>,
+    plan_row: Option<Value>,
+    task_rank: i64,
+}
+
+impl Evidence {
+    fn new(setup: &Setup, evid: &str, key: &str, tier: &str, base: &str, mode: &str) -> Self {
+        let cfg = setup.cfg.clone().unwrap_or(Value::Object(Map::new()));
+        Self {
+            cfg,
+            evid: PathBuf::from(evid),
+            key: key.to_string(),
+            tier: tier.to_string(),
+            base: base.to_string(),
+            mode: mode.to_string(),
+            rows: Vec::new(),
+            plans: Vec::new(),
+            epoch: -1,
+            first_plan_after: None,
+            plan_ts: None,
+            plan_row: None,
+            task_rank: rank(tier).map(i64::from).unwrap_or(-1),
+        }
+    }
+
+    /// `calendar.timegm(time.strptime(ts))`, `None` when the row has no usable
+    /// timestamp.
+    fn ep(&self, row: &Value) -> Option<i64> {
+        pytext::parse_timestamp(&or_str(row.get("ts")))
+    }
+
+    fn live(&self, index: usize) -> bool {
+        self.epoch < 0
+            || self
+                .first_plan_after
+                .is_some_and(|after| index as i64 > after as i64)
+    }
+
+    fn fileof(&self, row: &Value, gate: &str) -> Option<PathBuf> {
+        let path = self.evid.join(file_name_of(row));
+        if !path.is_file() {
+            return None;
+        }
+        let digest = pytext::sha256_file(&path);
+        if row.get("file_sha256").and_then(Value::as_str) != Some(digest.as_str()) {
+            return None;
+        }
+        if !gate_file_name(gate, &pytext::basename(&path)) {
+            return None;
+        }
+        Some(path)
+    }
+
+    /// `sop(f)`: the gate file's `structured_output` object.
+    fn sop(&self, path: &Path) -> Value {
+        let Some(document) = pytext::read_text(path).and_then(|text| pytext::loads(&text)) else {
+            return Value::Object(Map::new());
+        };
+        if !document.is_object() {
+            return Value::Object(Map::new());
+        }
+        let inner = document
+            .get("structured_output")
+            .cloned()
+            .unwrap_or(document);
+        if inner.is_object() {
+            inner
+        } else {
+            Value::Object(Map::new())
+        }
+    }
+
+    /// `gmerge(base, sha)`: the merge-base and the sha256 of the full diff.
+    fn gmerge(&self, base: &str, sha: &str) -> Option<(String, String)> {
+        let output = Command::new("git")
+            .args(["merge-base", &format!("origin/{base}"), sha])
+            .output()
+            .ok()?;
+        let merge_base = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if merge_base.is_empty() {
+            return None;
+        }
+        let diff = Command::new("git")
+            .args(["diff", "--no-color", "--full-index", &merge_base, sha])
+            .output()
+            .ok()?;
+        Some((merge_base, pytext::sha256_bytes(&diff.stdout)))
+    }
+
+    fn bound(&self, row: &Value, key: &str) -> bool {
+        let head_ok = match row.get("head_sha") {
+            None | Some(Value::Null) => true,
+            Some(Value::String(text)) => text.is_empty() || text == key,
+            _ => false,
+        };
+        if !head_ok
+            || (!self.base.is_empty() && row.get("head_sha").and_then(Value::as_str) != Some(key))
+        {
+            return false;
+        }
+        if self.base.is_empty() {
+            return true;
+        }
+        let Some((merge_base, diff)) = self.gmerge(&self.base, key) else {
+            return false;
+        };
+        row.get("base_ref").and_then(Value::as_str) == Some(&format!("origin/{}", self.base))
+            && row.get("base_sha").and_then(Value::as_str) == Some(merge_base.as_str())
+            && row.get("diff_sha256").and_then(Value::as_str) == Some(diff.as_str())
+    }
+
+    fn jsonok(&self, row: &Value, gate: &str, key: &str) -> Option<PathBuf> {
+        let file = self.fileof(row, gate)?;
+        let document = self.sop(&file);
+        let findings = match document.get("findings") {
+            Some(value) if truthy(value) => value.clone(),
+            _ => Value::Array(Vec::new()),
+        };
+        if document.get("gate").and_then(Value::as_str) != Some(gate)
+            || document.get("verdict").and_then(Value::as_str) != Some("pass")
+        {
+            return None;
+        }
+        let head = document
+            .get("head_sha")
+            .map(|value| field_text(Some(value)))
+            .unwrap_or_default();
+        if head != key {
+            return None;
+        }
+        let items = findings.as_array()?;
+        if items.iter().any(|item| {
+            !item.is_object() || item.get("severity").and_then(Value::as_str) == Some("important")
+        }) {
+            return None;
+        }
+        Some(file)
+    }
+
+    /// `gdiff(sha)`: the diff with every hunk header collapsed to `@@`.
+    fn gdiff(&self, sha: &str) -> Option<String> {
+        let (merge_base, _) = self.gmerge(&self.base, sha)?;
+        let output = Command::new("git")
+            .args([
+                "diff",
+                "--no-color",
+                "--full-index",
+                "--binary",
+                &merge_base,
+                sha,
+            ])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let rendered: Vec<String> = text
+            .split('\n')
+            .map(|line| {
+                if line.starts_with("@@ ") && line[3..].contains(" @@") {
+                    "@@".to_string()
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect();
+        Some(rendered.join("\n"))
+    }
+
+    fn is_reactive(&self, index: usize, gate: &str) -> bool {
+        if gate != "review" && gate != "security" {
+            return false;
+        }
+        if self.epoch >= 0 && index as i64 > self.epoch {
+            return true;
+        }
+        let after_epoch = self
+            .plans
+            .iter()
+            .filter(|(position, _)| {
+                (*position as i64) > self.epoch && (*position as i64) < index as i64
+            })
+            .map(|(position, _)| *position as i64)
+            .max()
+            .map_or(-1, |value| value + 1);
+        let start = std::cmp::max(self.epoch + 1, after_epoch);
+        self.rows.iter().any(|(position, row)| {
+            (*position as i64) >= start
+                && (*position as i64) < index as i64
+                && row.get("gate").and_then(Value::as_str) == Some(gate)
+                && row.get("status").and_then(Value::as_str) == Some("ok")
+                && row.get("verdict").and_then(Value::as_str) == Some("fail")
+        })
+    }
+
+    /// `prov(d, g, tr, reactive)`: `Some(reason)` when the row's provenance does
+    /// not satisfy the gate contract.
+    fn prov(&self, row: &Value, gate: &str, tier: Option<&str>, reactive: bool) -> Option<String> {
+        let tier = tier.unwrap_or(&self.tier);
+        let ui = row.get("ui").cloned().unwrap_or(Value::Bool(false));
+        if !ui.is_boolean() || (ui == Value::Bool(true) && !matches!(gate, "plan" | "review")) {
+            return Some(format!("{gate} ui flag is not valid for this gate"));
+        }
+        let ui_flag = ui.as_bool().unwrap_or(false);
+        if row.get("engine").and_then(Value::as_str) != Some("t3-delegate")
+            || row.get("provenance_mode").and_then(Value::as_str) != Some("t3-verified")
+        {
+            return Some(format!("{gate} is not T3-verified"));
+        }
+        let session = or_str(row.get("session_id"));
+        let parent = or_str(row.get("parent_thread_id"));
+        if session.is_empty() || parent.is_empty() || session == parent {
+            return Some(format!(
+                "{gate} child session is missing or equals the parent"
+            ));
+        }
+        let contracts = routing::gate_contracts(&self.cfg, gate, ui_flag).unwrap_or_default();
+        let hit = contracts.iter().find(|contract| {
+            row.get("route").and_then(Value::as_str) == Some(contract.route.as_str())
+                && row.get("model").and_then(Value::as_str) == Some(contract.model.as_str())
+        });
+        let Some(hit) = hit else {
+            let names: Vec<&str> = contracts
+                .iter()
+                .map(|contract| contract.route.as_str())
+                .collect();
+            return Some(format!(
+                "{gate} route {} is not one of {}",
+                pytext::py_repr(row.get("route").unwrap_or(&Value::Null)),
+                names.join("/")
+            ));
+        };
+        let account_ok = match row.get("account") {
+            Some(Value::String(text)) => {
+                !text.trim().is_empty()
+                    && !text
+                        .chars()
+                        .any(|letter| letter.is_whitespace() || (letter as u32) < 32)
+            }
+            _ => false,
+        };
+        if !account_ok {
+            return Some(format!("{gate} account is missing or invalid"));
+        }
+        if row.get("driver_kind").is_some()
+            && row.get("driver_kind").and_then(Value::as_str) != Some(hit.driver_kind.as_str())
+        {
+            return Some(format!("{gate} driver_kind is not {}", hit.driver_kind));
+        }
+        if let Some(triggers) = row.get("effort_triggers") {
+            let malformed = match triggers.as_array() {
+                None => true,
+                Some(items) => items.iter().any(|item| match item.as_str() {
+                    Some(tag) => !trigger_tag_ok(gate, tag),
+                    None => true,
+                }),
+            };
+            if malformed {
+                return Some(format!("{gate} effort_triggers is malformed"));
+            }
+            let recorded = triggers.as_array().map(Vec::as_slice).unwrap_or_default();
+            if !recorded.is_empty() && gate != "epoch" {
+                let wanted =
+                    routing::effort_for(&self.cfg, gate, tier, true, ui_flag, Some(&hit.route))
+                        .ok();
+                if row.get("effort").and_then(Value::as_str) != wanted.as_deref() {
+                    return Some(format!("{gate} effort_triggers require the trigger effort"));
+                }
+            }
+        }
+        if gate == "epoch" {
+            let epoch_tier = row.get("tier").and_then(Value::as_str).unwrap_or("");
+            if !matches!(epoch_tier, "medium" | "high")
+                || rank(epoch_tier).unwrap_or(0) < rank(tier).unwrap_or(0)
+            {
+                return Some("epoch tier is below the task tier".to_string());
+            }
+            let wanted = routing::effort_for(&self.cfg, gate, epoch_tier, false, false, None).ok();
+            return if row.get("effort").and_then(Value::as_str) == wanted.as_deref() {
+                None
+            } else {
+                Some("epoch effort does not match its tier".to_string())
+            };
+        }
+        if reactive {
+            let wanted =
+                routing::effort_for(&self.cfg, gate, tier, true, ui_flag, Some(&hit.route)).ok();
+            return if row.get("effort").and_then(Value::as_str) == wanted.as_deref() {
+                None
+            } else {
+                Some(format!(
+                    "{gate} reactive effort {} is not {}",
+                    pytext::py_repr(row.get("effort").unwrap_or(&Value::Null)),
+                    wanted.unwrap_or_default()
+                ))
+            };
+        }
+        let allowed =
+            routing::allowed_efforts_for(&self.cfg, gate, tier, ui_flag, Some(&hit.route))
+                .unwrap_or_default();
+        if row
+            .get("effort")
+            .and_then(Value::as_str)
+            .is_some_and(|effort| allowed.contains(effort))
+        {
+            return None;
+        }
+        Some(format!(
+            "{gate} effort {} is not allowed at {tier}",
+            pytext::py_repr(row.get("effort").unwrap_or(&Value::Null))
+        ))
+    }
+
+    /// `pf(i, d)`: a plan row that names a real, matching plan file.
+    fn plan_ok(&self, index: usize, row: &Value) -> bool {
+        let name = format!("plan-{}.json", or_str(row.get("key")));
+        let digest = or_str(row.get("file_sha256"));
+        if or_str(row.get("file")) != name
+            || digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return false;
+        }
+        if self.fileof(row, "plan").is_some() {
+            return true;
+        }
+        self.plans.iter().any(|(later, other)| {
+            *later > index
+                && other.get("key") == row.get("key")
+                && or_str(other.get("file")) == name
+                && self.fileof(other, "plan").is_some()
+                && self
+                    .prov(
+                        other,
+                        "plan",
+                        other.get("tier").and_then(Value::as_str),
+                        false,
+                    )
+                    .is_none()
+        })
+    }
+
+    /// The whole audit: one `PASS`/`FAIL`/`CARRY` line per check.
+    fn run(mut self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let key = self.key.clone();
+        let tier = self.tier.clone();
+        let base = self.base.clone();
+        let tid = pytext::basename(&pytext::abspath(&self.evid));
+
+        let mut ids: BTreeMap<String, usize> = BTreeMap::new();
+        for (index, row) in rows(&self.evid.join("gates.log")).iter().enumerate() {
+            let number = index + 1;
+            let Some(row) = row.as_ref().filter(|row| row.is_object()) else {
+                fail(&mut out, format!("gates.log row {number} is not JSON"));
+                continue;
+            };
+            self.rows.push((index, row.clone()));
+            if row.get("status").and_then(Value::as_str) != Some("ok") {
+                continue;
+            }
+            if !matches!(
+                row.get("gate").and_then(Value::as_str),
+                Some("plan" | "review" | "security" | "epoch")
+            ) {
+                continue;
+            }
+            let session = or_str(row.get("session_id"));
+            let parent = or_str(row.get("parent_thread_id"));
+            if session.is_empty() || parent.is_empty() || session == parent {
+                fail(
+                    &mut out,
+                    format!(
+                        "gates.log row {number} ({}) is not a child thread run",
+                        field_text(row.get("gate"))
+                    ),
+                );
+            } else if let Some(first) = ids.get(&session) {
+                fail(
+                    &mut out,
+                    format!("gates.log row {number} reuses the child session of row {first}"),
+                );
+            } else {
+                ids.insert(session, number);
+            }
+        }
+
+        let mut auth: Vec<(usize, Value)> = Vec::new();
+        let epoch_rows: Vec<(usize, Value)> = self
+            .rows
+            .iter()
+            .filter(|(_, row)| {
+                row.get("gate").and_then(Value::as_str) == Some("epoch")
+                    && row.get("status").and_then(Value::as_str) == Some("ok")
+                    && row.get("verdict").and_then(Value::as_str) == Some("pass")
+            })
+            .cloned()
+            .collect();
+        for (index, row) in &epoch_rows {
+            match self.prov(row, "epoch", None, false) {
+                Some(problem) => fail(&mut out, format!("epoch authorization row: {problem}")),
+                None => {
+                    if self
+                        .jsonok(row, "epoch", &field_text(row.get("key")))
+                        .is_none()
+                    {
+                        fail(
+                            &mut out,
+                            "epoch record is missing, failing, or has an important finding",
+                        );
+                    } else {
+                        auth.push((*index, row.clone()));
+                    }
+                }
+            }
+        }
+        self.epoch = auth.last().map_or(-1, |(index, _)| *index as i64);
+
+        self.plans = self
+            .rows
+            .iter()
+            .filter(|(_, row)| {
+                row.get("gate").and_then(Value::as_str) == Some("plan")
+                    && row.get("status").and_then(Value::as_str) == Some("ok")
+            })
+            .cloned()
+            .collect();
+        self.first_plan_after = self
+            .plans
+            .iter()
+            .find(|(index, _)| (*index as i64) > self.epoch)
+            .map(|(index, _)| *index);
+        self.plan_row = self.plans.last().map(|(_, row)| row.clone());
+        self.plan_ts = self.plan_row.as_ref().and_then(|row| self.ep(row));
+
+        if self.epoch >= 0 && self.first_plan_after.is_none() {
+            fail(
+                &mut out,
+                format!(
+                    "epoch reset at row {} has no fresh plan after it",
+                    self.epoch + 1
+                ),
+            );
+        }
+        match self.plan_row.clone() {
+            None => fail(&mut out, "no logged plan row"),
+            Some(plan) => {
+                match self.prov(
+                    &plan,
+                    "plan",
+                    plan.get("tier").and_then(Value::as_str),
+                    false,
+                ) {
+                    Some(problem) => fail(&mut out, format!("plan provenance: {problem}")),
+                    None => pass(
+                        &mut out,
+                        format!(
+                            "plan provenance ok ({} {}, {})",
+                            field_text(plan.get("route")),
+                            field_text(plan.get("effort")),
+                            field_text(plan.get("account"))
+                        ),
+                    ),
+                }
+                if plan.get("tier").and_then(Value::as_str) != Some(tier.as_str()) {
+                    fail(
+                        &mut out,
+                        format!(
+                            "plan tier {} is not {tier}",
+                            pytext::py_repr(plan.get("tier").unwrap_or(&Value::Null))
+                        ),
+                    );
+                }
+                if self.fileof(&plan, "plan").is_none() {
+                    fail(
+                        &mut out,
+                        "plan file is missing or its sha256 does not match",
+                    );
+                } else if self.plan_ts.is_none() {
+                    fail(&mut out, "plan row has no parseable ts");
+                }
+                let facts = self.evid.join("facts.md");
+                if !facts.is_file() {
+                    fail(&mut out, "missing facts.md");
+                } else if plan.get("facts_sha256").and_then(Value::as_str)
+                    != Some(pytext::sha256_file(&facts).as_str())
+                {
+                    fail(&mut out, "facts.md does not match plan.facts_sha256");
+                } else {
+                    pass(&mut out, "facts.md matches plan.facts_sha256");
+                }
+            }
+        }
+
+        let gates: &[&str] = if tier == "high" {
+            &["review", "security"]
+        } else {
+            &["review"]
+        };
+        let hd = if self.mode == "repo" && !base.is_empty() {
+            self.gdiff(&key)
+        } else {
+            None
+        };
+        let mut res: BTreeMap<String, (Option<i64>, Value)> = BTreeMap::new();
+        for gate in gates {
+            let matching: Vec<(usize, Value)> = self
+                .rows
+                .iter()
+                .filter(|(_, row)| {
+                    row.get("gate").and_then(Value::as_str) == Some(*gate)
+                        && row.get("key").and_then(Value::as_str) == Some(key.as_str())
+                })
+                .cloned()
+                .collect();
+            let candidates: Vec<(usize, Value)> = matching
+                .iter()
+                .filter(|(index, row)| {
+                    row.get("status")
+                        .and_then(Value::as_str)
+                        .is_some_and(|status| status == "ok" || status == "fail")
+                        && self.live(*index)
+                })
+                .cloned()
+                .collect();
+            let mut pick: Option<Value> = None;
+            let mut reason: Option<String> = None;
+            let mut fails: BTreeSet<String> = BTreeSet::new();
+            let mut source: Option<Value> = None;
+            if let Some((index, row)) = candidates.last() {
+                let delivered = self.prov(row, gate, None, self.is_reactive(*index, gate));
+                if row.get("status").and_then(Value::as_str) != Some("ok") {
+                    reason = Some(format!("the last {gate} run at {key} did not pass"));
+                } else if row.get("verdict").and_then(Value::as_str) != Some("pass")
+                    || self.jsonok(row, gate, &key).is_none()
+                {
+                    reason = Some(format!(
+                        "{gate}-{key}.json is missing, failing, or has an important finding"
+                    ));
+                } else if let Some(problem) = delivered {
+                    reason = Some(format!("{gate} provenance: {problem}"));
+                } else if rank_or(row.get("tier")) < self.task_rank {
+                    reason = Some(format!(
+                        "{gate} row tier {} is below {tier}",
+                        pytext::py_repr(row.get("tier").unwrap_or(&Value::Null))
+                    ));
+                } else if !self.bound(row, &key) {
+                    reason = Some(format!(
+                        "gate bound to a partial or different diff: {gate}-{key}.json"
+                    ));
+                } else {
+                    pick = Some(row.clone());
+                }
+            } else if matching
+                .iter()
+                .any(|(_, row)| row.get("status").and_then(Value::as_str) == Some("ok"))
+            {
+                reason = Some(format!(
+                    "the {gate} on {key} predates the epoch reset; a fresh plan must precede it"
+                ));
+            }
+            if let Some(picked) = pick {
+                pass(&mut out, format!("gate {gate} passes at {key}"));
+                res.insert(gate.to_string(), (self.ep(&picked), picked));
+                continue;
+            }
+            if !candidates.is_empty() {
+                reason =
+                    Some(reason.unwrap_or_else(|| format!("missing passing {gate}-{key}.json")));
+            } else if self.mode == "repo" && !base.is_empty() && hd.is_some() {
+                let hedge = hd.clone().unwrap_or_default();
+                for (_, row) in &self.rows {
+                    let other = row.get("key").and_then(Value::as_str).unwrap_or("");
+                    if row.get("gate").and_then(Value::as_str) == Some(*gate)
+                        && row.get("status").and_then(Value::as_str) == Some("ok")
+                        && !other.is_empty()
+                        && other != key
+                        && row.get("verdict").and_then(Value::as_str) != Some("pass")
+                        && self.gdiff(other).as_deref() == Some(hedge.as_str())
+                    {
+                        fails.insert(other.to_string());
+                    }
+                }
+                for (index, row) in &self.rows {
+                    let other = row.get("key").and_then(Value::as_str).unwrap_or("");
+                    if row.get("gate").and_then(Value::as_str) != Some(*gate)
+                        || row.get("status").and_then(Value::as_str) != Some("ok")
+                        || row.get("verdict").and_then(Value::as_str) != Some("pass")
+                        || other.is_empty()
+                        || other == key
+                        || !self.live(*index)
+                    {
+                        continue;
+                    }
+                    if rank_or(row.get("tier")) < self.task_rank
+                        || self
+                            .prov(row, gate, None, self.is_reactive(*index, gate))
+                            .is_some()
+                        || self.jsonok(row, gate, other).is_none()
+                        || !self.bound(row, other)
+                        || fails.contains(other)
+                        || self.gdiff(other).as_deref() != Some(hedge.as_str())
+                    {
+                        continue;
+                    }
+                    source = Some(row.clone());
+                    break;
+                }
+                if !fails.is_empty() {
+                    source = None;
+                    reason = Some(format!(
+                        "{gate} failed on this exact diff at an earlier head; never carried"
+                    ));
+                }
+            }
+            match source {
+                Some(source) => {
+                    out.push(format!(
+                        "CARRY {gate} {} -> {key}",
+                        field_text(source.get("key"))
+                    ));
+                    log_carry(
+                        &self.evid,
+                        gate,
+                        &tier,
+                        &key,
+                        &tid,
+                        &field_text(source.get("key")),
+                    );
+                    res.insert(gate.to_string(), (self.ep(&source), source));
+                }
+                None => fail(
+                    &mut out,
+                    reason.unwrap_or_else(|| format!("missing passing {gate}-{key}.json")),
+                ),
+            }
+        }
+
+        let first_plan = self
+            .plans
+            .iter()
+            .filter(|(index, row)| {
+                self.prov(row, "plan", row.get("tier").and_then(Value::as_str), false)
+                    .is_none()
+                    && self.plan_ok(*index, row)
+            })
+            .filter_map(|(_, row)| self.ep(row))
+            .min();
+        let implementation = dict_rows(&self.evid.join("impl.log"));
+        let ran: Vec<&Value> = implementation
+            .iter()
+            .filter(|row| row.get("status").and_then(Value::as_str) != Some("start"))
+            .collect();
+        let first_commit = if self.mode == "repo" && !base.is_empty() {
+            Command::new("git")
+                .args(["log", "--format=%at", &format!("origin/{base}..{key}")])
+                .output()
+                .ok()
+                .and_then(|output| {
+                    String::from_utf8_lossy(&output.stdout)
+                        .split_whitespace()
+                        .filter_map(|token| token.parse::<i64>().ok())
+                        .min()
+                })
+        } else {
+            None
+        };
+        let first_row = ran.first().and_then(|row| self.ep(row));
+        let mut bad: Vec<(&'static str, i64)> = Vec::new();
+        if !ran.is_empty() && first_row.is_none() {
+            fail(&mut out, "the first implementation row has no parseable ts");
+        } else if let (Some(first), Some(plan_ts)) = (first_row, first_plan)
+            && plan_ts > first
+        {
+            bad.push(("the first implementation row", first));
+        }
+        if let (Some(commit), Some(plan_ts)) = (first_commit, first_plan)
+            && plan_ts > commit
+        {
+            bad.push(("the branch's first commit", commit));
+        }
+        let done_rows: Vec<&Value> = implementation
+            .iter()
+            .filter(|row| row.get("status").and_then(Value::as_str) == Some("done"))
+            .collect();
+        if done_rows.iter().any(|row| self.ep(row).is_none()) {
+            fail(&mut out, "a done implementation row has no parseable ts");
+        }
+        let low = |gate: &str| -> Vec<(Option<i64>, Value)> {
+            self.rows
+                .iter()
+                .filter(|(index, row)| {
+                    row.get("gate").and_then(Value::as_str) == Some(gate)
+                        && row.get("status").and_then(Value::as_str) == Some("ok")
+                        && row.get("tier").and_then(Value::as_str) == Some("low")
+                        && self.ep(row).is_some()
+                        && self.live(*index)
+                })
+                .map(|(_, row)| (self.ep(row), row.clone()))
+                .collect()
+        };
+        let earliest = [first_row, first_commit]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(0);
+        let plan_ts = self.plan_ts;
+        let plan_is_raised = self
+            .plan_row
+            .as_ref()
+            .is_some_and(|row| row.get("tier").and_then(Value::as_str) == Some(tier.as_str()));
+        let laid = tier != "low"
+            && plan_ts.is_some()
+            && plan_ts.unwrap() > earliest
+            && plan_is_raised
+            && low("plan")
+                .iter()
+                .any(|(stamp, _)| stamp.is_some_and(|stamp| stamp <= earliest));
+        let excused =
+            laid && low("plan").iter().any(|(stamp, row)| {
+                stamp.is_some_and(|stamp| stamp <= earliest)
+                    && self.prov(row, "plan", Some("low"), false).is_none()
+            }) && low("review").iter().any(|(stamp, row)| {
+                stamp.is_some_and(|stamp| {
+                    earliest <= stamp && plan_ts.is_some_and(|plan| stamp <= plan)
+                }) && self.prov(row, "review", Some("low"), false).is_none()
+            }) && res.values().all(|(stamp, _)| {
+                stamp.is_some_and(|stamp| plan_ts.is_some_and(|plan| plan <= stamp))
+            });
+        if excused {
+            pass(
+                &mut out,
+                format!("code predates the plan: raised from Low, fresh {tier} plan before review"),
+            );
+        } else if !bad.is_empty() || laid {
+            let names: Vec<String> = if bad.is_empty() {
+                vec!["the first code".to_string()]
+            } else {
+                bad.iter().map(|(name, _)| (*name).to_string()).collect()
+            };
+            fail(
+                &mut out,
+                format!(
+                    "code before plan: {} predates the plan row",
+                    names.join(", ")
+                ),
+            );
+        } else {
+            pass(&mut out, "plan precedes code");
+        }
+        let done: Vec<i64> = done_rows.iter().filter_map(|row| self.ep(row)).collect();
+        let latest = done.iter().copied().max();
+        let late: Vec<String> = res
+            .iter()
+            .filter(|(_, (stamp, _))| {
+                stamp.is_none() || latest.is_some_and(|latest| Some(latest) > *stamp)
+            })
+            .map(|(gate, _)| gate.clone())
+            .collect();
+        let early: Vec<String> = res
+            .iter()
+            .filter(|(_, (stamp, _))| {
+                stamp.is_some_and(|stamp| plan_ts.is_some_and(|plan| stamp < plan))
+            })
+            .map(|(gate, _)| gate.clone())
+            .collect();
+        if !late.is_empty() {
+            fail(
+                &mut out,
+                format!(
+                    "code after the gate: the last completed implementation row is later than {}",
+                    late.join(",")
+                ),
+            );
+        } else if !early.is_empty() {
+            fail(
+                &mut out,
+                format!(
+                    "plan after the gate: the plan row is later than {}",
+                    early.join(",")
+                ),
+            );
+        } else if !done.is_empty() {
+            pass(
+                &mut out,
+                format!(
+                    "code precedes {}",
+                    res.keys().cloned().collect::<Vec<_>>().join(" and ")
+                ),
+            );
+        }
+
+        let plan_start = self.plans.last().map_or(0, |(index, _)| index + 1);
+        let epoch_start = auth.last().map_or(0, |(index, _)| index + 1);
+        for gate in gates {
+            let count = |from: usize| -> usize {
+                self.rows
+                    .iter()
+                    .filter(|(index, row)| {
+                        *index >= from
+                            && self.live(*index)
+                            && row.get("gate").and_then(Value::as_str) == Some(*gate)
+                            && row.get("status").and_then(Value::as_str) == Some("ok")
+                    })
+                    .count()
+            };
+            let rounds = count(plan_start);
+            let total = count(epoch_start);
+            if rounds > 3 || total > 6 {
+                fail(
+                    &mut out,
+                    format!(
+                        "{gate} has too many ok rounds (since plan/total: {rounds}/{total}; max 3/6)"
+                    ),
+                );
+            } else {
+                pass(&mut out, format!("{gate} rounds ok ({rounds}/{total})"));
+            }
+        }
+        let mut last: BTreeMap<String, String> = BTreeMap::new();
+        for (index, row) in &self.rows {
+            if *index < plan_start {
+                continue;
+            }
+            let Some(status) = row.get("status").and_then(Value::as_str) else {
+                continue;
+            };
+            if status != "ok" && status != "blocked" {
+                continue;
+            }
+            let Some(gate) = row.get("gate").and_then(Value::as_str) else {
+                continue;
+            };
+            last.insert(gate.to_string(), status.to_string());
+        }
+        if last.values().any(|status| status == "blocked") {
+            fail(&mut out, "a blocked gate is logged");
+        } else {
+            pass(&mut out, "no blocked gate logged");
+        }
+        let denied = self.rows.iter().any(|(index, row)| {
+            *index >= epoch_start
+                && row.get("gate").and_then(Value::as_str) == Some("epoch")
+                && matches!(
+                    row.get("status").and_then(Value::as_str),
+                    Some("ok" | "blocked")
+                )
+                && row.get("verdict").and_then(Value::as_str) != Some("pass")
+        });
+        if auth.len() > 2 {
+            fail(
+                &mut out,
+                format!("epoch authorizations: max 2 per task ({})", auth.len()),
+            );
+        } else if denied {
+            fail(
+                &mut out,
+                "epoch authorizations: a denied epoch follows the active reset",
+            );
+        } else {
+            pass(
+                &mut out,
+                format!("epoch authorizations ok ({})", auth.len()),
+            );
+        }
+
+        let written: BTreeSet<(String, Option<String>)> = self
+            .rows
+            .iter()
+            .filter(|(_, row)| row.get("status").and_then(Value::as_str) == Some("ok"))
+            .map(|(_, row)| {
+                (
+                    file_name_of(row),
+                    row.get("file_sha256")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                )
+            })
+            .collect();
+        let mut stray: Vec<String> = Vec::new();
+        if let Ok(entries) = fs::read_dir(&self.evid) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') || !is_gate_file(&name) {
+                    continue;
+                }
+                let digest = pytext::sha256_file(&entry.path());
+                if !written.contains(&(name.clone(), Some(digest))) {
+                    stray.push(name);
+                }
+            }
+        }
+        stray.sort();
+        if stray.is_empty() {
+            pass(&mut out, "every gate file was written by gate.sh");
+        } else {
+            fail(
+                &mut out,
+                format!("gate files not written by gate.sh: {}", stray.join(",")),
+            );
+        }
+        out
+    }
+}
+
+/// `(plan|review|security|epoch)-[^.]+\.json` full match.
+fn trigger_tag_ok(gate: &str, tag: &str) -> bool {
+    if gate == "epoch" {
+        return false;
+    }
+    if tag == "legacy-trigger" {
+        return true;
+    }
+    if tag.is_empty() || tag.contains(',') {
+        return false;
+    }
+    routing::parse_triggers(gate, tag, false).is_ok()
+}
+
+/// One `carry` row: the Python helper's key order, with `effort_triggers`
+/// before the extra `provider` and `task_id`.
+fn log_carry(evid: &Path, gate: &str, tier: &str, key: &str, tid: &str, from: &str) {
+    let mut row = Map::new();
+    row.insert("ts".into(), Value::String(pytext::now()));
+    for field in FIELDS.iter().skip(1) {
+        let value = if matches!(*field, "round" | "input_tokens" | "output_tokens") {
+            Value::from(0)
+        } else {
+            Value::String(String::new())
+        };
+        row.insert((*field).to_string(), value);
+    }
+    row.insert("effort_triggers".into(), Value::Array(Vec::new()));
+    row.insert("gate".into(), Value::String(gate.to_string()));
+    row.insert("tier".into(), Value::String(tier.to_string()));
+    row.insert("key".into(), Value::String(key.to_string()));
+    row.insert("status".into(), Value::String("carry".to_string()));
+    row.insert("provider".into(), Value::String(String::new()));
+    row.insert("task_id".into(), Value::String(tid.to_string()));
+    row.insert(
+        "reason".into(),
+        Value::String(format!("carried from {from}")),
+    );
+    let rendered = pyjson::dumps(&Value::Object(row), &DumpOpts::default());
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(evid.join("gates.log"))
+    {
+        use std::io::Write;
+        let _ = file.write_all(format!("{rendered}\n").as_bytes());
+    }
+}
+
+fn evidence_command(setup: &Setup, argv: &[String]) -> u8 {
+    let Some([evid, key, tier, base, mode]) = argv.get(..5) else {
+        eprintln!("premerge_lib.py: evidence needs EVID KEY TIER BASE MODE");
+        return 2;
+    };
+    if setup.cfg.is_none() {
+        println!("FAIL invalid routing.json: {}", setup.problem);
+        return 0;
+    }
+    let audit = Evidence::new(setup, evid, key, tier, base, mode);
+    let lines = audit.run();
+    println!("{}", lines.join("\n"));
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Hidden helpers for premerge-and-merge.sh
+// ---------------------------------------------------------------------------
+
+fn read_stdin() -> String {
+    let mut input = String::new();
+    let _ = std::io::stdin().read_to_string(&mut input);
+    input
+}
+
+/// `gh pr view --json headRefOid,baseRefName,state` → `HEAD BASE STATE`.
+fn pr_fields() -> u8 {
+    let input = read_stdin();
+    let fields = match pytext::loads(&input) {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    };
+    let text = |key: &str| fields.get(key).map(pytext::py_str).unwrap_or_default();
+    println!(
+        "{} {} {}",
+        text("headRefOid"),
+        text("baseRefName"),
+        text("state")
+    );
+    0
+}
+
+/// `gh pr view --json body` → the body text.
+fn pr_body() -> u8 {
+    let input = read_stdin();
+    let body = match pytext::loads(&input) {
+        Some(Value::Object(map)) => map.get("body").map(pytext::py_str).unwrap_or_default(),
+        _ => String::new(),
+    };
+    println!("{body}");
+    0
+}
+
+const BLOCK_START: &str = "<!-- premerge:start -->";
+const BLOCK_END: &str = "<!-- premerge:end -->";
+
+/// Write `SRC` with the checks block replaced by (or appended to) this round's
+/// block, into `DST`.
+fn body_block(argv: &[String]) -> u8 {
+    let Some([source, checks, head, destination]) = argv.get(..4) else {
+        eprintln!("premerge body-block SRC CHECKS HEAD DST");
+        return 2;
+    };
+    let body = pytext::read_text(Path::new(source)).unwrap_or_default();
+    let checks = pytext::read_text(Path::new(checks)).unwrap_or_default();
+    let block = format!(
+        "{BLOCK_START}\n```\n{}\n```\nhead: {head}\n{BLOCK_END}",
+        checks.trim()
+    );
+    let merged = match (body.find(BLOCK_START), body.find(BLOCK_END)) {
+        (Some(start), Some(end)) if end >= start => {
+            format!(
+                "{}{block}{}",
+                &body[..start],
+                &body[end + BLOCK_END.len()..]
+            )
+        }
+        _ => {
+            if body.trim().is_empty() {
+                format!("{block}\n")
+            } else {
+                format!("{}\n\n{block}\n", body.trim_end())
+            }
+        }
+    };
+    if fs::write(destination, merged).is_err() {
+        eprintln!("premerge: cannot write {destination}");
+        return 1;
+    }
+    0
+}
+
+/// Exit 0 when the PR body's block names `KEY`.
+fn body_has_key(argv: &[String]) -> u8 {
+    let Some(key) = argv.first() else {
+        return 2;
+    };
+    let body = read_stdin();
+    let found = match (body.find(BLOCK_START), body.find(BLOCK_END)) {
+        (Some(start), Some(end)) if end > start => {
+            body[start + BLOCK_START.len()..end].contains(key.as_str())
+        }
+        _ => false,
+    };
+    if found { 0 } else { 1 }
+}
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+/// Run one `ds-skills premerge --skill-dir DIR <command>` invocation.
+pub fn cli(skill_dir: &Path, args: &[String]) -> u8 {
+    let setup = Setup::load(skill_dir);
+    let command = args.first().map(String::as_str).unwrap_or("");
+    let rest = args.get(1..).unwrap_or_default();
+    match command {
+        "pr-fields" => pr_fields(),
+        "pr-body" => pr_body(),
+        "body-block" => body_block(rest),
+        "body-has-key" => body_has_key(rest),
+        "tiers" => match rest.get(..2) {
+            Some([plan, recheck]) => tiers_command(plan, recheck),
+            _ => 2,
+        },
+        "evidence" => evidence_command(&setup, rest),
+        other => {
+            eprintln!("premerge_lib.py: unknown command {other}");
+            1
+        }
+    }
+}

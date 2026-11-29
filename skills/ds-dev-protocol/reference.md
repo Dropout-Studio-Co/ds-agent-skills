@@ -26,7 +26,7 @@ Script internals, exit codes and accepted-risk documentation that `SKILL.md` ref
 
 `gate.sh` (and `build-packet.sh`) accept repeatable `--high-effort <tags>` with comma-separated tags; `--trigger` remains a backward-compatible alias that records the tag `legacy-trigger`. `gate.sh` binds a packet `Effort:` header when present: `medium` must match the verified medium effort, `high` or `high (<tags>)` must match the verified high effort, and every parenthesized tag must be among the recorded `effort_triggers`; a packet without the header (frozen evals or legacy) is accepted. On `epoch`, `--trigger` and every `--high-effort` tag are rejected (exit 2) before any T3 call. `gate.sh` mechanically enforces `high` and appends `reactive-round` on `review`/`security` when round 2 starts after a `fail` in the active plan or after an authorized epoch; an epoch gate always runs `high`. Every `delegate_task` must pass `target.options.<option_key>` equal to the selected effort, or the gate fails closed with exit 2.
 
-The `EVID/gates.log` row and the `<gate>-<key>.json` provenance carry `effort_triggers` as a list of strings (`[]` when none). `premerge_lib.py` accepts a legacy row without the field, validates its shape and allowlist when present, requires the trigger effort when the list is non-empty, applies the reactive rule to direct and carried rows, and keeps epoch at its exact tier effort. `build-packet.sh` writes `Effort: high (<tags>)` when `--high-effort` is set, `Effort: high` for epoch and `Effort: medium` otherwise.
+The `EVID/gates.log` row and the `<gate>-<key>.json` provenance carry `effort_triggers` as a list of strings (`[]` when none). `ds-skills premerge` accepts a legacy row without the field, validates its shape and allowlist when present, requires the trigger effort when the list is non-empty, applies the reactive rule to direct and carried rows, and keeps epoch at its exact tier effort. `build-packet.sh` writes `Effort: high (<tags>)` when `--high-effort` is set, `Effort: high` for epoch and `Effort: medium` otherwise.
 
 ## Gate recording: T3-verified provenance (`gate.sh --record`)
 
@@ -56,7 +56,7 @@ Every gate is produced by a T3 Code `delegate_task` child thread; `gate.sh <gate
 
 ## Step 8 delivery: premerge checks
 
-`scripts/premerge_lib.py` checks the clean tree; the tier floor (final tier is the highest `Tier:` line across the re-check and `PLAN.md`; a lower one fails); and the 4-stage chronology, fail closed at exit 1:
+`ds-skills premerge` (the port of `scripts/premerge_lib.py`) checks the clean tree; the tier floor (final tier is the highest `Tier:` line across the re-check and `PLAN.md`; a lower one fails); and the 4-stage chronology, fail closed at exit 1:
 
 1. **Facts binding:** `EVID/facts.md` exists and its sha256 equals `plan.facts_sha256` on every tier.
 2. **Plan provenance and separation:** the `plan` row is `engine == "t3-delegate"`, `provenance_mode == "t3-verified"`, and its `route`, `model`, `account`, `effort` and (when present) `driver_kind` match `routing.json`'s plan contract for the tier, with a non-empty `account` and `session_id` distinct from `parent_thread_id`.

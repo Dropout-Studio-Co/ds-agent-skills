@@ -20,7 +20,7 @@ exit: 0 done (conductor reads the diff, then re-runs the bootstrap), 1 failed ro
 EOF
 }
 die() { printf 'implement.sh: %s\n' "$*" >&2; exit 2; }
-SKILL=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P); LIB=$SKILL/scripts/implement_lib.py; py() { python3 -I "$LIB" "$@"; }
+SKILL=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P); . "$SKILL/scripts/ds-skills.sh"; py() { ds_skills implement --skill-dir "$SKILL" "$@"; }
 # main runs only after bash has parsed the whole file, so an edit to this file during a run cannot change what runs.
 main() {
 if [ "${1:-}" = --help ]; then usage; exit 0; fi
@@ -67,7 +67,6 @@ discard() { reap || tainted; rm -rf "$WT/.impl"
 if [ "$mode" = discard ]; then discard; brc=$?; py row "$EVID" "$step" 0 "" "" "" "" "" discarded "--discard" "" 0 0 0
   printf 'implement.sh: worktree reset to HEAD\n'; exit $((brc ? 1 : 0)); fi
 # Routing comes from routing.json at runtime; invalid routing.json or opencode/opencode.json fails closed before any model call.
-. "$SKILL/scripts/ds-skills.sh"
 routing_tsv=$(ds_skills routing --skill-dir "$SKILL" impl-tsv) || die "invalid routing.json: run ds-skills routing --skill-dir $SKILL check"
 IFS=$'\t' read -r RT _ DSM DSID RE PINNED _ MAXCOST <<< "$routing_tsv"
 OCCFG=$(ds_skills routing --skill-dir "$SKILL" opencode-config) || die "invalid opencode/opencode.json"

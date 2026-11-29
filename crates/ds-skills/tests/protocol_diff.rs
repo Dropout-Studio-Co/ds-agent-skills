@@ -1,0 +1,2610 @@
+//! Differential test: `ds-skills gate|implement|premerge` against the Python
+//! helpers they replace (`gate_lib.py`, `implement_lib.py`, `premerge_lib.py`).
+//!
+//! Every case builds one scenario in a scratch directory (a skill copy, an
+//! evidence directory, a fake T3 ACP node, a deterministic git repo), restores
+//! that scenario from its pristine copy before each run, and runs the Python
+//! helper and the Rust binary against the *same* paths. Stdout, stderr, the exit
+//! code and every file the run writes (evidence directory, review metrics, the
+//! T3 call log) must match byte for byte; only real timestamps are normalised,
+//! because `now()` cannot agree between two processes.
+//!
+//! A missing `python3` fails the suite: skipping is allowed only through
+//! `DS_SKILLS_SKIP_PYTHON_DIFF=1`.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde_json::{Value, json};
+
+const BIN: &str = env!("CARGO_BIN_EXE_ds-skills");
+const DATE: &str = "2026-10-01T00:00:00Z";
+
+fn skill_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("crate lives at <repo>/crates/ds-skills")
+        .join("skills")
+        .join("ds-dev-protocol")
+}
+
+/// The contracts of the repository's `routing.json`, so the fixtures never
+/// hardcode a model, provider, option key or driver kind.
+struct Contracts {
+    route: String,
+    model: String,
+    option: String,
+    driver_kind: String,
+    effort: String,
+    implementer: String,
+    implementer_provider: String,
+    implementer_id: String,
+    implementer_effort: String,
+    epoch_effort: String,
+}
+
+impl Contracts {
+    fn load() -> Self {
+        let text = fs::read_to_string(skill_dir().join("routing.json")).expect("routing.json");
+        let cfg: Value = serde_json::from_str(&text).expect("routing.json is JSON");
+        let route = cfg["gates"]["plan"]["route"].as_str().expect("plan route");
+        let spec = &cfg["routes"][route];
+        let implementer = cfg["implementer"]["route"].as_str().expect("implementer");
+        let implementer_spec = &cfg["routes"][implementer];
+        Self {
+            route: route.to_string(),
+            model: spec["model"].as_str().expect("model").to_string(),
+            option: spec["option_key"].as_str().expect("option key").to_string(),
+            driver_kind: spec["driver_kind"]
+                .as_str()
+                .expect("driver kind")
+                .to_string(),
+            effort: cfg["gates"]["plan"]["efforts"]["medium"]
+                .as_str()
+                .expect("plan medium effort")
+                .to_string(),
+            implementer: implementer.to_string(),
+            implementer_provider: implementer_spec["provider"]
+                .as_str()
+                .expect("implementer provider")
+                .to_string(),
+            implementer_id: implementer_spec["model_id"]
+                .as_str()
+                .expect("implementer model id")
+                .to_string(),
+            implementer_effort: cfg["implementer"]["effort"]
+                .as_str()
+                .expect("implementer effort")
+                .to_string(),
+            epoch_effort: cfg["gates"]["epoch"]["efforts"]["high"]
+                .as_str()
+                .expect("epoch effort")
+                .to_string(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Normalisation
+// ---------------------------------------------------------------------------
+
+fn digits(bytes: &[u8], start: usize, end: usize) -> bool {
+    bytes[start..end].iter().all(u8::is_ascii_digit)
+}
+
+fn looks_like_timestamp(bytes: &[u8]) -> bool {
+    bytes.len() >= 20
+        && digits(bytes, 0, 4)
+        && bytes[4] == b'-'
+        && digits(bytes, 5, 7)
+        && bytes[7] == b'-'
+        && digits(bytes, 8, 10)
+        && bytes[10] == b'T'
+        && digits(bytes, 11, 13)
+        && bytes[13] == b':'
+        && digits(bytes, 14, 16)
+        && bytes[16] == b':'
+        && digits(bytes, 17, 19)
+        && bytes[19] == b'Z'
+}
+
+fn looks_like_date(bytes: &[u8]) -> bool {
+    bytes.len() >= 10
+        && digits(bytes, 0, 4)
+        && bytes[4] == b'-'
+        && digits(bytes, 5, 7)
+        && bytes[7] == b'-'
+        && digits(bytes, 8, 10)
+}
+
+/// Replace real timestamps and dates, keeping every other byte.
+fn normalize(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if looks_like_timestamp(&bytes[index..]) {
+            out.push_str("<TS>");
+            index += 20;
+        } else if looks_like_date(&bytes[index..]) {
+            out.push_str("<DATE>");
+            index += 10;
+        } else {
+            let letter = text[index..].chars().next().expect("char boundary");
+            out.push(letter);
+            index += letter.len_utf8();
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Sandbox
+// ---------------------------------------------------------------------------
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).expect("create directory");
+    for entry in fs::read_dir(from).expect("read directory") {
+        let entry = entry.expect("entry");
+        let name = entry.file_name();
+        if name == "__pycache__" {
+            continue;
+        }
+        let target = to.join(&name);
+        let kind = entry.file_type().expect("file type");
+        if kind.is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else if kind.is_file() {
+            fs::copy(entry.path(), &target).expect("copy file");
+        }
+    }
+}
+
+/// The parts of the skill the three helpers read.
+fn copy_skill(destination: &Path) {
+    let source = skill_dir();
+    copy_dir(&source.join("scripts"), &destination.join("scripts"));
+    copy_dir(&source.join("opencode"), &destination.join("opencode"));
+    for name in [
+        "routing.json",
+        "plan-schema.json",
+        "review-schema.json",
+        "implementer-brief.md",
+    ] {
+        fs::copy(source.join(name), destination.join(name)).expect("copy skill file");
+    }
+}
+
+/// The fake `acp-mcp-call` node: logs the tool, then prints `$FAKE_DIR/<tool>.json`.
+const ACP: &str = r#"#!/bin/sh
+tool=$1
+if [ "$tool" = "acp-mcp-call" ]; then tool=$2; fi
+printf '%s\n' "$tool" >> "$FAKE_DIR/calls.log"
+if [ -f "$FAKE_DIR/$tool.json" ]; then cat "$FAKE_DIR/$tool.json"; else printf '{"structuredContent":{}}'; fi
+exit 0
+"#;
+
+struct Sandbox {
+    root: PathBuf,
+}
+
+impl Sandbox {
+    fn new(label: &str) -> Self {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "ds-protocol-diff-{}-{label}-{unique}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("temp dir");
+        Self { root }
+    }
+
+    fn pristine(&self) -> PathBuf {
+        self.root.join("pristine")
+    }
+
+    fn work(&self) -> PathBuf {
+        self.root.join("work")
+    }
+
+    fn skill(&self) -> PathBuf {
+        self.work().join("skill")
+    }
+
+    fn evid(&self) -> PathBuf {
+        self.work().join("evid")
+    }
+
+    fn repo(&self) -> PathBuf {
+        self.work().join("repo")
+    }
+
+    fn reset(&self) {
+        let work = self.work();
+        if work.exists() {
+            fs::remove_dir_all(&work).expect("clear the work copy");
+        }
+        copy_dir(&self.pristine(), &work);
+    }
+
+    fn run_code(&self, code: &str, args: &[String], stdin: Option<&str>) -> Outcome {
+        let mut process = Command::new("python3");
+        process
+            .arg("-I")
+            .arg("-c")
+            .arg(code)
+            .args(args)
+            .current_dir(self.repo())
+            .env("PYTHONPYCACHEPREFIX", self.root.join("pycache"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
+        let mut child = process.spawn().expect("spawn python");
+        if let Some(input) = stdin {
+            child
+                .stdin
+                .as_mut()
+                .expect("stdin")
+                .write_all(input.as_bytes())
+                .expect("write stdin");
+        }
+        let output = child.wait_with_output().expect("wait for python");
+        Outcome {
+            code: output.status.code(),
+            stdout: normalize(&String::from_utf8_lossy(&output.stdout)),
+            stderr: normalize(&String::from_utf8_lossy(&output.stderr)),
+            files: self.snapshot(),
+        }
+    }
+
+    fn run(
+        &self,
+        script: Option<&str>,
+        command: Option<&str>,
+        args: &[String],
+        stdin: Option<&str>,
+        node: bool,
+    ) -> Outcome {
+        let mut process = match (script, command) {
+            (Some(script), _) => {
+                let mut process = Command::new("python3");
+                process
+                    .arg("-I")
+                    .arg(self.skill().join("scripts").join(script));
+                process
+            }
+            (_, Some(command)) => {
+                let mut process = Command::new(BIN);
+                process.arg(command).arg("--skill-dir").arg(self.skill());
+                process
+            }
+            _ => unreachable!("one tool"),
+        };
+        process
+            .args(args)
+            .current_dir(self.repo())
+            .env("XDG_STATE_HOME", self.work().join("state"))
+            .env("HOME", self.work().join("home"))
+            .env("FAKE_DIR", self.work().join("fake"))
+            .env("T3_ACP_MCP_ENTRYPOINT", "")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("PYTHONPYCACHEPREFIX", self.root.join("pycache"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
+        process.env(
+            "T3_ACP_MCP_NODE",
+            if node {
+                self.work().join("acp").display().to_string()
+            } else {
+                String::new()
+            },
+        );
+        let mut child = process.spawn().expect("spawn the helper");
+        if let Some(input) = stdin {
+            child
+                .stdin
+                .as_mut()
+                .expect("stdin")
+                .write_all(input.as_bytes())
+                .expect("write stdin");
+        }
+        let output = child.wait_with_output().expect("wait for the helper");
+        Outcome {
+            code: output.status.code(),
+            stdout: normalize(&String::from_utf8_lossy(&output.stdout)),
+            stderr: normalize(&String::from_utf8_lossy(&output.stderr)),
+            files: self.snapshot(),
+        }
+    }
+
+    /// Every file a run can write, relative to the work copy.
+    ///
+    /// A gate file carries `verified_at`, so its raw sha256 cannot agree between
+    /// two processes. Each run's own gate-file shas are therefore replaced by one
+    /// token *after* checking the row really carries that file's sha, which keeps
+    /// the row-to-file binding under test.
+    fn snapshot(&self) -> Vec<(String, String)> {
+        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+        for area in ["evid", "state", "fake"] {
+            let root = self.work().join(area);
+            let mut paths: Vec<PathBuf> = Vec::new();
+            collect(&root, &mut paths);
+            paths.sort();
+            for path in paths {
+                let relative = path
+                    .strip_prefix(self.work())
+                    .unwrap_or(&path)
+                    .display()
+                    .to_string();
+                entries.push((relative, fs::read(&path).unwrap_or_default()));
+            }
+        }
+        let mut tokens: Vec<(String, String)> = Vec::new();
+        for (relative, bytes) in &entries {
+            let name = Path::new(relative)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if is_gate_file_name(&name) {
+                tokens.push((
+                    ds_skills::pytext::sha256_bytes(bytes),
+                    "<GATE_SHA>".to_string(),
+                ));
+            }
+        }
+        let mut files = Vec::new();
+        for (relative, bytes) in entries {
+            let mut text = normalize(&String::from_utf8_lossy(&bytes));
+            for (digest, token) in &tokens {
+                if text.contains(digest.as_str()) {
+                    text = text.replace(digest.as_str(), token);
+                }
+            }
+            files.push((relative, text));
+        }
+        files
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// `<plan|review|security|epoch>-<stem>.json`.
+fn is_gate_file_name(name: &str) -> bool {
+    ["plan-", "review-", "security-", "epoch-"]
+        .iter()
+        .any(|prefix| {
+            name.strip_prefix(prefix)
+                .and_then(|rest| rest.strip_suffix(".json"))
+                .is_some_and(|stem| !stem.is_empty() && !stem.contains('.'))
+        })
+}
+
+fn collect(root: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect(&path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Outcome {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    files: Vec<(String, String)>,
+}
+
+fn describe(label: &str, python: &Outcome, rust: &Outcome) -> String {
+    let mut report = format!("{label}\n");
+    if python.code != rust.code {
+        report.push_str(&format!(
+            "  exit: python {:?} rust {:?}\n",
+            python.code, rust.code
+        ));
+    }
+    if python.stdout != rust.stdout {
+        report.push_str(&format!(
+            "  stdout python <<<{}>>>\n  stdout rust   <<<{}>>>\n",
+            python.stdout, rust.stdout
+        ));
+    }
+    if python.stderr != rust.stderr {
+        report.push_str(&format!(
+            "  stderr python <<<{}>>>\n  stderr rust   <<<{}>>>\n",
+            python.stderr, rust.stderr
+        ));
+    }
+    for (left, right) in python.files.iter().zip(rust.files.iter()) {
+        if left != right {
+            report.push_str(&format!(
+                "  file {} python <<<{}>>>\n  file {} rust   <<<{}>>>\n",
+                left.0, left.1, right.0, right.1
+            ));
+        }
+    }
+    if python.files.len() != rust.files.len() {
+        report.push_str(&format!(
+            "  file count python {} rust {}\n",
+            python.files.len(),
+            rust.files.len()
+        ));
+    }
+    report
+}
+
+/// Compare one command: Python first, then Rust on a freshly restored scenario.
+fn compare(
+    sandbox: &Sandbox,
+    label: &str,
+    script: &str,
+    command: &str,
+    args: &[String],
+    node: bool,
+    failures: &mut Vec<String>,
+) -> Outcome {
+    sandbox.reset();
+    let python = sandbox.run(Some(script), None, args, None, node);
+    sandbox.reset();
+    let rust = sandbox.run(None, Some(command), args, None, node);
+    if python != rust {
+        failures.push(describe(label, &python, &rust));
+    }
+    python
+}
+
+/// Compare one hidden helper against the inline Python the shell runner used to
+/// carry. The snippets are verbatim copies of that code.
+fn compare_code(
+    sandbox: &Sandbox,
+    label: &str,
+    code: &str,
+    python_args: &[String],
+    rust_args: &[String],
+    stdin: Option<&str>,
+    failures: &mut Vec<String>,
+) -> Outcome {
+    sandbox.reset();
+    let python = sandbox.run_code(code, python_args, stdin);
+    sandbox.reset();
+    let rust = sandbox.run(None, Some("premerge"), rust_args, stdin, false);
+    if python != rust {
+        failures.push(describe(label, &python, &rust));
+    }
+    python
+}
+
+/// `python3 -I -c 'import json,sys ...'` from premerge-and-merge.sh verbatim.
+const PY_PR_FIELDS: &str = "import json,sys
+try: d = json.load(sys.stdin)
+except Exception: d = {}
+print(d.get(\"headRefOid\", \"\"), d.get(\"baseRefName\", \"\"), d.get(\"state\", \"\"))";
+
+const PY_PR_BODY: &str = "import json,sys
+try: print(json.load(sys.stdin).get(\"body\", \"\"))
+except Exception: print(\"\")";
+
+const PY_BODY_BLOCK: &str = "import os, sys
+src, checks, head, dst = sys.argv[1:5]
+body = open(src).read() if os.path.exists(src) else \"\"
+block = \"<!-- premerge:start -->\\n```\\n%s\\n```\\nhead: %s\\n<!-- premerge:end -->\" % (open(checks).read().strip(), head)
+a, b = \"<!-- premerge:start -->\", \"<!-- premerge:end -->\"
+if a in body and b in body: body = body[:body.index(a)] + block + body[body.index(b) + len(b):]
+else: body = (body.rstrip() + \"\\n\\n\" + block + \"\\n\") if body.strip() else block + \"\\n\"
+open(dst, \"w\").write(body)";
+
+const PY_BODY_HAS_KEY: &str = "import re,sys
+m = re.search(r\"<!-- premerge:start -->(.*?)<!-- premerge:end -->\", sys.stdin.read(), re.S)
+sys.exit(0 if m and sys.argv[1] in m.group(1) else 1)";
+
+fn require_python() -> bool {
+    if std::env::var("DS_SKILLS_SKIP_PYTHON_DIFF").as_deref() == Ok("1") {
+        eprintln!("protocol_diff: DS_SKILLS_SKIP_PYTHON_DIFF=1, skipping the differential test");
+        return false;
+    }
+    let available = Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    assert!(
+        available,
+        "python3 is required for the differential test; set DS_SKILLS_SKIP_PYTHON_DIFF=1 to skip it"
+    );
+    true
+}
+
+/// Build the scenario skeleton every case starts from.
+fn new_sandbox(label: &str) -> Sandbox {
+    let sandbox = Sandbox::new(label);
+    let pristine = sandbox.pristine();
+    for area in ["evid", "state", "fake", "home"] {
+        fs::create_dir_all(pristine.join(area)).expect("fixture directory");
+    }
+    copy_skill(&pristine.join("skill"));
+    let acp = pristine.join("acp");
+    fs::write(&acp, ACP).expect("write the fake ACP node");
+    set_executable(&acp);
+    fs::create_dir_all(pristine.join("repo")).expect("repo directory");
+    git(&pristine.join("repo"), &["init", "-q", "-b", "main"], DATE);
+    fs::write(pristine.join("repo").join("f.txt"), "a\n").expect("write f.txt");
+    git(&pristine.join("repo"), &["add", "-A"], DATE);
+    git(&pristine.join("repo"), &["commit", "-qm", "base"], DATE);
+    sandbox
+}
+
+fn set_executable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = fs::metadata(path).expect("metadata").permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(path, permissions).expect("chmod");
+}
+
+fn git(dir: &Path, args: &[&str], date: &str) {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "diff")
+        .env("GIT_AUTHOR_EMAIL", "diff@example.test")
+        .env("GIT_COMMITTER_NAME", "diff")
+        .env("GIT_COMMITTER_EMAIL", "diff@example.test")
+        .env("GIT_AUTHOR_DATE", date)
+        .env("GIT_COMMITTER_DATE", date)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn git_stdout(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("git runs");
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Fixture writers
+// ---------------------------------------------------------------------------
+
+fn sha(path: &Path) -> String {
+    ds_skills::pytext::sha256_file(path)
+}
+
+fn write_rows(evid: &Path, name: &str, rows: &[Value]) {
+    let mut text = String::new();
+    for row in rows {
+        text.push_str(&serde_json::to_string(row).expect("row is JSON"));
+        text.push('\n');
+    }
+    fs::write(evid.join(name), text).expect("write rows");
+}
+
+/// Write one gate output file and return its sha256.
+fn write_gate_file(evid: &Path, name: &str, payload: Value) -> String {
+    let document = json!({"structured_output": payload, "provenance": {}});
+    let text = serde_json::to_string_pretty(&document).expect("gate file is JSON");
+    fs::write(evid.join(name), format!("{text}\n")).expect("write gate file");
+    sha(&evid.join(name))
+}
+
+fn fake(sandbox: &Sandbox, tool: &str, body: Value) {
+    fs::write(
+        sandbox.pristine().join("fake").join(format!("{tool}.json")),
+        serde_json::to_string(&body).expect("fake envelope is JSON"),
+    )
+    .expect("write the fake envelope");
+}
+
+fn envelope(content: Value) -> Value {
+    json!({"structuredContent": content})
+}
+
+fn args(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| (*value).to_string()).collect()
+}
+
+fn seeded_row(gate: &str, status: &str, verdict: &str, session: &str, tier: &str) -> Value {
+    json!({
+        "ts": "2026-11-11T00:00:00Z",
+        "gate": gate,
+        "tier": tier,
+        "status": status,
+        "verdict": verdict,
+        "key": "k",
+        "reason": "",
+        "file": "",
+        "file_sha256": "",
+        "route": "",
+        "model": "",
+        "effort": "",
+        "engine": "t3-delegate",
+        "provenance_mode": "t3-verified",
+        "session_id": session,
+        "parent_thread_id": "parent-1",
+        "account": "",
+    })
+}
+
+// ---------------------------------------------------------------------------
+// gate
+// ---------------------------------------------------------------------------
+
+fn gate_args(
+    sandbox: &Sandbox,
+    gate: &str,
+    tier: &str,
+    key: &str,
+    extra: &[(&str, String)],
+) -> Vec<String> {
+    let mut built: Vec<String> = vec![
+        "--evid".into(),
+        sandbox.evid().display().to_string(),
+        "--gate".into(),
+        gate.into(),
+        "--tier".into(),
+        tier.into(),
+        "--key".into(),
+        key.into(),
+        "--child-thread".into(),
+        "child-1".into(),
+        "--parent-thread".into(),
+        "parent-1".into(),
+        "--skill".into(),
+        sandbox.skill().display().to_string(),
+    ];
+    for (name, value) in extra {
+        built.push((*name).into());
+        if !value.is_empty() {
+            built.push(value.clone());
+        }
+    }
+    built
+}
+
+#[test]
+fn gate_refusals_match_the_python_helper() {
+    if !require_python() {
+        return;
+    }
+    let mut failures: Vec<String> = Vec::new();
+
+    struct Case {
+        label: &'static str,
+        rows: Vec<Value>,
+        gate: &'static str,
+        tier: &'static str,
+        extra: Vec<(&'static str, String)>,
+        packet: bool,
+    }
+    let cases = vec![
+        Case {
+            label: "epoch needs a round-cap block",
+            rows: vec![],
+            gate: "epoch",
+            tier: "high",
+            extra: vec![],
+            packet: true,
+        },
+        Case {
+            label: "epoch tier is below the blocked gate tier",
+            rows: vec![
+                seeded_row("plan", "ok", "pass", "s1", "high"),
+                seeded_row("review", "blocked", "", "s2", "high"),
+            ],
+            gate: "epoch",
+            tier: "medium",
+            extra: vec![],
+            packet: true,
+        },
+        Case {
+            label: "epoch denied for this block",
+            rows: vec![
+                seeded_row("plan", "ok", "pass", "s1", "high"),
+                seeded_row("review", "blocked", "", "s2", "high"),
+                seeded_row("epoch", "ok", "fail", "s3", "high"),
+            ],
+            gate: "epoch",
+            tier: "high",
+            extra: vec![],
+            packet: true,
+        },
+        Case {
+            label: "epoch ceiling",
+            rows: vec![
+                seeded_row("plan", "ok", "pass", "s1", "high"),
+                seeded_row("review", "blocked", "", "s2", "high"),
+                seeded_row("epoch", "ok", "pass", "s3", "high"),
+                seeded_row("epoch", "ok", "pass", "s4", "high"),
+            ],
+            gate: "epoch",
+            tier: "high",
+            extra: vec![],
+            packet: true,
+        },
+        Case {
+            label: "3 ok rounds reached",
+            rows: vec![
+                seeded_row("plan", "ok", "pass", "s0", "medium"),
+                seeded_row("review", "ok", "pass", "s1", "medium"),
+                seeded_row("review", "ok", "pass", "s2", "medium"),
+                seeded_row("review", "ok", "pass", "s3", "medium"),
+            ],
+            gate: "review",
+            tier: "medium",
+            extra: vec![],
+            packet: true,
+        },
+        Case {
+            label: "round cap after re-plan",
+            rows: vec![
+                seeded_row("review", "ok", "pass", "s1", "medium"),
+                seeded_row("review", "ok", "pass", "s2", "medium"),
+                seeded_row("review", "ok", "pass", "s3", "medium"),
+                seeded_row("plan", "ok", "pass", "s4", "medium"),
+                seeded_row("review", "ok", "pass", "s5", "medium"),
+                seeded_row("review", "ok", "pass", "s6", "medium"),
+                seeded_row("review", "ok", "pass", "s7", "medium"),
+            ],
+            gate: "review",
+            tier: "medium",
+            extra: vec![],
+            packet: true,
+        },
+        Case {
+            label: "child thread equals the parent",
+            rows: vec![],
+            gate: "review",
+            tier: "medium",
+            extra: vec![("--child-thread", "parent-1".to_string())],
+            packet: true,
+        },
+        Case {
+            label: "child thread already recorded",
+            rows: vec![seeded_row("review", "ok", "pass", "child-1", "medium")],
+            gate: "review",
+            tier: "medium",
+            extra: vec![],
+            packet: true,
+        },
+        Case {
+            label: "review after an epoch needs a fresh plan",
+            rows: vec![
+                seeded_row("epoch", "ok", "pass", "s1", "high"),
+                seeded_row("plan", "ok", "pass", "s2", "high"),
+            ],
+            gate: "review",
+            tier: "medium",
+            extra: vec![],
+            packet: true,
+        },
+        Case {
+            label: "packet Effort header mismatch",
+            rows: vec![],
+            gate: "review",
+            tier: "medium",
+            extra: vec![("--high-effort", "diff-large".to_string())],
+            packet: true,
+        },
+        Case {
+            label: "duplicate Effort header",
+            rows: vec![],
+            gate: "review",
+            tier: "medium",
+            extra: vec![],
+            packet: true,
+        },
+        Case {
+            label: "logging an unknown gate refusal",
+            rows: vec![],
+            gate: "epoch",
+            tier: "high",
+            extra: vec![
+                ("--log-invalid", String::new()),
+                ("--reason", "gate.sh refused".to_string()),
+            ],
+            packet: false,
+        },
+        Case {
+            label: "logging a high-effort refusal keeps its triggers",
+            rows: vec![seeded_row("plan", "ok", "fail", "s1", "medium")],
+            gate: "review",
+            tier: "medium",
+            extra: vec![
+                ("--log-invalid", String::new()),
+                ("--high-effort", "diff-large".to_string()),
+            ],
+            packet: false,
+        },
+        Case {
+            label: "ui is valid on plan and review only",
+            rows: vec![],
+            gate: "security",
+            tier: "high",
+            extra: vec![("--ui", "1".to_string())],
+            packet: true,
+        },
+        Case {
+            label: "missing T3 node",
+            rows: vec![],
+            gate: "review",
+            tier: "medium",
+            extra: vec![],
+            packet: true,
+        },
+    ];
+
+    for (index, case) in cases.iter().enumerate() {
+        let sandbox = new_sandbox(&format!("gate-refusal-{index}"));
+        let pristine = sandbox.pristine();
+        let evid = pristine.join("evid");
+        write_rows(&evid, "gates.log", &case.rows);
+        let blocked = case.rows.iter().any(|row| row["status"] == "blocked");
+        let key = if blocked { "k" } else { "k1" };
+        let head = git_stdout(&pristine.join("repo"), &["rev-parse", "HEAD"]);
+        if case.packet {
+            let headers = match case.label {
+                "packet Effort header mismatch" => "Effort: medium\n".to_string(),
+                "duplicate Effort header" => {
+                    "Effort: medium\nEffort: high (diff-large)\n".to_string()
+                }
+                _ => String::new(),
+            };
+            fs::write(
+                evid.join(format!("packet-{}.md", case.gate)),
+                format!(
+                    "Gate: {}\nTier: {}\n{headers}key: {key}\nhead: {head}\nbody\n",
+                    case.gate, case.tier
+                ),
+            )
+            .expect("packet");
+        }
+        if case.gate == "epoch" {
+            fs::write(evid.join("epoch.md"), "epoch body\n").expect("epoch body");
+            if !blocked {
+                fs::write(
+                    evid.join("rec.json"),
+                    "{\"gate\":\"epoch\",\"head_sha\":\"k1\",\"verdict\":\"pass\",\"summary\":\"ok\",\"findings\":[]}\n",
+                )
+                .expect("record");
+            }
+        }
+        let mut extra = case.extra.clone();
+        if case.gate == "epoch" && !blocked {
+            extra.push(("--record", evid.join("rec.json").display().to_string()));
+        }
+        let built = gate_args(&sandbox, case.gate, case.tier, key, &extra);
+        let node = case.label != "missing T3 node";
+        let python = compare(
+            &sandbox,
+            case.label,
+            "gate_lib.py",
+            "gate",
+            &built,
+            node,
+            &mut failures,
+        );
+        assert!(
+            python.code.is_some_and(|code| code != 0),
+            "case {} must refuse: {:?} {}",
+            case.label,
+            python.code,
+            python.stdout
+        );
+        assert!(
+            python
+                .files
+                .iter()
+                .any(|(name, _)| name == "evid/gates.log"),
+            "case {} must log a row",
+            case.label
+        );
+    }
+
+    failures.sort();
+    assert!(
+        failures.is_empty(),
+        "differential mismatches:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn gate_record_matches_the_python_helper() {
+    if !require_python() {
+        return;
+    }
+    let contracts = Contracts::load();
+    let mut failures: Vec<String> = Vec::new();
+    let record = json!({
+        "gate": "plan",
+        "tier": "medium",
+        "acceptance_criteria": ["a"],
+        "design": "d",
+        "files": ["f.txt"],
+        "tests": ["t"],
+        "risks": [],
+        "rollback": "r",
+    });
+
+    // (label, record, the child's final submission).
+    let shapes: Vec<(&str, Value, Value)> = vec![
+        ("plan record", record.clone(), record.clone()),
+        (
+            "record under another gate",
+            json!({"gate": "review", "tier": "medium", "acceptance_criteria": [], "design": "d", "files": [], "tests": [], "risks": [], "rollback": "r"}),
+            json!({"gate": "review", "tier": "medium", "acceptance_criteria": [], "design": "d", "files": [], "tests": [], "risks": [], "rollback": "r"}),
+        ),
+        (
+            "record with an unexpected key",
+            json!({"gate": "plan", "tier": "medium", "acceptance_criteria": [], "design": "d", "files": [], "tests": [], "risks": [], "rollback": "r", "extra": 1}),
+            json!({"gate": "plan", "tier": "medium", "acceptance_criteria": [], "design": "d", "files": [], "tests": [], "risks": [], "rollback": "r", "extra": 1}),
+        ),
+        (
+            "record with the wrong tier",
+            json!({"gate": "plan", "tier": "high", "acceptance_criteria": [], "design": "d", "files": [], "tests": [], "risks": [], "rollback": "r"}),
+            json!({"gate": "plan", "tier": "high", "acceptance_criteria": [], "design": "d", "files": [], "tests": [], "risks": [], "rollback": "r"}),
+        ),
+        (
+            "record differing from the child output",
+            record.clone(),
+            json!({
+                "gate": "plan",
+                "tier": "medium",
+                "acceptance_criteria": ["a"],
+                "design": "another design",
+                "files": ["f.txt"],
+                "tests": ["t"],
+                "risks": [],
+                "rollback": "r",
+            }),
+        ),
+        (
+            "record payload is a list",
+            json!([1, 2, 3]),
+            json!([1, 2, 3]),
+        ),
+    ];
+
+    for (index, (label, record_payload, final_payload)) in shapes.iter().enumerate() {
+        let sandbox = new_sandbox(&format!("gate-record-{index}"));
+        let pristine = sandbox.pristine();
+        let evid = pristine.join("evid");
+        fs::write(evid.join("facts.md"), "facts body\n").expect("facts");
+        let key = sha(&evid.join("facts.md"));
+        let head = git_stdout(&pristine.join("repo"), &["rev-parse", "HEAD"]);
+        fs::write(
+            evid.join("packet-plan.md"),
+            format!("Gate: plan\nTier: medium\nkey: {key}\nhead: {head}\nfacts body\n"),
+        )
+        .expect("packet");
+        fs::write(
+            evid.join("rec.json"),
+            format!(
+                "{}\n",
+                serde_json::to_string(record_payload).expect("record")
+            ),
+        )
+        .expect("record file");
+        fake(
+            &sandbox,
+            "t3_thread_read",
+            envelope(json!({
+                "thread": {
+                    "threadId": "child-1",
+                    "status": "completed",
+                    "latestRunId": "run-1",
+                    "parentThreadId": "parent-1",
+                    "providerInstanceId": "neon-a",
+                    "model": contracts.model.clone(),
+                },
+                "recentRuns": [{
+                    "runId": "run-1",
+                    "status": "completed",
+                    "providerInstanceId": "neon-a",
+                    "model": contracts.model.clone(),
+                    "executedModel": contracts.model.clone(),
+                }],
+                "items": [{
+                    "type": "assistant_message",
+                    "itemId": "it-1",
+                    "text": serde_json::to_string(final_payload).expect("text"),
+                }],
+            })),
+        );
+        fake(
+            &sandbox,
+            "t3_thread_configure",
+            envelope(json!({"modelSelection": {
+                "instanceId": "neon-a",
+                "model": contracts.model.clone(),
+                "options": [{"id": contracts.option.clone(), "value": contracts.effort.clone()}],
+            }})),
+        );
+        fake(
+            &sandbox,
+            "orchestrator_capabilities",
+            envelope(json!({"providers": [{
+                "providerInstanceId": "neon-a",
+                "driverKind": contracts.driver_kind.clone(),
+                "canRunChildTask": true,
+                "models": [{"id": contracts.model.clone()}],
+            }]})),
+        );
+        let extra = vec![("--record", evid.join("rec.json").display().to_string())];
+        let built = gate_args(&sandbox, "plan", "medium", &key, &extra);
+        compare(
+            &sandbox,
+            label,
+            "gate_lib.py",
+            "gate",
+            &built,
+            true,
+            &mut failures,
+        );
+    }
+
+    // A record that is not JSON at all, and a missing record file.
+    for (index, present) in [true, false].iter().enumerate() {
+        let sandbox = new_sandbox(&format!("gate-record-raw-{index}"));
+        let pristine = sandbox.pristine();
+        let evid = pristine.join("evid");
+        fs::write(evid.join("facts.md"), "facts body\n").expect("facts");
+        let key = sha(&evid.join("facts.md"));
+        let head = git_stdout(&pristine.join("repo"), &["rev-parse", "HEAD"]);
+        fs::write(
+            evid.join("packet-plan.md"),
+            format!("Gate: plan\nTier: medium\nkey: {key}\nhead: {head}\nfacts body\n"),
+        )
+        .expect("packet");
+        let record = evid.join("rec.json");
+        if *present {
+            fs::write(&record, "{\n").expect("broken record");
+        }
+        fake(
+            &sandbox,
+            "t3_thread_read",
+            envelope(json!({
+                "thread": {"status": "completed", "parentThreadId": "parent-1", "providerInstanceId": "neon-a", "model": contracts.model.clone()},
+                "items": [],
+            })),
+        );
+        fake(
+            &sandbox,
+            "t3_thread_configure",
+            envelope(
+                json!({"modelSelection": {"instanceId": "neon-a", "model": contracts.model.clone(), "options": [{"id": contracts.option.clone(), "value": contracts.effort.clone()}]}}),
+            ),
+        );
+        fake(
+            &sandbox,
+            "orchestrator_capabilities",
+            envelope(
+                json!({"providers": [{"providerInstanceId": "neon-a", "driverKind": contracts.driver_kind.clone(), "canRunChildTask": true, "models": [{"id": contracts.model.clone()}]}]}),
+            ),
+        );
+        let extra = vec![("--record", record.display().to_string())];
+        let built = gate_args(&sandbox, "plan", "medium", &key, &extra);
+        compare(
+            &sandbox,
+            if *present {
+                "record is not JSON"
+            } else {
+                "record file is missing"
+            },
+            "gate_lib.py",
+            "gate",
+            &built,
+            true,
+            &mut failures,
+        );
+    }
+
+    // The full success path: identical rows, gate file and metrics.
+    let sandbox = new_sandbox("gate-success");
+    let pristine = sandbox.pristine();
+    let evid = pristine.join("evid");
+    fs::write(evid.join("facts.md"), "facts body\n").expect("facts");
+    let key = sha(&evid.join("facts.md"));
+    let head = git_stdout(&pristine.join("repo"), &["rev-parse", "HEAD"]);
+    fs::write(
+        evid.join("packet-plan.md"),
+        format!("Gate: plan\nTier: medium\nkey: {key}\nhead: {head}\nfacts body\n"),
+    )
+    .expect("packet");
+    fs::write(
+        evid.join("rec.json"),
+        format!("{}\n", serde_json::to_string(&record).expect("record")),
+    )
+    .expect("record");
+    fake(
+        &sandbox,
+        "t3_thread_read",
+        envelope(json!({
+            "thread": {
+                "threadId": "child-1",
+                "status": "completed",
+                "latestRunId": "run-1",
+                "parentThreadId": "parent-1",
+                "providerInstanceId": "neon-a",
+                "model": contracts.model.clone(),
+            },
+            "recentRuns": [{
+                "runId": "run-1",
+                "status": "completed",
+                "providerInstanceId": "neon-a",
+                "model": contracts.model.clone(),
+                "executedModel": contracts.model.clone(),
+            }],
+            "items": [{
+                "type": "assistant_message",
+                "itemId": "it-1",
+                "text": serde_json::to_string(&record).expect("text"),
+            }],
+            "usage": {"inputTokens": 10, "outputTokens": 5, "costUsd": 0},
+        })),
+    );
+    fake(
+        &sandbox,
+        "t3_thread_configure",
+        envelope(json!({"modelSelection": {
+            "instanceId": "neon-a",
+            "model": contracts.model.clone(),
+            "options": [{"id": contracts.option.clone(), "value": contracts.effort.clone()}],
+        }})),
+    );
+    fake(
+        &sandbox,
+        "orchestrator_capabilities",
+        envelope(json!({"providers": [{
+            "providerInstanceId": "neon-a",
+            "driverKind": contracts.driver_kind.clone(),
+            "canRunChildTask": true,
+            "models": [{"id": contracts.model.clone()}],
+        }]})),
+    );
+    let extra = vec![
+        ("--record", evid.join("rec.json").display().to_string()),
+        ("--repo", "ds-agent-skills".to_string()),
+    ];
+    let built = gate_args(&sandbox, "plan", "medium", &key, &extra);
+    let python = compare(
+        &sandbox,
+        "plan success writes the row, the file and the metrics",
+        "gate_lib.py",
+        "gate",
+        &built,
+        true,
+        &mut failures,
+    );
+    assert_eq!(
+        python.code,
+        Some(0),
+        "the plan gate must pass: {}",
+        python.stdout
+    );
+    assert!(
+        python
+            .files
+            .iter()
+            .any(|(name, _)| name == &format!("evid/plan-{key}.json")),
+        "the gate file must be written"
+    );
+
+    // A review round runs `log_metrics`, so its findings file must match too.
+    let review_sandbox = new_sandbox("gate-review-success");
+    let review_pristine = review_sandbox.pristine();
+    let review_evid = review_pristine.join("evid");
+    let review_key = "c".repeat(40);
+    let review_head = git_stdout(&review_pristine.join("repo"), &["rev-parse", "HEAD"]);
+    fs::write(
+        review_evid.join("packet-review.md"),
+        format!(
+            "Gate: review\nTier: medium\nkey: {review_key}\nhead: {review_head}\nreview body\n"
+        ),
+    )
+    .expect("packet");
+    let review_record = json!({
+        "gate": "review",
+        "head_sha": review_key,
+        "verdict": "pass",
+        "summary": "ok",
+        "findings": [{"severity": "nit", "location": "f.txt:1", "failure_scenario": "s", "evidence": "e"}],
+    });
+    fs::write(
+        review_evid.join("rec.json"),
+        format!(
+            "{}\n",
+            serde_json::to_string(&review_record).expect("record")
+        ),
+    )
+    .expect("record");
+    fake(
+        &review_sandbox,
+        "t3_thread_read",
+        envelope(json!({
+            "thread": {
+                "threadId": "child-1",
+                "status": "completed",
+                "latestRunId": "run-1",
+                "parentThreadId": "parent-1",
+                "providerInstanceId": "neon-a",
+                "model": contracts.model,
+            },
+            "recentRuns": [{
+                "runId": "run-1",
+                "status": "completed",
+                "providerInstanceId": "neon-a",
+                "model": contracts.model,
+                "executedModel": contracts.model,
+            }],
+            "items": [{
+                "type": "assistant_message",
+                "itemId": "it-1",
+                "text": serde_json::to_string(&review_record).expect("text"),
+            }],
+            "usage": {"inputTokens": 7, "output_tokens": 3, "costUsd": 0},
+        })),
+    );
+    fake(
+        &review_sandbox,
+        "t3_thread_configure",
+        envelope(json!({"modelSelection": {
+            "instanceId": "neon-a",
+            "model": contracts.model,
+            "options": [{"id": contracts.option, "value": contracts.effort}],
+        }})),
+    );
+    fake(
+        &review_sandbox,
+        "orchestrator_capabilities",
+        envelope(json!({"providers": [{
+            "providerInstanceId": "neon-a",
+            "driverKind": contracts.driver_kind,
+            "canRunChildTask": true,
+            "models": [{"id": contracts.model}],
+        }]})),
+    );
+    let review_extra = vec![
+        (
+            "--record",
+            review_evid.join("rec.json").display().to_string(),
+        ),
+        ("--repo", "ds-agent-skills".to_string()),
+    ];
+    let review_args = gate_args(
+        &review_sandbox,
+        "review",
+        "medium",
+        &review_key,
+        &review_extra,
+    );
+    let review_python = compare(
+        &review_sandbox,
+        "review success writes the findings metrics",
+        "gate_lib.py",
+        "gate",
+        &review_args,
+        true,
+        &mut failures,
+    );
+    assert_eq!(
+        review_python.code,
+        Some(0),
+        "the review gate must pass: {}",
+        review_python.stdout
+    );
+    assert!(
+        review_python
+            .files
+            .iter()
+            .any(|(name, _)| name == "state/review-metrics/findings.jsonl"),
+        "the review metrics must be written"
+    );
+
+    failures.sort();
+    assert!(
+        failures.is_empty(),
+        "differential mismatches:\n{}",
+        failures.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// implement
+// ---------------------------------------------------------------------------
+
+#[test]
+fn implement_helpers_match_the_python_helper() {
+    if !require_python() {
+        return;
+    }
+    let contracts = Contracts::load();
+    let mut failures: Vec<String> = Vec::new();
+
+    // check, laststart and row on the same log shapes.
+    let log_shapes: Vec<(&str, Vec<Value>)> = vec![
+        ("empty log", vec![]),
+        (
+            "valid rows",
+            vec![
+                json!({"route": "", "status": "start", "step": "main"}),
+                json!({"route": contracts.implementer.clone(), "model": contracts.implementer_id.clone(), "effort": contracts.implementer_effort.clone(), "status": "done", "cost_usd": 0}),
+                json!({"route": "", "status": "discarded"}),
+            ],
+        ),
+        (
+            "off-route row",
+            vec![
+                json!({"route": "sonnet", "model": "claude-sonnet-5-5", "effort": "high", "status": "done"}),
+            ],
+        ),
+        (
+            "wrong model row",
+            vec![
+                json!({"route": contracts.implementer.clone(), "model": "beam-free", "effort": contracts.implementer_effort.clone(), "status": "done"}),
+            ],
+        ),
+        (
+            "non-zero cost",
+            vec![
+                json!({"route": contracts.implementer.clone(), "model": contracts.implementer_id.clone(), "effort": contracts.implementer_effort.clone(), "status": "done", "cost_usd": 1}),
+            ],
+        ),
+        ("not JSON rows", vec![json!("plain string"), json!(5)]),
+        (
+            "trailing start",
+            vec![json!({"route": "", "status": "start", "step": "main"})],
+        ),
+    ];
+    for (index, (label, rows)) in log_shapes.iter().enumerate() {
+        let sandbox = new_sandbox(&format!("implement-check-{index}"));
+        write_rows(&sandbox.pristine().join("evid"), "impl.log", rows);
+        let evid = sandbox.work().join("evid").display().to_string();
+        for command in [
+            args(&["check", &evid]),
+            args(&["laststart", &evid]),
+            args(&[
+                "row", &evid, "main", "1", "ps", "medium", "route", "model", "effort", "done",
+                "why", "sid", "4", "5", "0",
+            ]),
+        ] {
+            compare(
+                &sandbox,
+                &format!("{label} / {}", command[0]),
+                "implement_lib.py",
+                "implement",
+                &command,
+                false,
+                &mut failures,
+            );
+        }
+    }
+
+    // plan: accepted, and every way a plan row is refused.
+    struct PlanCase {
+        label: &'static str,
+        route: &'static str,
+        provenance: &'static str,
+        delete_file: bool,
+        no_row: bool,
+    }
+    let plan_cases = [
+        PlanCase {
+            label: "plan accepted",
+            route: "plan",
+            provenance: "t3-verified",
+            delete_file: false,
+            no_row: false,
+        },
+        PlanCase {
+            label: "no plan row",
+            route: "plan",
+            provenance: "t3-verified",
+            delete_file: false,
+            no_row: true,
+        },
+        PlanCase {
+            label: "plan on another route",
+            route: "opus",
+            provenance: "t3-verified",
+            delete_file: false,
+            no_row: false,
+        },
+        PlanCase {
+            label: "plan without provenance",
+            route: "plan",
+            provenance: "provisional",
+            delete_file: false,
+            no_row: false,
+        },
+        PlanCase {
+            label: "plan file is missing",
+            route: "plan",
+            provenance: "t3-verified",
+            delete_file: true,
+            no_row: false,
+        },
+    ];
+    for (index, case) in plan_cases.iter().enumerate() {
+        let sandbox = new_sandbox(&format!("implement-plan-{index}"));
+        let pristine = sandbox.pristine();
+        let evid = pristine.join("evid");
+        let file_name = "plan-k.json";
+        let payload = json!({"gate": "plan", "tier": "medium", "acceptance_criteria": ["a"], "design": "d", "files": ["src/a.txt"], "tests": ["t"], "risks": [], "rollback": "r"});
+        let digest = write_gate_file(&evid, file_name, payload);
+        if case.delete_file {
+            fs::remove_file(evid.join(file_name)).expect("remove the plan file");
+        }
+        let route = match case.route {
+            "opus" => "opus".to_string(),
+            _ => contracts.route.clone(),
+        };
+        let mut rows = vec![json!({
+            "gate": "plan",
+            "status": "ok",
+            "route": route,
+            "model": contracts.model.clone(),
+            "effort": contracts.effort.clone(),
+            "account": "neon-a",
+            "driver_kind": contracts.driver_kind.clone(),
+            "provenance_mode": case.provenance,
+            "engine": "t3-delegate",
+            "file": file_name,
+            "file_sha256": digest,
+            "key": "k",
+            "session_id": "child-1",
+            "parent_thread_id": "parent-1",
+        })];
+        if case.no_row {
+            rows.clear();
+        }
+        write_rows(&evid, "gates.log", &rows);
+        let evid_text = sandbox.work().join("evid").display().to_string();
+        compare(
+            &sandbox,
+            case.label,
+            "implement_lib.py",
+            "implement",
+            &args(&["plan", &evid_text, "main"]),
+            false,
+            &mut failures,
+        );
+    }
+
+    // brief: with the installed tdd skill beside the skill folder, and without.
+    for (index, with_tdd) in [true, false].iter().enumerate() {
+        let sandbox = new_sandbox(&format!("implement-brief-{index}"));
+        let pristine = sandbox.pristine();
+        if *with_tdd {
+            let tdd = pristine.join("tdd");
+            fs::create_dir_all(&tdd).expect("tdd dir");
+            fs::write(
+                tdd.join("SKILL.md"),
+                "---\nname: tdd\ndescription: x\n---\nTDD-BODY\n",
+            )
+            .expect("tdd skill");
+            fs::write(tdd.join("tests.md"), "TESTS-BODY\n").expect("tdd tests");
+            fs::write(tdd.join("mocking.md"), "MOCK-BODY\n").expect("tdd mocking");
+        }
+        let evid = pristine.join("evid");
+        let plan_path = evid.join("plan.json");
+        fs::write(
+            &plan_path,
+            serde_json::to_string(&json!({"structured_output": {
+                "gate": "plan", "tier": "medium",
+                "acceptance_criteria": ["a", "b"], "design": "the design",
+                "files": ["src/a.txt", "tests/"], "tests": ["t1"],
+                "rollback": "r",
+            }}))
+            .expect("plan"),
+        )
+        .expect("plan file");
+        fs::write(evid.join("notes.md"), "NOTE-MARK\n").expect("notes");
+        let template = sandbox.work().join("skill/implementer-brief.md");
+        let worktree = sandbox.work().join("repo");
+        let out = sandbox.work().join("evid/brief.md");
+        let notes = sandbox.work().join("evid/notes.md");
+        compare(
+            &sandbox,
+            if *with_tdd {
+                "brief with the installed tdd skill"
+            } else {
+                "brief without a tdd skill"
+            },
+            "implement_lib.py",
+            "implement",
+            &args(&[
+                "brief",
+                &template.display().to_string(),
+                &plan_path.display().to_string(),
+                &worktree.display().to_string(),
+                &notes.display().to_string(),
+                &out.display().to_string(),
+            ]),
+            false,
+            &mut failures,
+        );
+    }
+
+    // sid and leak read one events file.
+    for (index, (label, text)) in [
+        ("sid found", "{\"sessionID\": \"ses_abc-1\"}\n"),
+        ("sid rejected shape", "{\"sessionID\": \"not a session\"}\n"),
+        ("sid without the key", "{\"sessionID\": 5}\n"),
+        ("sid empty file", ""),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sandbox = new_sandbox(&format!("implement-sid-{index}"));
+        fs::write(sandbox.pristine().join("evid/events.jsonl"), text).expect("events");
+        compare(
+            &sandbox,
+            label,
+            "implement_lib.py",
+            "implement",
+            &args(&[
+                "sid",
+                &sandbox
+                    .work()
+                    .join("evid/events.jsonl")
+                    .display()
+                    .to_string(),
+            ]),
+            false,
+            &mut failures,
+        );
+    }
+    for (index, (label, text)) in [
+        (
+            "leak in this turn",
+            "{\"type\": \"text\", \"part\": {\"text\": \"<|tool_calls_cbegin|>\"}}\n",
+        ),
+        (
+            "leak quoted by a tool output",
+            "{\"type\": \"tool\", \"part\": {\"output\": \"<|tool_calls_cbegin|>\"}}\n",
+        ),
+        (
+            "no leak",
+            "{\"type\": \"text\", \"part\": {\"text\": \"fine\"}}\n",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sandbox = new_sandbox(&format!("implement-leak-{index}"));
+        fs::write(sandbox.pristine().join("evid/events.jsonl"), text).expect("events");
+        compare(
+            &sandbox,
+            label,
+            "implement_lib.py",
+            "implement",
+            &args(&[
+                "leak",
+                &sandbox
+                    .work()
+                    .join("evid/events.jsonl")
+                    .display()
+                    .to_string(),
+            ]),
+            false,
+            &mut failures,
+        );
+    }
+
+    // dsclass: export shape, cost cap, model and provider errors.
+    let assistant = json!({"type": "assistant", "model": {
+        "providerID": contracts.implementer_provider.clone(),
+        "id": contracts.implementer_id.clone(),
+        "variant": contracts.implementer_effort.clone(),
+    }});
+    let exports: Vec<(&str, Value, &str)> = vec![
+        (
+            "dsclass ok",
+            json!({"info": {"id": "ses_1", "tokens": {"input": 10, "output": 5}, "cost": 0},
+                   "messages": [assistant.clone()]}),
+            "ses_1",
+        ),
+        (
+            "dsclass over the cost cap",
+            json!({"info": {"id": "ses_1", "cost": 6, "tokens": {"input": 1, "output": 2}},
+                   "messages": [assistant.clone()]}),
+            "ses_1",
+        ),
+        (
+            "dsclass negative cost",
+            json!({"info": {"id": "ses_1", "cost": -1, "tokens": {}},
+                   "messages": [assistant.clone()]}),
+            "ses_1",
+        ),
+        (
+            "dsclass another session",
+            json!({"info": {"id": "ses_2", "tokens": {}}, "messages": []}),
+            "ses_1",
+        ),
+        (
+            "dsclass a free model",
+            json!({"info": {"id": "ses_1", "tokens": {}},
+                   "messages": [{"type": "assistant", "model": {"providerID": contracts.implementer_provider.clone(), "id": "beam-free", "variant": contracts.implementer_effort.clone()}}]}),
+            "ses_1",
+        ),
+        (
+            "dsclass a provider error",
+            json!({"info": {"id": "ses_1", "tokens": {}},
+                   "messages": [{"type": "assistant", "model": {"providerID": contracts.implementer_provider.clone(), "id": contracts.implementer_id.clone(), "variant": contracts.implementer_effort.clone()}, "error": {"type": "provider.go-limit"}}]}),
+            "ses_1",
+        ),
+        (
+            "dsclass no session",
+            json!({"info": {"id": "ses_1", "tokens": {}}, "messages": []}),
+            "-",
+        ),
+    ];
+    for (index, (label, export, session)) in exports.iter().enumerate() {
+        let sandbox = new_sandbox(&format!("implement-dsclass-{index}"));
+        let evid = sandbox.pristine().join("evid");
+        fs::write(
+            evid.join("export.json"),
+            serde_json::to_string(export).expect("export"),
+        )
+        .expect("export file");
+        fs::write(
+            evid.join("events.jsonl"),
+            "{\"type\": \"step_finish\", \"part\": {\"cost\": 0.25}}\n",
+        )
+        .expect("events");
+        compare(
+            &sandbox,
+            label,
+            "implement_lib.py",
+            "implement",
+            &args(&[
+                "dsclass",
+                &sandbox
+                    .work()
+                    .join("evid/export.json")
+                    .display()
+                    .to_string(),
+                &sandbox
+                    .work()
+                    .join("evid/events.jsonl")
+                    .display()
+                    .to_string(),
+                session,
+            ]),
+            false,
+            &mut failures,
+        );
+    }
+
+    // pids and reap on a directory no process works in.
+    for command in ["pids", "reap"] {
+        let sandbox = new_sandbox(&format!("implement-{command}"));
+        fs::create_dir_all(sandbox.pristine().join("empty")).expect("empty dir");
+        compare(
+            &sandbox,
+            command,
+            "implement_lib.py",
+            "implement",
+            &args(&[
+                command,
+                &sandbox.work().join("empty").display().to_string(),
+                "1",
+            ]),
+            false,
+            &mut failures,
+        );
+    }
+
+    failures.sort();
+    assert!(
+        failures.is_empty(),
+        "differential mismatches:\n{}",
+        failures.join("\n")
+    );
+}
+
+fn final_args(sandbox: &Sandbox, plan_sha: &str, base: &str, contracts: &Contracts) -> Vec<String> {
+    args(&[
+        "final",
+        &sandbox.work().join("evid").display().to_string(),
+        &sandbox.work().join("repo").display().to_string(),
+        &sandbox.work().join("evid/plan.json").display().to_string(),
+        "main-r1",
+        "main",
+        "1",
+        plan_sha,
+        "medium",
+        &contracts.implementer.clone(),
+        &contracts.implementer_id.clone(),
+        &contracts.implementer_effort.clone(),
+        "ses_1",
+        "10",
+        "5",
+        "0",
+        "-",
+        base,
+    ])
+}
+
+fn write_final_plan(pristine: &Path, files: &[&str]) -> String {
+    let plan = json!({"structured_output": {
+        "gate": "plan", "tier": "medium",
+        "acceptance_criteria": ["a"], "design": "d",
+        "files": files, "tests": ["t"], "rollback": "r",
+    }});
+    let plan_path = pristine.join("evid/plan.json");
+    fs::write(&plan_path, serde_json::to_string(&plan).expect("plan")).expect("plan file");
+    sha(&plan_path)
+}
+
+#[test]
+fn implement_final_matches_the_python_helper() {
+    if !require_python() {
+        return;
+    }
+    let contracts = Contracts::load();
+    let mut failures: Vec<String> = Vec::new();
+
+    struct Case {
+        label: &'static str,
+        result: Option<Value>,
+        escalation: bool,
+    }
+    let cases = [
+        Case {
+            label: "done round keeps the change",
+            result: Some(
+                json!({"status": "done", "tests_run": ["t"], "not_checked": ["device check"]}),
+            ),
+            escalation: false,
+        },
+        Case {
+            label: "escalation round",
+            result: Some(json!({"status": "escalate", "tests_run": [], "not_checked": []})),
+            escalation: true,
+        },
+        Case {
+            label: "escalate without escalation.md",
+            result: Some(json!({"status": "escalate"})),
+            escalation: false,
+        },
+        Case {
+            label: "missing result file",
+            result: None,
+            escalation: false,
+        },
+        Case {
+            label: "not_checked is not a list",
+            result: Some(json!({"status": "done", "not_checked": "none"})),
+            escalation: false,
+        },
+    ];
+
+    for (index, case) in cases.iter().enumerate() {
+        let sandbox = new_sandbox(&format!("implement-final-{index}"));
+        let pristine = sandbox.pristine();
+        let repo = pristine.join("repo");
+        fs::create_dir_all(repo.join("src")).expect("src");
+        fs::write(repo.join("src/a.txt"), "a\n").expect("source");
+        fs::write(repo.join("bun.lock"), "lock\n").expect("lock");
+        git(&repo, &["add", "-A"], DATE);
+        git(&repo, &["commit", "-qm", "base"], DATE);
+        fs::write(repo.join("src/a.txt"), "b\n").expect("edit");
+        fs::create_dir_all(repo.join(".impl")).expect(".impl");
+        if let Some(result) = &case.result {
+            fs::write(
+                repo.join(".impl/result.json"),
+                serde_json::to_string(result).expect("result"),
+            )
+            .expect("result file");
+        }
+        if case.escalation {
+            fs::write(repo.join(".impl/escalation.md"), "escalated\n").expect("escalation");
+        }
+        let base = git_stdout(&repo, &["rev-parse", "HEAD"]);
+        let plan_sha = write_final_plan(&pristine, &["src/a.txt", "tests/", "bun.lock"]);
+        let built = final_args(&sandbox, &plan_sha, &base, &contracts);
+        compare(
+            &sandbox,
+            case.label,
+            "implement_lib.py",
+            "implement",
+            &built,
+            false,
+            &mut failures,
+        );
+    }
+
+    // A change outside the plan, a lockfile change, a deleted test and an added
+    // skip marker.
+    for (index, (label, mutate)) in [
+        ("scope violation", "echo x > other.txt"),
+        ("lockfile change", "echo y >> bun.lock"),
+        ("deleted test", "rm tests/a.test.js"),
+        (
+            "added skip marker",
+            "printf \"it.sk%s('y', () => {})\\n\" ip >> tests/a.test.js",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sandbox = new_sandbox(&format!("implement-final-fail-{index}"));
+        let pristine = sandbox.pristine();
+        let repo = pristine.join("repo");
+        fs::create_dir_all(repo.join("tests")).expect("tests");
+        fs::write(repo.join("src.txt"), "a\n").expect("source");
+        fs::write(repo.join("tests/a.test.js"), "it('x', () => {})\n").expect("test");
+        fs::write(repo.join("bun.lock"), "lock\n").expect("lock");
+        git(&repo, &["add", "-A"], DATE);
+        git(&repo, &["commit", "-qm", "base"], DATE);
+        let base = git_stdout(&repo, &["rev-parse", "HEAD"]);
+        let status = Command::new("sh")
+            .args(["-c", mutate])
+            .current_dir(&repo)
+            .status()
+            .expect("mutation runs");
+        assert!(status.success(), "mutation {mutate}");
+        fs::create_dir_all(repo.join(".impl")).expect(".impl");
+        fs::write(
+            repo.join(".impl/result.json"),
+            "{\"status\": \"done\", \"tests_run\": [], \"not_checked\": []}",
+        )
+        .expect("result");
+        let plan_sha = write_final_plan(&pristine, &["src.txt", "tests/", "bun.lock"]);
+        let built = final_args(&sandbox, &plan_sha, &base, &contracts);
+        compare(
+            &sandbox,
+            label,
+            "implement_lib.py",
+            "implement",
+            &built,
+            false,
+            &mut failures,
+        );
+    }
+
+    failures.sort();
+    assert!(
+        failures.is_empty(),
+        "differential mismatches:\n{}",
+        failures.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// premerge
+// ---------------------------------------------------------------------------
+
+/// A bare origin, a feature clone at `repo` and a moved `origin/main`, so the
+/// feature's PR diff survives a merge commit.
+fn build_premerge_repo(pristine: &Path) -> (String, String) {
+    let origin = pristine.join("origin.git");
+    let seed = pristine.join("seed");
+    fs::create_dir_all(&seed).expect("seed");
+    let bare = Command::new("git")
+        .args(["init", "-q", "--bare", "-b", "main"])
+        .arg(&origin)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("git init --bare");
+    assert!(bare.status.success(), "bare origin");
+    git(&seed, &["init", "-q", "-b", "main"], DATE);
+    fs::write(seed.join("f.txt"), "a\n").expect("f.txt");
+    git(&seed, &["add", "-A"], DATE);
+    git(&seed, &["commit", "-qm", "base"], DATE);
+    git(
+        &seed,
+        &["remote", "add", "origin", &origin.display().to_string()],
+        DATE,
+    );
+    git(&seed, &["push", "-q", "origin", "main"], DATE);
+    git(&seed, &["remote", "set-head", "origin", "main"], DATE);
+
+    let repo = pristine.join("repo");
+    let _ = fs::remove_dir_all(&repo);
+    clone(&origin, &repo);
+    fs::write(repo.join("pr.txt"), "pr\n").expect("pr.txt");
+    git(&repo, &["add", "pr.txt"], DATE);
+    git(&repo, &["commit", "-qm", "pr"], "2026-11-20T00:00:00Z");
+
+    let other = pristine.join("other");
+    clone(&origin, &other);
+    fs::write(other.join("n.txt"), "n\n").expect("n.txt");
+    git(&other, &["add", "n.txt"], "2026-11-24T00:00:00Z");
+    git(
+        &other,
+        &["commit", "-qm", "main moves"],
+        "2026-11-24T00:00:00Z",
+    );
+    git(
+        &other,
+        &["push", "-q", "origin", "main"],
+        "2026-11-24T00:00:00Z",
+    );
+
+    git(&repo, &["fetch", "-q", "origin"], DATE);
+    git(
+        &repo,
+        &["merge", "-q", "-m", "merge origin/main", "origin/main"],
+        "2026-11-25T00:00:00Z",
+    );
+    let head = git_stdout(&repo, &["rev-parse", "HEAD"]);
+    let merge_base = git_stdout(&repo, &["merge-base", "origin/main", "HEAD"]);
+    (head, merge_base)
+}
+
+fn clone(origin: &Path, destination: &Path) {
+    let output = Command::new("git")
+        .args(["clone", "-q"])
+        .arg(origin)
+        .arg(destination)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("clone");
+    assert!(
+        output.status.success(),
+        "clone: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn diff_sha(repo: &Path, base: &str, head: &str) -> String {
+    let output = Command::new("git")
+        .args([
+            "--no-pager",
+            "diff",
+            "--no-color",
+            "--full-index",
+            base,
+            head,
+        ])
+        .current_dir(repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("git diff");
+    ds_skills::pytext::sha256_bytes(&output.stdout)
+}
+
+#[test]
+fn premerge_evidence_matches_the_python_helper() {
+    if !require_python() {
+        return;
+    }
+    let contracts = Contracts::load();
+    let mut failures: Vec<String> = Vec::new();
+
+    struct Case {
+        label: &'static str,
+        tier: &'static str,
+        plan_tier: &'static str,
+        plan_ts: &'static str,
+        plan_route_opus: bool,
+        plan_provenance: &'static str,
+        review_status: &'static str,
+        review_tier: &'static str,
+        stray: bool,
+        extra_reviews: usize,
+        no_plan: bool,
+        broken_routing: bool,
+        pass_epochs: usize,
+        denied_epoch: bool,
+    }
+    let cases = vec![
+        Case {
+            label: "evidence passes",
+            tier: "medium",
+            plan_tier: "medium",
+            plan_ts: "2026-11-11T00:00:00Z",
+            plan_route_opus: false,
+            plan_provenance: "t3-verified",
+            review_status: "ok",
+            review_tier: "medium",
+            stray: false,
+            extra_reviews: 0,
+            no_plan: false,
+            broken_routing: false,
+            pass_epochs: 0,
+            denied_epoch: false,
+        },
+        Case {
+            label: "plan provenance route",
+            tier: "medium",
+            plan_tier: "medium",
+            plan_ts: "2026-11-11T00:00:00Z",
+            plan_route_opus: true,
+            plan_provenance: "t3-verified",
+            review_status: "ok",
+            review_tier: "medium",
+            stray: false,
+            extra_reviews: 0,
+            no_plan: false,
+            broken_routing: false,
+            pass_epochs: 0,
+            denied_epoch: false,
+        },
+        Case {
+            label: "plan is not T3-verified",
+            tier: "medium",
+            plan_tier: "medium",
+            plan_ts: "2026-11-11T00:00:00Z",
+            plan_route_opus: false,
+            plan_provenance: "provisional",
+            review_status: "ok",
+            review_tier: "medium",
+            stray: false,
+            extra_reviews: 0,
+            no_plan: false,
+            broken_routing: false,
+            pass_epochs: 0,
+            denied_epoch: false,
+        },
+        Case {
+            label: "code before plan",
+            tier: "medium",
+            plan_tier: "medium",
+            plan_ts: "2026-12-02T00:00:00Z",
+            plan_route_opus: false,
+            plan_provenance: "t3-verified",
+            review_status: "ok",
+            review_tier: "medium",
+            stray: false,
+            extra_reviews: 0,
+            no_plan: false,
+            broken_routing: false,
+            pass_epochs: 0,
+            denied_epoch: false,
+        },
+        Case {
+            label: "four ok rounds",
+            tier: "medium",
+            plan_tier: "medium",
+            plan_ts: "2026-11-11T00:00:00Z",
+            plan_route_opus: false,
+            plan_provenance: "t3-verified",
+            review_status: "ok",
+            review_tier: "medium",
+            stray: false,
+            extra_reviews: 3,
+            no_plan: false,
+            broken_routing: false,
+            pass_epochs: 0,
+            denied_epoch: false,
+        },
+        Case {
+            label: "failed review at the head",
+            tier: "medium",
+            plan_tier: "medium",
+            plan_ts: "2026-11-11T00:00:00Z",
+            plan_route_opus: false,
+            plan_provenance: "t3-verified",
+            review_status: "fail",
+            review_tier: "medium",
+            stray: false,
+            extra_reviews: 0,
+            no_plan: false,
+            broken_routing: false,
+            pass_epochs: 0,
+            denied_epoch: false,
+        },
+        Case {
+            label: "review tier below the task tier",
+            tier: "high",
+            plan_tier: "high",
+            plan_ts: "2026-11-11T00:00:00Z",
+            plan_route_opus: false,
+            plan_provenance: "t3-verified",
+            review_status: "ok",
+            review_tier: "medium",
+            stray: false,
+            extra_reviews: 0,
+            no_plan: false,
+            broken_routing: false,
+            pass_epochs: 0,
+            denied_epoch: false,
+        },
+        Case {
+            label: "stray gate file",
+            tier: "medium",
+            plan_tier: "medium",
+            plan_ts: "2026-11-11T00:00:00Z",
+            plan_route_opus: false,
+            plan_provenance: "t3-verified",
+            review_status: "ok",
+            review_tier: "medium",
+            stray: true,
+            extra_reviews: 0,
+            no_plan: false,
+            broken_routing: false,
+            pass_epochs: 0,
+            denied_epoch: false,
+        },
+        Case {
+            label: "invalid routing.json",
+            tier: "medium",
+            plan_tier: "medium",
+            plan_ts: "2026-11-11T00:00:00Z",
+            plan_route_opus: false,
+            plan_provenance: "t3-verified",
+            review_status: "ok",
+            review_tier: "medium",
+            stray: false,
+            extra_reviews: 0,
+            no_plan: false,
+            broken_routing: true,
+            pass_epochs: 0,
+            denied_epoch: false,
+        },
+        Case {
+            label: "epoch reset without a fresh plan",
+            tier: "medium",
+            plan_tier: "medium",
+            plan_ts: "2026-11-11T00:00:00Z",
+            plan_route_opus: false,
+            plan_provenance: "t3-verified",
+            review_status: "ok",
+            review_tier: "medium",
+            stray: false,
+            extra_reviews: 0,
+            no_plan: false,
+            broken_routing: false,
+            pass_epochs: 1,
+            denied_epoch: false,
+        },
+        Case {
+            label: "denied epoch after the reset",
+            tier: "medium",
+            plan_tier: "medium",
+            plan_ts: "2026-11-11T00:00:00Z",
+            plan_route_opus: false,
+            plan_provenance: "t3-verified",
+            review_status: "ok",
+            review_tier: "medium",
+            stray: false,
+            extra_reviews: 0,
+            no_plan: false,
+            broken_routing: false,
+            pass_epochs: 1,
+            denied_epoch: true,
+        },
+        Case {
+            label: "epoch ceiling",
+            tier: "medium",
+            plan_tier: "medium",
+            plan_ts: "2026-11-11T00:00:00Z",
+            plan_route_opus: false,
+            plan_provenance: "t3-verified",
+            review_status: "ok",
+            review_tier: "medium",
+            stray: false,
+            extra_reviews: 0,
+            no_plan: false,
+            broken_routing: false,
+            pass_epochs: 3,
+            denied_epoch: false,
+        },
+        Case {
+            label: "no logged plan row",
+            tier: "medium",
+            plan_tier: "medium",
+            plan_ts: "2026-11-11T00:00:00Z",
+            plan_route_opus: false,
+            plan_provenance: "t3-verified",
+            review_status: "ok",
+            review_tier: "medium",
+            stray: false,
+            extra_reviews: 0,
+            no_plan: true,
+            broken_routing: false,
+            pass_epochs: 0,
+            denied_epoch: false,
+        },
+    ];
+
+    for (index, case) in cases.iter().enumerate() {
+        let sandbox = new_sandbox(&format!("premerge-{index}"));
+        let pristine = sandbox.pristine();
+        if case.broken_routing {
+            fs::write(pristine.join("skill/routing.json"), "{").expect("broken routing");
+        }
+        let evid = pristine.join("evid");
+        let facts = evid.join("facts.md");
+        fs::write(&facts, "facts\n").expect("facts");
+        let facts_sha = sha(&facts);
+        fs::write(evid.join("PLAN.md"), format!("Tier: {}\n", case.tier)).expect("PLAN.md");
+        let key = "a".repeat(64);
+        let mut rows: Vec<Value> = Vec::new();
+        if !case.no_plan {
+            let plan_file = format!("plan-{facts_sha}.json");
+            let plan_payload = json!({"gate": "plan", "tier": case.plan_tier, "acceptance_criteria": ["a"], "design": "d", "files": ["f"], "tests": ["t"], "risks": [], "rollback": "r"});
+            let plan_sha = write_gate_file(&evid, &plan_file, plan_payload);
+            let route = if case.plan_route_opus {
+                "opus".to_string()
+            } else {
+                contracts.route.clone()
+            };
+            rows.push(json!({
+                "ts": case.plan_ts,
+                "gate": "plan",
+                "tier": case.plan_tier,
+                "status": "ok",
+                "verdict": "pass",
+                "key": facts_sha,
+                "facts_sha256": facts_sha,
+                "file": plan_file,
+                "file_sha256": plan_sha,
+                "route": route,
+                "model": contracts.model.clone(),
+                "effort": contracts.effort.clone(),
+                "account": "neon-a",
+                "driver_kind": contracts.driver_kind.clone(),
+                "provenance_mode": case.plan_provenance,
+                "engine": "t3-delegate",
+                "session_id": "plan-child",
+                "parent_thread_id": "parent-1",
+            }));
+        }
+        for number in 0..case.pass_epochs + usize::from(case.denied_epoch) {
+            let verdict = if case.denied_epoch && number == case.pass_epochs {
+                "fail"
+            } else {
+                "pass"
+            };
+            let epoch_key = format!("e{number}");
+            let epoch_file = format!("epoch-{epoch_key}.json");
+            let payload = json!({"gate": "epoch", "head_sha": epoch_key, "verdict": verdict, "summary": "ok", "findings": []});
+            let digest = write_gate_file(&evid, &epoch_file, payload);
+            rows.push(json!({
+                "ts": "2026-11-28T00:00:00Z",
+                "gate": "epoch",
+                "tier": "high",
+                "status": "ok",
+                "verdict": verdict,
+                "key": epoch_key,
+                "head_sha": epoch_key,
+                "file": epoch_file,
+                "file_sha256": digest,
+                "route": contracts.route,
+                "model": contracts.model,
+                "effort": contracts.epoch_effort,
+                "account": "neon-a",
+                "driver_kind": contracts.driver_kind,
+                "provenance_mode": "t3-verified",
+                "engine": "t3-delegate",
+                "session_id": format!("epoch-child-{number}"),
+                "parent_thread_id": "parent-1",
+            }));
+        }
+        for number in 0..=case.extra_reviews {
+            let verdict = if case.review_status == "ok" {
+                "pass"
+            } else {
+                "fail"
+            };
+            let review_file = format!("review-{key}-{number}.json");
+            let review_payload = json!({"gate": "review", "head_sha": key, "verdict": verdict, "summary": "ok", "findings": []});
+            let review_sha = write_gate_file(&evid, &review_file, review_payload);
+            rows.push(json!({
+                "ts": "2026-11-30T00:00:00Z",
+                "gate": "review",
+                "tier": case.review_tier,
+                "status": case.review_status,
+                "verdict": verdict,
+                "key": key,
+                "head_sha": key,
+                "file": review_file,
+                "file_sha256": review_sha,
+                "route": contracts.route.clone(),
+                "model": contracts.model.clone(),
+                "effort": contracts.effort.clone(),
+                "account": "neon-a",
+                "driver_kind": contracts.driver_kind.clone(),
+                "provenance_mode": "t3-verified",
+                "engine": "t3-delegate",
+                "session_id": format!("review-child-{number}"),
+                "parent_thread_id": "parent-1",
+            }));
+        }
+        write_rows(&evid, "gates.log", &rows);
+        if case.stray {
+            fs::write(evid.join("plan-other.json"), "{}").expect("stray");
+        }
+        let evid_text = sandbox.work().join("evid").display().to_string();
+        compare(
+            &sandbox,
+            case.label,
+            "premerge_lib.py",
+            "premerge",
+            &args(&["evidence", &evid_text, &key, case.tier, "", "diff"]),
+            false,
+            &mut failures,
+        );
+    }
+
+    // tiers: headings, missing lines, a lower re-check and asterisks.
+    for (index, (label, plan, recheck)) in [
+        ("tier heading", "# PLAN (x) - Tier: High\n", "Tier: High\n"),
+        ("plan without a tier", "# PLAN\n", "Tier: medium\n"),
+        ("re-check without a tier", "Tier: low\n", "# recheck\n"),
+        ("lower re-check", "Tier: medium\n", "Tier: low\n"),
+        (
+            "asterisks around the tier",
+            "Tier: **High**\n",
+            "Tier: high\n",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sandbox = new_sandbox(&format!("premerge-tiers-{index}"));
+        let evid = sandbox.pristine().join("evid");
+        fs::write(evid.join("PLAN.md"), plan).expect("PLAN.md");
+        fs::write(evid.join("recheck.md"), recheck).expect("recheck");
+        compare(
+            &sandbox,
+            label,
+            "premerge_lib.py",
+            "premerge",
+            &args(&[
+                "tiers",
+                &sandbox.work().join("evid/PLAN.md").display().to_string(),
+                &sandbox.work().join("evid/recheck.md").display().to_string(),
+            ]),
+            false,
+            &mut failures,
+        );
+    }
+
+    failures.sort();
+    assert!(
+        failures.is_empty(),
+        "differential mismatches:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn premerge_carry_matches_the_python_helper() {
+    if !require_python() {
+        return;
+    }
+    let contracts = Contracts::load();
+    let mut failures: Vec<String> = Vec::new();
+    let sandbox = new_sandbox("premerge-carry");
+    let pristine = sandbox.pristine();
+    let _ = fs::remove_dir_all(pristine.join("repo"));
+    let (head, merge_base) = build_premerge_repo(&pristine);
+    let repo = pristine.join("repo");
+    let pr_head = git_stdout(&repo, &["rev-parse", "HEAD~1"]);
+    let pr_base = git_stdout(&repo, &["merge-base", "origin/main", &pr_head]);
+    let pr_diff = diff_sha(&repo, &pr_base, &pr_head);
+    let head_diff = diff_sha(&repo, &merge_base, &head);
+    assert_eq!(pr_diff, head_diff, "the PR diff is unchanged by the merge");
+
+    let evid = pristine.join("evid");
+    let facts = evid.join("facts.md");
+    fs::write(&facts, "facts\n").expect("facts");
+    let facts_sha = sha(&facts);
+    fs::write(evid.join("PLAN.md"), "Tier: medium\n").expect("PLAN.md");
+    fs::write(
+        evid.join(format!("tier-recheck-{head}.md")),
+        "Tier: medium\n",
+    )
+    .expect("recheck");
+    let plan_file = format!("plan-{facts_sha}.json");
+    let plan_payload = json!({"gate": "plan", "tier": "medium", "acceptance_criteria": ["a"], "design": "d", "files": ["pr.txt"], "tests": ["t"], "risks": [], "rollback": "r"});
+    let plan_sha = write_gate_file(&evid, &plan_file, plan_payload);
+    let review_file = format!("review-{pr_head}.json");
+    let review_payload = json!({"gate": "review", "head_sha": pr_head, "verdict": "pass", "summary": "ok", "findings": []});
+    let review_sha = write_gate_file(&evid, &review_file, review_payload);
+    let plan_row = json!({
+        "ts": "2026-11-11T00:00:00Z",
+        "gate": "plan",
+        "tier": "medium",
+        "status": "ok",
+        "verdict": "pass",
+        "key": facts_sha,
+        "facts_sha256": facts_sha,
+        "file": plan_file,
+        "file_sha256": plan_sha,
+        "route": contracts.route.clone(),
+        "model": contracts.model.clone(),
+        "effort": contracts.effort.clone(),
+        "account": "neon-a",
+        "driver_kind": contracts.driver_kind.clone(),
+        "provenance_mode": "t3-verified",
+        "engine": "t3-delegate",
+        "session_id": "plan-child",
+        "parent_thread_id": "parent-1",
+    });
+    let review_row = json!({
+        "ts": "2026-11-30T00:00:00Z",
+        "gate": "review",
+        "tier": "medium",
+        "status": "ok",
+        "verdict": "pass",
+        "key": pr_head,
+        "head_sha": pr_head,
+        "file": review_file,
+        "file_sha256": review_sha,
+        "base_ref": "origin/main",
+        "base_sha": pr_base,
+        "diff_sha256": pr_diff,
+        "route": contracts.route.clone(),
+        "model": contracts.model.clone(),
+        "effort": contracts.effort.clone(),
+        "account": "neon-a",
+        "driver_kind": contracts.driver_kind.clone(),
+        "provenance_mode": "t3-verified",
+        "engine": "t3-delegate",
+        "session_id": "review-child",
+        "parent_thread_id": "parent-1",
+    });
+    write_rows(&evid, "gates.log", &[plan_row, review_row]);
+    let evid_text = sandbox.work().join("evid").display().to_string();
+    let python = compare(
+        &sandbox,
+        "carry from an earlier head with the same diff",
+        "premerge_lib.py",
+        "premerge",
+        &args(&["evidence", &evid_text, &head, "medium", "main", "repo"]),
+        false,
+        &mut failures,
+    );
+    assert!(
+        python.stdout.contains("CARRY review"),
+        "the fixture must carry: {}",
+        python.stdout
+    );
+
+    failures.sort();
+    assert!(
+        failures.is_empty(),
+        "differential mismatches:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn premerge_body_helpers_match_the_python_helper() {
+    if !require_python() {
+        return;
+    }
+    let mut failures: Vec<String> = Vec::new();
+
+    for (index, (label, code, stdin)) in [
+        (
+            "pr-fields",
+            PY_PR_FIELDS,
+            "{\"headRefOid\": \"abc\", \"baseRefName\": \"main\", \"state\": \"OPEN\"}",
+        ),
+        ("pr-fields without JSON", PY_PR_FIELDS, "not json"),
+        ("pr-fields without fields", PY_PR_FIELDS, "{}"),
+        ("pr-body", PY_PR_BODY, "{\"body\": \"line one\\nline two\"}"),
+        ("pr-body without a body", PY_PR_BODY, "{}"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sandbox = new_sandbox(&format!("premerge-pr-{index}"));
+        let command = label.split(' ').next().expect("command");
+        compare_code(
+            &sandbox,
+            label,
+            code,
+            &[],
+            &args(&[command]),
+            Some(stdin),
+            &mut failures,
+        );
+    }
+
+    // body-block: append to an empty body, append to prose, replace a block.
+    for (index, (label, body)) in [
+        ("block appended to an empty body", ""),
+        ("block appended to a plain body", "intro paragraph\n"),
+        (
+            "block replaces an earlier block",
+            "intro\n\n<!-- premerge:start -->\n```\nold checks\n```\nhead: deadbeef\n<!-- premerge:end -->\ntail\n",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sandbox = new_sandbox(&format!("premerge-block-{index}"));
+        let evid = sandbox.pristine().join("evid");
+        fs::write(evid.join("body.md"), body).expect("body");
+        fs::write(evid.join("checks.txt"), "PASS one\nPASS two\n").expect("checks");
+        let paths = args(&[
+            &sandbox.work().join("evid/body.md").display().to_string(),
+            &sandbox.work().join("evid/checks.txt").display().to_string(),
+            "abc123",
+            &sandbox.work().join("evid/newbody.md").display().to_string(),
+        ]);
+        compare_code(
+            &sandbox,
+            label,
+            PY_BODY_BLOCK,
+            &paths,
+            &{
+                let mut rust_args = args(&["body-block"]);
+                rust_args.extend(paths.iter().cloned());
+                rust_args
+            },
+            None,
+            &mut failures,
+        );
+    }
+
+    // body-has-key: present, absent and no block at all.
+    for (index, (label, body)) in [
+        (
+            "body block names the key",
+            "<!-- premerge:start -->\n```\nhead: abc123\n```\n<!-- premerge:end -->\n",
+        ),
+        (
+            "body block names another key",
+            "<!-- premerge:start -->\n```\nhead: other\n```\n<!-- premerge:end -->\n",
+        ),
+        ("body has no block", "plain body\n"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sandbox = new_sandbox(&format!("premerge-key-{index}"));
+        compare_code(
+            &sandbox,
+            label,
+            PY_BODY_HAS_KEY,
+            &args(&["abc123"]),
+            &args(&["body-has-key", "abc123"]),
+            Some(body),
+            &mut failures,
+        );
+    }
+
+    failures.sort();
+    assert!(
+        failures.is_empty(),
+        "differential mismatches:\n{}",
+        failures.join("\n")
+    );
+}

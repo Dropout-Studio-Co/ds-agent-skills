@@ -16,6 +16,7 @@ pub mod gate;
 pub mod implement;
 pub mod premerge;
 pub mod pyjson;
+pub mod pytext;
 pub mod review_task;
 pub mod routing;
 pub mod task_protocol;

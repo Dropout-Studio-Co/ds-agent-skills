@@ -78,10 +78,10 @@ chk "no local E2E that PR CI already runs" bash -c "grep -qF 'run locally only w
 chk "resume line lists the state files" bash -c "l=\$(grep -F 'after a restart re-read it' '$ROOT/SKILL.md'); [ -n \"\$l\" ] && for n in PROGRESS.md PLAN.md gates.log impl.log 'git log'; do printf '%s' \"\$l\" | grep -qF \"\$n\" || exit 1; done"
 chk "OpenCode Anthropic OAuth ban" bash -c "grep -qF \"never configure OpenCode's Anthropic provider with subscription OAuth\" '$ROOT/SKILL.md'"
 # --- script wiring and route pins ---
-chk "gate.sh never runs a model itself" bash -c "! grep -qE 'claude -p|opencode run|cswap' '$SCRIPT/gate.sh' && grep -qF 'T3_ACP_MCP_NODE' '$SCRIPT/gate_lib.py' && grep -qF 'ELECTRON_RUN_AS_NODE' '$SCRIPT/gate_lib.py'"
-chk "gate_lib.py defines log_metrics" grep -qF 'def log_metrics' "$SCRIPT/gate_lib.py"
+chk "gate.sh never runs a model itself" bash -c "! grep -qE 'claude -p|opencode run|cswap' '$SCRIPT/gate.sh' && grep -qF 'T3_ACP_MCP_NODE' '$CRATE/src/gate.rs' && grep -qF 'ELECTRON_RUN_AS_NODE' '$CRATE/src/gate.rs'"
+chk "src/gate.rs defines log_metrics" grep -qF 'fn log_metrics' "$CRATE/src/gate.rs"
 chk "gate-smoke drives the real ACP node path" bash -c "grep -qF 'T3_ACP_MCP_NODE' '$TESTS/gate-smoke.sh' && grep -qF 'acp-mcp-call' '$TESTS/gate-smoke.sh'"
-chk "implement.sh reads routing.json and carries no model literal" bash -c "grep -qF 'ds_skills routing' '$SCRIPT/implement.sh' && grep -qF 'impl-tsv' '$SCRIPT/implement.sh' && ! grep -qE 'claude -p|claude-sonnet|--model claude|cswap|sonnetcfg|snclass|SNM' '$SCRIPT/implement.sh' '$SCRIPT/implement_lib.py'"
+chk "implement.sh reads routing.json and carries no model literal" bash -c "grep -qF 'ds_skills routing' '$SCRIPT/implement.sh' && grep -qF 'impl-tsv' '$SCRIPT/implement.sh' && ! grep -qE 'claude -p|claude-sonnet|--model claude|cswap|sonnetcfg|snclass|SNM' '$SCRIPT/implement.sh' '$CRATE/src/implement.rs'"
 chk "no home paths in the skill" bash -c "! grep -rqE '/Use[r]s/' '$ROOT' --exclude-dir=__pycache__ --exclude-dir=graft"
 # --- behaviour eval set: fixtures, scripts and tests (off the gate path) ---
 EVALS=$ROOT/evals; chk "evals line limits" bash -c "for pair in build_fixtures.py:180 fixture-check.sh:90 run.sh:140 score.py:200; do n=\${pair%%:*}; l=\${pair##*:}; [ \$(wc -l < '$EVALS'/\$n) -le \$l ] || exit 1; done"
@@ -299,7 +299,7 @@ chk "implement.sh injects the alt pinned model at runtime" bash -c "[ $ir1 = 3 ]
 chk "implement.sh rejects a plan row on the old route" bash -c "[ $ir2 = 2 ] && [ ! -s '$T/calls/calls.log' ]"
 cp "$T/skill/routing.json" "$T/routing.keep"; printf '{' > "$T/skill/routing.json"; imprun; ir3=$IRC
 chk "implement.sh fails closed on invalid routing.json" bash -c "[ $ir3 = 2 ] && [ ! -s '$T/calls/calls.log' ]"; cp "$T/routing.keep" "$T/skill/routing.json"
-# implement_lib.py dsclass reads the implementer cost cap from routing.json in its own skill copy.
+# `ds-skills implement dsclass` reads the implementer cost cap from routing.json in its own skill copy.
 DSK=$T/dsskill; rm -rf "$DSK"; cp -R "$ROOT" "$DSK"
 python3 -I - "$DSK/routing.json" <<'PY'
 import json, sys
@@ -311,11 +311,11 @@ out, sid, cost, prov, model, effort = sys.argv[1:7]
 json.dump({"info": {"id": sid, "tokens": {"input": 10, "output": 5}, "cost": float(cost)}, "messages": [{"type": "assistant", "model": {"providerID": prov, "id": model, "variant": effort}}]}, open(out, "w"))
 PY
 }
-dsclass() { python3 -I "$DSK/scripts/implement_lib.py" dsclass "$1" "$T/ds.events" s1; }
+dsclass() { ds_skills implement --skill-dir "$DSK" dsclass "$1" "$T/ds.events" s1; }
 : > "$T/ds.events"; dsexp "$T/ds-ok.json" s1 3; DSOK=$(dsclass "$T/ds-ok.json" | cut -f1)
 dsexp "$T/ds-high.json" s1 6; DSHIGH=$(dsclass "$T/ds-high.json" | cut -f2)
 dsexp "$T/ds-neg.json" s1 -1; DSNEG=$(dsclass "$T/ds-neg.json" | cut -f1)
-chk "implement_lib dsclass honors max_cost_usd and rejects negative cost" bash -c "[ '$DSOK' = ok ] && [ '$DSHIGH' = 'cost: 6.0' ] && [ '$DSNEG' = unavailable ]"
+chk "implement dsclass honors max_cost_usd and rejects negative cost" bash -c "[ '$DSOK' = ok ] && [ '$DSHIGH' = 'cost: 6.0' ] && [ '$DSNEG' = unavailable ]"
 # premerge-and-merge.sh --diff end-to-end
 printf 'outside diff\n' > "$T/pdiff"; PK=$(shasum -a 256 "$T/pdiff" | awk '{print $1}')
 pev() { local d=$1 pr=$2 pm=$3 pa=$4 pe=$5 rr=$6 rm=$7 ra=$8 re=$9; rm -rf "$d"; mkdir -p "$d"; printf 'facts\n' > "$d/facts.md"

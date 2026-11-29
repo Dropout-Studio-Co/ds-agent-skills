@@ -1,1 +1,1425 @@
-//! Port of skills/ds-dev-protocol/scripts/implement_lib.py
+//! Port of `skills/ds-dev-protocol/scripts/implement_lib.py`.
+//!
+//! Helpers for `scripts/implement.sh`: the plan lookup, the brief builder, the
+//! OpenCode export classifier, the delimiter-leak scan, the process reaper and
+//! the outcome checks of one implementer round. Every row goes to
+//! `EVID/impl.log` in the Python helper's key order, and the route, model,
+//! effort and cost cap come only from `routing.json` through [`crate::routing`].
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use serde_json::{Map, Number, Value};
+
+use crate::pyjson::{self, DumpOpts};
+use crate::pytext;
+use crate::routing;
+
+/// Log field order, exactly as `FIELDS` in the Python helper.
+const FIELDS: [&str; 14] = [
+    "step",
+    "round",
+    "plan_sha256",
+    "tier",
+    "route",
+    "model",
+    "effort",
+    "status",
+    "reason",
+    "session_id",
+    "files",
+    "input_tokens",
+    "output_tokens",
+    "cost_usd",
+];
+
+/// Lockfiles a round may never touch.
+const LOCKS: [&str; 9] = [
+    "bun.lock",
+    "bun.lockb",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "Cargo.lock",
+    "poetry.lock",
+    "uv.lock",
+    "go.sum",
+];
+
+/// Dependency sections whose new entries fail the round.
+const DEP_SECTIONS: [&str; 4] = [
+    "dependencies",
+    "devDependencies",
+    "peerDependencies",
+    "optionalDependencies",
+];
+
+/// Python's `float(x or 0)`, `0.0` on any failure.
+fn num_text(text: &str) -> f64 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    text.trim().parse::<f64>().unwrap_or(0.0)
+}
+
+/// Python's `float(x or 0)` for a JSON value.
+fn num_value(value: Option<&Value>) -> f64 {
+    match value {
+        None | Some(Value::Null) => 0.0,
+        Some(Value::Bool(flag)) => {
+            if *flag {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        Some(Value::Number(number)) => number
+            .as_f64()
+            .unwrap_or_else(|| number.as_str().parse().unwrap_or(0.0)),
+        Some(Value::String(text)) => num_text(text),
+        Some(_) => 0.0,
+    }
+}
+
+/// A JSON number that dumps exactly like a Python float, including `NaN` and
+/// `Infinity`.
+fn number_value(value: f64) -> Value {
+    if let Some(number) = Number::from_f64(value) {
+        return Value::Number(number);
+    }
+    let text = if value.is_nan() {
+        "NaN"
+    } else if value.is_sign_negative() {
+        "-1e999"
+    } else {
+        "1e999"
+    };
+    Value::Number(Number::from_string_unchecked(text.to_string()))
+}
+
+/// `" ".join(str(value).split())[:300]`.
+fn one(value: &str) -> String {
+    let mut collapsed = String::new();
+    for word in value.split_whitespace() {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(word);
+    }
+    collapsed.chars().take(300).collect()
+}
+
+/// `[json.loads(line) for line in ...]`, blank lines skipped, `None` per bad
+/// line.
+fn rows(path: &Path) -> Vec<Option<Value>> {
+    let Some(text) = pytext::read_text(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(pytext::loads)
+        .collect()
+}
+
+fn dict_rows(path: &Path) -> Vec<Value> {
+    rows(path)
+        .into_iter()
+        .flatten()
+        .filter(Value::is_object)
+        .collect()
+}
+
+fn sha(path: &Path) -> String {
+    pytext::sha256_file(path)
+}
+
+/// `basename(str(row.get("file") or "-"))`.
+fn file_name_of(row: &Value) -> String {
+    let name = match row.get("file") {
+        Some(Value::String(text)) if !text.is_empty() => text.clone(),
+        Some(value) if value.is_truthy() => pytext::py_str(value),
+        _ => "-".to_string(),
+    };
+    pytext::basename(Path::new(&name))
+}
+
+trait Truthy {
+    fn is_truthy(&self) -> bool;
+}
+
+impl Truthy for Value {
+    fn is_truthy(&self) -> bool {
+        match self {
+            Value::Null => false,
+            Value::Bool(flag) => *flag,
+            Value::Number(number) => number.as_f64().is_some_and(|float| float != 0.0),
+            Value::String(text) => !text.is_empty(),
+            Value::Array(items) => !items.is_empty(),
+            Value::Object(map) => !map.is_empty(),
+        }
+    }
+}
+
+/// `plan(path)`: the plan's `structured_output` object, `{}` on a shape
+/// mismatch.
+fn plan_document(path: &Path) -> Option<Value> {
+    let document = pytext::loads(&pytext::read_text(path)?)?;
+    let inner = match document.get("structured_output") {
+        Some(value) if value.is_object() => value.clone(),
+        _ => document,
+    };
+    Some(if inner.is_object() {
+        inner
+    } else {
+        Value::Object(Map::new())
+    })
+}
+
+// ---------------------------------------------------------------------------
+// impl.log row
+// ---------------------------------------------------------------------------
+
+/// One `impl.log` row, before the Python conversions.
+#[derive(Debug, Default)]
+struct RowFields {
+    step: String,
+    round: String,
+    plan_sha256: String,
+    tier: String,
+    route: String,
+    model: String,
+    effort: String,
+    status: String,
+    reason: String,
+    session_id: String,
+    files: Vec<Value>,
+    input_tokens: String,
+    output_tokens: String,
+    cost_usd: String,
+}
+
+impl RowFields {
+    fn set(&mut self, key: &str, value: String) {
+        match key {
+            "step" => self.step = value,
+            "round" => self.round = value,
+            "plan_sha256" => self.plan_sha256 = value,
+            "tier" => self.tier = value,
+            "route" => self.route = value,
+            "model" => self.model = value,
+            "effort" => self.effort = value,
+            "status" => self.status = value,
+            "reason" => self.reason = value,
+            "session_id" => self.session_id = value,
+            "input_tokens" => self.input_tokens = value,
+            "output_tokens" => self.output_tokens = value,
+            "cost_usd" => self.cost_usd = value,
+            _ => {}
+        }
+    }
+}
+
+/// Write one `impl.log` row with the Python helper's key order.
+fn log_row(evid: &Path, fields: &RowFields, implementer: &routing::Implementer) {
+    let mut row = Map::new();
+    row.insert("ts".into(), Value::String(pytext::now()));
+    row.insert("step".into(), Value::String(fields.step.clone()));
+    row.insert("round".into(), Value::from(num_text(&fields.round) as i64));
+    row.insert(
+        "plan_sha256".into(),
+        Value::String(fields.plan_sha256.clone()),
+    );
+    row.insert("tier".into(), Value::String(fields.tier.clone()));
+    row.insert("route".into(), Value::String(fields.route.clone()));
+    row.insert("model".into(), Value::String(fields.model.clone()));
+    row.insert("effort".into(), Value::String(fields.effort.clone()));
+    row.insert("status".into(), Value::String(fields.status.clone()));
+    row.insert("reason".into(), Value::String(fields.reason.clone()));
+    row.insert(
+        "session_id".into(),
+        Value::String(fields.session_id.clone()),
+    );
+    row.insert("files".into(), Value::Array(fields.files.clone()));
+    row.insert(
+        "input_tokens".into(),
+        Value::from(num_text(&fields.input_tokens) as i64),
+    );
+    row.insert(
+        "output_tokens".into(),
+        Value::from(num_text(&fields.output_tokens) as i64),
+    );
+    row.insert("cost_usd".into(), number_value(num_text(&fields.cost_usd)));
+    row.insert(
+        "provider".into(),
+        Value::String(implementer.provider.clone()),
+    );
+    row.insert(
+        "driver_kind".into(),
+        Value::String(implementer.driver_kind.clone()),
+    );
+    row.insert(
+        "account".into(),
+        Value::String(implementer.driver_kind.clone()),
+    );
+    let rendered = pyjson::dumps(&Value::Object(row), &DumpOpts::default());
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(evid.join("impl.log"))
+    {
+        use std::io::Write;
+        let _ = file.write_all(format!("{rendered}\n").as_bytes());
+    }
+}
+
+fn setup_row(fields: &mut RowFields, values: &[String]) {
+    for (index, key) in FIELDS.iter().filter(|key| **key != "files").enumerate() {
+        fields.set(key, values.get(index).cloned().unwrap_or_default());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+fn check(implementer: &routing::Implementer, evid: &Path) -> u8 {
+    let mut bad: Vec<String> = Vec::new();
+    let maximum = implementer.max_cost_usd.as_f64().unwrap_or(0.0);
+    for (index, row) in rows(&evid.join("impl.log")).iter().enumerate() {
+        let number = index + 1;
+        let Some(row) = row.as_ref().filter(|row| row.is_object()) else {
+            bad.push(format!("impl.log line {number}: not JSON"));
+            continue;
+        };
+        let route = row.get("route");
+        let status = row.get("status");
+        let empty_start = match route {
+            None | Some(Value::Null) => true,
+            Some(Value::String(text)) => text.is_empty(),
+            _ => false,
+        };
+        if status
+            .and_then(Value::as_str)
+            .is_some_and(|text| text == "start" || text == "discarded")
+            && empty_start
+        {
+            continue;
+        }
+        if route.and_then(Value::as_str) != Some(implementer.route.as_str()) {
+            bad.push(format!(
+                "impl.log line {number}: route {} is not the {} implementer route",
+                pytext::py_repr(route.unwrap_or(&Value::Null)),
+                implementer.route
+            ));
+            continue;
+        }
+        if row.get("model").and_then(Value::as_str) != Some(implementer.model.as_str())
+            || row.get("effort").and_then(Value::as_str) != Some(implementer.effort.as_str())
+        {
+            bad.push(format!(
+                "impl.log line {number}: {} row is not {} {}",
+                implementer.route, implementer.model, implementer.effort
+            ));
+        }
+        let cost = num_value(row.get("cost_usd"));
+        if cost > maximum || cost < 0.0 {
+            bad.push(format!(
+                "impl.log line {number}: cost_usd {} is outside 0..{}",
+                pytext::py_str(row.get("cost_usd").unwrap_or(&Value::Null)),
+                pytext::py_str(&implementer.max_cost_usd)
+            ));
+        }
+    }
+    if bad.is_empty() {
+        println!("impl.log routes ok");
+        0
+    } else {
+        println!("{}", bad.join("\n"));
+        1
+    }
+}
+
+fn laststart(evid: &Path) -> u8 {
+    let rows = rows(&evid.join("impl.log"));
+    match rows.last() {
+        Some(Some(row)) if row.get("status").and_then(Value::as_str) == Some("start") => 0,
+        _ => 1,
+    }
+}
+
+fn plan_command(setup: &Setup, evid: &Path, step: &str) -> u8 {
+    let log = dict_rows(&evid.join("gates.log"));
+    let plans: Vec<&Value> = log
+        .iter()
+        .filter(|row| {
+            row.get("gate").and_then(Value::as_str) == Some("plan")
+                && row.get("status").and_then(Value::as_str) == Some("ok")
+        })
+        .collect();
+    let Some(plan) = plans.last() else {
+        return 1;
+    };
+    let ui = match plan.get("ui") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return 1,
+    };
+    let Some(account) = plan.get("account").and_then(Value::as_str) else {
+        return 1;
+    };
+    if account.trim().is_empty()
+        || account
+            .chars()
+            .any(|letter| letter.is_whitespace() || (letter as u32) < 32)
+    {
+        return 1;
+    }
+    let contracts = routing::gate_contracts(&setup.cfg, "plan", ui).unwrap_or_default();
+    let hit = contracts.iter().find(|contract| {
+        plan.get("route").and_then(Value::as_str) == Some(contract.route.as_str())
+            && plan.get("model").and_then(Value::as_str) == Some(contract.model.as_str())
+    });
+    let mut allowed: BTreeSet<String> = BTreeSet::new();
+    if let Some(contract) = hit {
+        for tier in ["low", "medium", "high"] {
+            if let Ok(efforts) =
+                routing::allowed_efforts_for(&setup.cfg, "plan", tier, ui, Some(&contract.route))
+            {
+                allowed.extend(efforts);
+            }
+        }
+    }
+    let effort_allowed = plan
+        .get("effort")
+        .and_then(Value::as_str)
+        .is_some_and(|effort| allowed.contains(effort));
+    let driver_ok = match plan.get("driver_kind") {
+        None => true,
+        Some(value) => hit.is_some_and(|contract| value.as_str() == Some(&contract.driver_kind)),
+    };
+    let verified = plan.get("provenance_mode").and_then(Value::as_str) == Some("t3-verified")
+        && plan.get("engine").and_then(Value::as_str) == Some("t3-delegate");
+    if hit.is_none() || !effort_allowed || !verified || !driver_ok {
+        return 1;
+    }
+    let file = evid.join(file_name_of(plan));
+    let digest = sha(&file);
+    if !file.is_file()
+        || plan.get("file_sha256").and_then(Value::as_str) != Some(digest.as_str())
+        || plan_document(&file).is_none()
+    {
+        return 1;
+    }
+    let counted = dict_rows(&evid.join("impl.log"))
+        .iter()
+        .filter(|row| {
+            row.get("step").and_then(Value::as_str) == Some(step)
+                && row.get("plan_sha256").and_then(Value::as_str) == Some(digest.as_str())
+                && row
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|status| matches!(status, "done" | "failed" | "escalate"))
+        })
+        .count();
+    println!("{}\t{digest}\t{}\t{counted}", file.display(), counted + 1);
+    0
+}
+
+fn bullet_list(value: Option<&Value>) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    match value {
+        Some(Value::Array(items)) => {
+            for item in items {
+                lines.push(format!("- {}", pytext::py_str(item)));
+            }
+        }
+        Some(Value::String(text)) => {
+            for letter in text.chars() {
+                lines.push(format!("- {letter}"));
+            }
+        }
+        _ => {}
+    }
+    lines.join("\n")
+}
+
+fn brief(argv: &[String]) -> u8 {
+    let Some([template, plan_path, worktree, notes, out]) = argv.get(..5) else {
+        eprintln!("implement_lib.py: brief needs TEMPLATE PLAN WORKTREE NOTES OUT");
+        return 2;
+    };
+    let plan = plan_document(Path::new(plan_path)).unwrap_or_else(|| Value::Object(Map::new()));
+    let Some(template_text) = pytext::read_text(Path::new(template)) else {
+        eprintln!("implement_lib.py: cannot read {template}");
+        return 1;
+    };
+    let result = format!("{worktree}/.impl/result.json");
+    let escalation = format!("{worktree}/.impl/escalation.md");
+    let mut text = template_text
+        .replace("{WORKTREE}", worktree)
+        .replace("{RESULT}", &result)
+        .replace("{ESCALATION}", &escalation);
+    let design = plan.get("design").map(pytext::py_str).unwrap_or_default();
+    text.push_str(&format!(
+        "\n## Worktree\n{worktree} (follow its AGENTS.md/CLAUDE.md)\n\n## Acceptance criteria\n{}\n\n## Design\n{design}\n\n## Files (the only paths you may change)\n{}\n\n## Tests (one at a time: write it, see it fail, make it pass)\n{}\n",
+        bullet_list(plan.get("acceptance_criteria")),
+        bullet_list(plan.get("files")),
+        bullet_list(plan.get("tests"))
+    ));
+    let absolute = pytext::abspath(Path::new(template));
+    let tdd = absolute
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(Path::new(""))
+        .join("tdd");
+    if tdd.join("SKILL.md").is_file() {
+        text.push_str("\n## tdd skill (reference for writing the Tests; the rules above, the plan and the notes win; the plan's Tests are the agreed seams: never ask, use no other skill)\n");
+        for name in ["SKILL.md", "tests.md", "mocking.md"] {
+            let file = tdd.join(name);
+            if file.is_file() {
+                text.push_str(&format!(
+                    "\n### {name}\n{}\n",
+                    pytext::strip_frontmatter(&pytext::read_text(&file).unwrap_or_default())
+                ));
+            }
+        }
+    }
+    if notes != "-" {
+        text.push_str("\n## Notes from the conductor\n");
+        text.push_str(&pytext::read_text(Path::new(notes)).unwrap_or_default());
+        text.push('\n');
+    }
+    if fs::write(out, text).is_err() {
+        eprintln!("implement_lib.py: cannot write {out}");
+        return 1;
+    }
+    0
+}
+
+fn sid(argv: &[String]) -> u8 {
+    let Some(events) = argv.first() else {
+        return 2;
+    };
+    let Some(text) = pytext::read_text(Path::new(events)) else {
+        return 0;
+    };
+    for line in text.lines() {
+        let Some(Value::Object(map)) = pytext::loads(line) else {
+            continue;
+        };
+        let Some(Value::String(session)) = map.get("sessionID") else {
+            continue;
+        };
+        if !session.is_empty()
+            && session
+                .chars()
+                .all(|letter| letter.is_ascii_alphanumeric() || matches!(letter, '_' | '-'))
+        {
+            println!("{session}");
+            break;
+        }
+    }
+    0
+}
+
+fn dsclass(setup: &Setup, argv: &[String]) -> u8 {
+    let Some([export_path, events_path, session]) = argv.get(..3) else {
+        eprintln!("implement_lib.py: dsclass needs EXPORT EVENTS SID");
+        return 2;
+    };
+    let document = pytext::read_text(Path::new(export_path))
+        .and_then(|text| pytext::loads(&text))
+        .filter(Value::is_object)
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let info = document
+        .get("info")
+        .filter(|value| value.is_object())
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let messages: Vec<&Value> = document
+        .get("messages")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|message| {
+            message.is_object() && message.get("type").and_then(Value::as_str) == Some("assistant")
+        })
+        .collect();
+    let model_of = |message: &Value| -> Value {
+        message
+            .get("model")
+            .filter(|value| value.is_object())
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Map::new()))
+    };
+    let mut observed: BTreeSet<String> = BTreeSet::new();
+    for message in &messages {
+        let model = model_of(message);
+        observed.insert(format!(
+            "{}/{}#{}",
+            pytext::py_str(model.get("providerID").unwrap_or(&Value::Null)),
+            pytext::py_str(model.get("id").unwrap_or(&Value::Null)),
+            pytext::py_str(model.get("variant").unwrap_or(&Value::Null)),
+        ));
+    }
+    let expected = format!(
+        "{}/{}#{}",
+        setup.implementer.provider, setup.implementer.model_id, setup.implementer.effort
+    );
+    let mut errors: Vec<String> = Vec::new();
+    for message in &messages {
+        if let Some(Value::Object(error)) = message.get("error") {
+            errors.push(pytext::py_str(error.get("type").unwrap_or(&Value::Null)));
+        }
+    }
+    let events = pytext::read_text(Path::new(events_path)).unwrap_or_default();
+    let mut steps: Vec<f64> = Vec::new();
+    for line in events.lines() {
+        let Some(Value::Object(event)) = pytext::loads(line) else {
+            continue;
+        };
+        if event.get("type").and_then(Value::as_str) == Some("step_finish")
+            && let Some(Value::Object(part)) = event.get("part")
+        {
+            steps.push(num_value(part.get("cost")));
+        }
+    }
+    let tokens = info
+        .get("tokens")
+        .filter(|value| value.is_object())
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let mut costs = vec![num_value(info.get("cost"))];
+    costs.extend(steps);
+    let cost = costs
+        .into_iter()
+        .fold(f64::NEG_INFINITY, |left, right| left.max(right));
+    let maximum = setup.implementer.max_cost_usd.as_f64().unwrap_or(0.0);
+    let observed_list: Vec<String> = observed.iter().cloned().collect();
+    let provider_errors: Vec<&String> = errors
+        .iter()
+        .filter(|error| error.starts_with("provider."))
+        .collect();
+    let why: String = if session == "-" {
+        "no session".to_string()
+    } else if info.get("id").and_then(Value::as_str) != Some(session.as_str()) {
+        "export is not this session".to_string()
+    } else if messages.is_empty() {
+        "no assistant message".to_string()
+    } else if observed_list.len() != 1 || observed_list[0] != expected {
+        format!("model {}", observed_list.join(","))
+    } else if !provider_errors.is_empty() {
+        format!(
+            "provider error: {}",
+            provider_errors
+                .iter()
+                .map(|error| error.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    } else if cost > maximum || cost < 0.0 {
+        format!("cost: {}", pytext::py_float(cost))
+    } else {
+        String::new()
+    };
+    let status = if why.is_empty() { "ok" } else { "unavailable" };
+    let summary = one(&why);
+    let summary = if summary.is_empty() {
+        "-".to_string()
+    } else {
+        summary
+    };
+    println!(
+        "{status}\t{summary}\t{}\t{}\t{}",
+        num_value(tokens.get("input")) as i64,
+        num_value(tokens.get("output")) as i64,
+        pytext::py_float(cost)
+    );
+    0
+}
+
+fn leak(argv: &[String]) -> u8 {
+    let Some(events) = argv.first() else {
+        return 2;
+    };
+    let text = pytext::read_text(Path::new(events)).unwrap_or_default();
+    let mut hit = false;
+    for line in text.lines() {
+        let Some(Value::Object(event)) = pytext::loads(line) else {
+            continue;
+        };
+        if event.get("type").and_then(Value::as_str) != Some("text") {
+            continue;
+        }
+        let part = event
+            .get("part")
+            .filter(|value| value.is_object())
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Map::new()));
+        let text = part
+            .get("text")
+            .filter(|value| value.is_truthy())
+            .or_else(|| event.get("text").filter(|value| value.is_truthy()))
+            .map(pytext::py_str)
+            .unwrap_or_default();
+        if text.contains("<|tool_calls_cbegin|>") {
+            hit = true;
+        }
+    }
+    println!("{}", if hit { "leak" } else { "-" });
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Worktree processes
+// ---------------------------------------------------------------------------
+
+/// Numeric uid of this user, from `id -u`.
+fn uid() -> String {
+    Command::new("id")
+        .arg("-u")
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+/// The parent chain of `me`, so the reaper never signals its own ancestors.
+fn ancestors(me: &str) -> BTreeSet<String> {
+    let mut keep: BTreeSet<String> = BTreeSet::new();
+    let mut current = me.to_string();
+    while !current.is_empty() && current != "0" && !keep.contains(&current) {
+        keep.insert(current.clone());
+        current = Command::new("ps")
+            .args(["-o", "ppid=", "-p", &current])
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+            .unwrap_or_default();
+    }
+    keep
+}
+
+/// PIDs whose working directory is `wt` or under it, minus the excluded set.
+fn targets(wt: &str, keep: &BTreeSet<String>) -> BTreeSet<String> {
+    let output = Command::new("lsof")
+        .args(["-a", "-u", &uid(), "-d", "cwd", "-Fpn"])
+        .output();
+    let Ok(output) = output else {
+        return BTreeSet::new();
+    };
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let mut found: BTreeSet<String> = BTreeSet::new();
+    let mut pid: Option<String> = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix('p') {
+            pid = Some(rest.to_string());
+        } else if let Some(path) = line.strip_prefix('n')
+            && let Some(current) = &pid
+            && !keep.contains(current)
+            && (path == wt || path.starts_with(&format!("{wt}/")))
+        {
+            found.insert(current.clone());
+        }
+    }
+    found
+}
+
+fn signal(pids: &BTreeSet<String>, name: &str) {
+    for pid in pids {
+        let _ = Command::new("kill").args(["-s", name, pid]).output();
+    }
+}
+
+fn realpath(path: &str) -> String {
+    fs::canonicalize(path)
+        .map(|resolved| resolved.display().to_string())
+        .unwrap_or_else(|_| path.to_string())
+}
+
+fn pids_or_reap(command: &str, argv: &[String]) -> u8 {
+    let (Some(worktree), Some(me)) = (argv.first(), argv.get(1)) else {
+        eprintln!("implement_lib.py: {command} needs WORKTREE PID");
+        return 2;
+    };
+    let wt = realpath(worktree);
+    let keep = ancestors(me);
+    let found = targets(&wt, &keep);
+    if command == "pids" {
+        println!("{}", found.iter().cloned().collect::<Vec<_>>().join(" "));
+        return 0;
+    }
+    if found.is_empty() {
+        return 0;
+    }
+    signal(&found, "TERM");
+    std::thread::sleep(Duration::from_secs(3));
+    let mut capped = true;
+    for _ in 0..20 {
+        let remaining = targets(&wt, &keep);
+        let stats = Command::new("ps")
+            .args(["-o", "pid=,stat=", "-p"])
+            .arg(remaining.iter().cloned().collect::<Vec<_>>().join(","))
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .unwrap_or_default();
+        let stopped: Vec<&str> = stats
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.split_whitespace();
+                let pid = parts.next()?;
+                let stat = parts.next()?;
+                Some((pid, stat))
+            })
+            .filter(|(_, stat)| stat.contains('T'))
+            .map(|(pid, _)| pid)
+            .collect();
+        let unstopped: BTreeSet<String> = remaining
+            .iter()
+            .filter(|pid| !stopped.iter().any(|stopped| stopped == &pid.as_str()))
+            .cloned()
+            .collect();
+        if unstopped.is_empty() {
+            capped = false;
+            break;
+        }
+        signal(&unstopped, "STOP");
+    }
+    signal(&targets(&wt, &keep), "KILL");
+    std::thread::sleep(Duration::from_millis(500));
+    let left = targets(&wt, &keep);
+    if !left.is_empty() || capped {
+        let printed = if left.is_empty() {
+            "pass cap".to_string()
+        } else {
+            left.iter().cloned().collect::<Vec<_>>().join(" ")
+        };
+        println!("{printed}");
+        return 1;
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Outcome checks
+// ---------------------------------------------------------------------------
+
+fn is_word(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn boundary_before(text: &str, index: usize) -> bool {
+    index == 0 || !is_word(text.as_bytes()[index - 1])
+}
+
+fn boundary_after(text: &str, index: usize) -> bool {
+    index >= text.len() || !is_word(text.as_bytes()[index])
+}
+
+/// `(^|/)(opencode\.jsonc?$|\.opencode/|\.claude/|\.agents/|AGENTS\.md$|CLAUDE\.md$)`, case-insensitive.
+fn is_agent_config(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    let bytes = lower.as_bytes();
+    for index in 0..bytes.len() {
+        if index > 0 && bytes[index - 1] != b'/' {
+            continue;
+        }
+        let rest = &bytes[index..];
+        if rest.starts_with(b".opencode/")
+            || rest.starts_with(b".claude/")
+            || rest.starts_with(b".agents/")
+            || rest == b"opencode.json"
+            || rest == b"opencode.jsonc"
+            || rest == b"agents.md"
+            || rest == b"claude.md"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// `(^|/)(tests?|__tests__|spec)/|\.(test|spec)\.[^/]+$|(^|/)test_[^/]+\.py$|_test\.[^/]+$`.
+fn is_test_path(path: &str) -> bool {
+    let segments: Vec<&str> = path.split('/').collect();
+    for (index, segment) in segments.iter().enumerate() {
+        if index + 1 < segments.len() && matches!(*segment, "test" | "tests" | "__tests__" | "spec")
+        {
+            return true;
+        }
+    }
+    let tail = segments.last().copied().unwrap_or("");
+    let after = |marker: &str| -> Option<&str> {
+        tail.find(marker).map(|index| &tail[index + marker.len()..])
+    };
+    if after(".test.").is_some_and(|rest| !rest.is_empty())
+        || after(".spec.").is_some_and(|rest| !rest.is_empty())
+    {
+        return true;
+    }
+    if tail.starts_with("test_") && tail.ends_with(".py") && tail.len() > 5 {
+        return true;
+    }
+    after("_test.").is_some_and(|rest| !rest.is_empty())
+}
+
+/// `\.skip\(|\bxit\(|\bxdescribe\(|\bit\.todo\b|\btest\.todo\b|@pytest\.mark\.skip|@Disabled\b|\bt\.Skip\(`.
+fn has_skip_marker(text: &str) -> bool {
+    for (index, _) in text.char_indices() {
+        let rest = &text[index..];
+        if rest.starts_with(".skip(") || rest.starts_with("@pytest.mark.skip") {
+            return true;
+        }
+        if (rest.starts_with("xit(")
+            || rest.starts_with("xdescribe(")
+            || rest.starts_with("t.Skip("))
+            && boundary_before(text, index)
+        {
+            return true;
+        }
+        if (rest.starts_with("it.todo") || rest.starts_with("test.todo"))
+            && boundary_before(text, index)
+            && boundary_after(text, index + 7)
+        {
+            return true;
+        }
+        if rest.starts_with("@Disabled") && boundary_after(text, index + "@Disabled".len()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `fnmatch.fnmatchcase(name, pattern)`: `*`, `?` and `[...]` classes.
+fn fnmatch_case(name: &str, pattern: &str) -> bool {
+    let name: Vec<char> = name.chars().collect();
+    let pattern: Vec<char> = pattern.chars().collect();
+    let mut n = 0usize;
+    let mut p = 0usize;
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        if p < pattern.len() {
+            match pattern[p] {
+                '*' => {
+                    star = Some((p, n));
+                    p += 1;
+                    continue;
+                }
+                '?' => {
+                    n += 1;
+                    p += 1;
+                    continue;
+                }
+                '[' => {
+                    if let Some((matched, next)) = match_class(&name[n], &pattern, p) {
+                        if matched {
+                            n += 1;
+                            p = next;
+                            continue;
+                        }
+                    } else if name[n] == '[' {
+                        n += 1;
+                        p += 1;
+                        continue;
+                    }
+                }
+                literal if literal == name[n] => {
+                    n += 1;
+                    p += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        match star {
+            Some((star_p, star_n)) => {
+                p = star_p + 1;
+                n = star_n + 1;
+                star = Some((star_p, star_n + 1));
+            }
+            None => return false,
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+/// Match one `[...]` class at `pattern[start]` against `letter`.
+fn match_class(letter: &char, pattern: &[char], start: usize) -> Option<(bool, usize)> {
+    let mut index = start + 1;
+    let mut negated = false;
+    if index < pattern.len() && (pattern[index] == '!' || pattern[index] == '^') {
+        negated = true;
+        index += 1;
+    }
+    let mut matched = false;
+    let mut first = true;
+    while index < pattern.len() {
+        let current = pattern[index];
+        if current == ']' && !first {
+            return Some((matched != negated, index + 1));
+        }
+        first = false;
+        if index + 2 < pattern.len() && pattern[index + 1] == '-' && pattern[index + 2] != ']' {
+            if *letter >= current && *letter <= pattern[index + 2] {
+                matched = true;
+            }
+            index += 3;
+            continue;
+        }
+        if current == *letter {
+            matched = true;
+        }
+        index += 1;
+    }
+    None
+}
+
+/// `[f[2:] if f.startswith("./") else f for f in (str(x) for x in plan["files"] or [])]`.
+fn plan_allow(plan: &Value) -> Vec<String> {
+    plan.get("files")
+        .filter(|value| value.is_truthy())
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|item| {
+            let text = pytext::py_str(item);
+            match text.strip_prefix("./") {
+                Some(rest) => rest.to_string(),
+                None => text,
+            }
+        })
+        .collect()
+}
+
+/// `okp(p)`: the plan's files, with `.github/` and agent config restricted to
+/// exact matches.
+fn allowed_path(path: &str, allow: &[String]) -> bool {
+    if path.starts_with(".github/") || is_agent_config(path) {
+        return allow.iter().any(|entry| entry == path);
+    }
+    allow.iter().any(|entry| {
+        path == entry
+            || (entry.ends_with('/') && path.starts_with(entry.as_str()))
+            || fnmatch_case(path, entry)
+    })
+}
+
+fn git_in(worktree: &Path, argv: &[&str]) -> String {
+    Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(argv)
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+fn deps(text: &str) -> BTreeSet<(String, String)> {
+    let Some(Value::Object(document)) = pytext::loads(text) else {
+        return BTreeSet::new();
+    };
+    let mut found = BTreeSet::new();
+    for section in DEP_SECTIONS {
+        if let Some(map) = document.get(section).and_then(Value::as_object) {
+            for key in map.keys() {
+                found.insert((section.to_string(), key.clone()));
+            }
+        }
+    }
+    found
+}
+
+fn added(
+    status: &str,
+    path: &str,
+    worktree: &Path,
+    regular: &dyn Fn(&Path) -> Option<bool>,
+) -> String {
+    let full = worktree.join(path);
+    if status == "??" {
+        return if regular(&full) == Some(true) {
+            pytext::read_text(&full).unwrap_or_default()
+        } else {
+            String::new()
+        };
+    }
+    git_in(worktree, &["diff", "-U0", "HEAD", "--", path])
+        .lines()
+        .filter(|line| line.starts_with('+') && !line.starts_with("+++"))
+        .map(|line| line[1..].to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn final_command(setup: &Setup, argv: &[String]) -> u8 {
+    let Some(
+        [
+            ev,
+            wt,
+            plan_path,
+            tag,
+            step,
+            round,
+            plan_sha,
+            tier,
+            route,
+            model,
+            effort,
+            session,
+            tin,
+            tout,
+            cost,
+            forced,
+            base,
+        ],
+    ) = argv.get(..17)
+    else {
+        eprintln!(
+            "implement_lib.py: final needs EVID WT PLAN TAG STEP ROUND PS TIER ROUTE MODEL EFFORT SID TIN TOUT COST FORCED BASE"
+        );
+        return 2;
+    };
+    let evid = PathBuf::from(ev);
+    let worktree = PathBuf::from(wt);
+    let implementer = &setup.implementer;
+    let regular = |path: &Path| -> Option<bool> {
+        fs::symlink_metadata(path)
+            .ok()
+            .map(|meta| meta.file_type().is_file())
+    };
+
+    let plan = plan_document(Path::new(plan_path)).unwrap_or_else(|| Value::Object(Map::new()));
+    let allow = plan_allow(&plan);
+
+    let status_text = git_in(
+        &worktree,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+        ],
+    );
+    let mut changes: Vec<(String, String)> = Vec::new();
+    for entry in status_text.split('\0') {
+        let (Some(code), Some(path)) = (entry.get(..2), entry.get(3..)) else {
+            continue;
+        };
+        if code.len() == 2 && !path.is_empty() && !path.starts_with(".impl/") {
+            changes.push((code.to_string(), path.to_string()));
+        }
+    }
+
+    let impl_dir = worktree.join(".impl");
+    let result_path = impl_dir.join("result.json");
+    let escalation_path = impl_dir.join("escalation.md");
+    let result_copy = evid.join(format!("impl-{tag}-result.json"));
+    let escalation_copy = evid.join(format!("escalation-{tag}.md"));
+    let mut why = if forced == "-" {
+        String::new()
+    } else {
+        forced.clone()
+    };
+    if why.is_empty() && git_in(&worktree, &["rev-parse", "HEAD"]).trim() != base.as_str() {
+        why = "HEAD moved: the implementer changed git history".to_string();
+    }
+    if why.is_empty()
+        && (impl_dir
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+            || !impl_dir.is_dir()
+            || regular(&result_path) == Some(false)
+            || regular(&escalation_path) == Some(false))
+    {
+        why = ".impl is not a real dir, or result.json/escalation.md is not a regular file"
+            .to_string();
+    }
+    let mut result: Option<Value> = None;
+    if why.is_empty() {
+        if regular(&result_path) == Some(true) {
+            result = pytext::read_text(&result_path).and_then(|text| pytext::loads(&text));
+        }
+        let valid = result.as_ref().is_some_and(|value| {
+            value.is_object()
+                && value
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|status| status == "done" || status == "escalate")
+        });
+        if !valid {
+            why = "missing or invalid .impl/result.json".to_string();
+        }
+    }
+    let outside: Vec<&String> = changes
+        .iter()
+        .filter(|(_, path)| !allowed_path(path, &allow) || path.ends_with('/'))
+        .map(|(_, path)| path)
+        .collect();
+    if why.is_empty() && !outside.is_empty() {
+        why = format!(
+            "scope: outside the plan's files: {}",
+            outside
+                .iter()
+                .take(10)
+                .map(|path| path.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+    }
+    let locks: Vec<&String> = changes
+        .iter()
+        .filter(|(_, path)| LOCKS.contains(&pytext::basename(Path::new(path)).as_str()))
+        .map(|(_, path)| path)
+        .collect();
+    if why.is_empty() && !locks.is_empty() {
+        why = format!(
+            "lockfile changed: {}",
+            locks
+                .iter()
+                .map(|path| path.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+    }
+    if why.is_empty() {
+        for (status, path) in &changes {
+            if pytext::basename(Path::new(path)) != "package.json" || status.contains('D') {
+                continue;
+            }
+            let full = worktree.join(path);
+            if regular(&full) != Some(true) {
+                why = format!("package.json is not a regular file: {path}");
+                break;
+            }
+            let current = deps(&pytext::read_text(&full).unwrap_or_default());
+            let previous = if status != "??" {
+                deps(&git_in(&worktree, &["show", &format!("HEAD:{path}")]))
+            } else {
+                BTreeSet::new()
+            };
+            let mut added: Vec<String> = current
+                .difference(&previous)
+                .map(|(_, key)| key.clone())
+                .collect();
+            added.sort();
+            if !added.is_empty() {
+                why = format!("new dependency: {}", added.join(","));
+                break;
+            }
+        }
+    }
+    if why.is_empty() {
+        let deleted: Vec<&String> = changes
+            .iter()
+            .filter(|(status, path)| status.contains('D') && is_test_path(path))
+            .map(|(_, path)| path)
+            .collect();
+        if !deleted.is_empty() {
+            why = format!(
+                "deleted test: {}",
+                deleted
+                    .iter()
+                    .map(|path| path.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+        }
+    }
+    if why.is_empty()
+        && changes.iter().any(|(status, path)| {
+            !status.contains('D')
+                && is_test_path(path)
+                && has_skip_marker(&added(status, path, &worktree, &regular))
+        })
+    {
+        why = "skip marker added in a test file".to_string();
+    }
+    let result_status = result
+        .as_ref()
+        .and_then(|value| value.get("status"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if why.is_empty()
+        && result_status.as_deref() == Some("escalate")
+        && regular(&escalation_path) != Some(true)
+    {
+        why = "escalate without .impl/escalation.md".to_string();
+    }
+    let not_checked = match result.as_ref().and_then(|value| value.get("not_checked")) {
+        Some(value) => value.clone(),
+        None => Value::Array(Vec::new()),
+    };
+    if why.is_empty() && !not_checked.is_array() {
+        why = "not_checked in .impl/result.json is not a list".to_string();
+    }
+    let state = if why.is_empty() {
+        result_status.clone().unwrap_or_default()
+    } else {
+        "failed".to_string()
+    };
+    if regular(&result_path) == Some(true) {
+        let _ = fs::copy(&result_path, &result_copy);
+    }
+    if regular(&escalation_path) == Some(true) {
+        let _ = fs::copy(&escalation_path, &escalation_copy);
+    }
+    let mut files: Vec<String> = changes.iter().map(|(_, path)| path.clone()).collect();
+    files.sort();
+    let tests = match result.as_ref().and_then(|value| value.get("tests_run")) {
+        Some(value) => value.clone(),
+        None => Value::Array(Vec::new()),
+    };
+    let not_checked = if not_checked.is_array() {
+        not_checked
+    } else {
+        Value::Array(Vec::new())
+    };
+
+    let mut document = Map::new();
+    document.insert("step".into(), Value::String(step.clone()));
+    document.insert("round".into(), Value::String(round.clone()));
+    document.insert("plan_sha256".into(), Value::String(plan_sha.clone()));
+    document.insert("tier".into(), Value::String(tier.clone()));
+    document.insert("route".into(), Value::String(route.clone()));
+    document.insert("model".into(), Value::String(model.clone()));
+    document.insert("effort".into(), Value::String(effort.clone()));
+    document.insert("status".into(), Value::String(state.clone()));
+    document.insert("reason".into(), Value::String(why.clone()));
+    document.insert("session_id".into(), Value::String(session.clone()));
+    document.insert(
+        "files".into(),
+        Value::Array(files.iter().cloned().map(Value::String).collect()),
+    );
+    document.insert("input_tokens".into(), Value::String(tin.clone()));
+    document.insert("output_tokens".into(), Value::String(tout.clone()));
+    document.insert("cost_usd".into(), Value::String(cost.clone()));
+    document.insert(
+        "provider".into(),
+        Value::String(implementer.provider.clone()),
+    );
+    document.insert(
+        "driver_kind".into(),
+        Value::String(implementer.driver_kind.clone()),
+    );
+    document.insert(
+        "account".into(),
+        Value::String(implementer.driver_kind.clone()),
+    );
+    document.insert("tests_run".into(), tests);
+    document.insert("not_checked".into(), not_checked);
+    document.insert(
+        "escalation".into(),
+        Value::String(if escalation_copy.is_file() {
+            escalation_copy.display().to_string()
+        } else {
+            String::new()
+        }),
+    );
+    let rendered = pyjson::dumps(
+        &Value::Object(document),
+        &DumpOpts {
+            indent: Some(1),
+            ..DumpOpts::default()
+        },
+    );
+    let _ = fs::write(evid.join(format!("impl-{tag}.json")), rendered);
+
+    let fields = RowFields {
+        step: step.clone(),
+        round: round.clone(),
+        plan_sha256: plan_sha.clone(),
+        tier: tier.clone(),
+        route: route.clone(),
+        model: model.clone(),
+        effort: effort.clone(),
+        status: state.clone(),
+        reason: why.clone(),
+        session_id: session.clone(),
+        files: files.iter().cloned().map(Value::String).collect(),
+        input_tokens: tin.clone(),
+        output_tokens: tout.clone(),
+        cost_usd: cost.clone(),
+    };
+    log_row(&evid, &fields, implementer);
+
+    let summary = one(&why);
+    println!(
+        "{state}\t{}",
+        if summary.is_empty() { "-" } else { &summary }
+    );
+    0
+}
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+struct Setup {
+    cfg: Value,
+    implementer: routing::Implementer,
+}
+
+/// Run one `ds-skills implement --skill-dir DIR <command>` invocation.
+///
+/// Like the Python helper, an invalid `routing.json` stops every command with
+/// exit 2 before it does anything else.
+pub fn cli(skill_dir: &Path, args: &[String]) -> u8 {
+    let cfg = match routing::load(skill_dir) {
+        Ok(cfg) => cfg,
+        Err(problem) => {
+            eprintln!("implement_lib.py: invalid routing.json: {problem}");
+            return 2;
+        }
+    };
+    let implementer = match routing::implementer(&cfg) {
+        Ok(implementer) => implementer,
+        Err(problem) => {
+            eprintln!("implement_lib.py: invalid routing.json: {problem}");
+            return 2;
+        }
+    };
+    let setup = Setup { cfg, implementer };
+    let Some(command) = args.first().map(String::as_str) else {
+        eprintln!("implement_lib.py: unknown command ");
+        return 1;
+    };
+    let rest = args.get(1..).unwrap_or_default();
+    match command {
+        "check" => match rest.first() {
+            Some(evid) => check(&setup.implementer, Path::new(evid)),
+            None => 2,
+        },
+        "laststart" => match rest.first() {
+            Some(evid) => laststart(Path::new(evid)),
+            None => 2,
+        },
+        "plan" => match rest.get(..2) {
+            Some([evid, step]) => plan_command(&setup, Path::new(evid), step),
+            _ => 2,
+        },
+        "brief" => brief(rest),
+        "sid" => sid(rest),
+        "dsclass" => dsclass(&setup, rest),
+        "leak" => leak(rest),
+        "row" => {
+            let Some(evid) = rest.first() else {
+                return 2;
+            };
+            let mut fields = RowFields::default();
+            setup_row(&mut fields, rest.get(1..).unwrap_or_default());
+            log_row(Path::new(evid), &fields, &setup.implementer);
+            0
+        }
+        "pids" | "reap" => pids_or_reap(command, rest),
+        "final" => final_command(&setup, rest),
+        other => {
+            eprintln!("implement_lib.py: unknown command {other}");
+            1
+        }
+    }
+}

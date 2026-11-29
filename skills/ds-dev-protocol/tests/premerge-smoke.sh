@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tests/premerge-smoke.sh - fakes-only tests for scripts/premerge-and-merge.sh and scripts/premerge_lib.py.
+# tests/premerge-smoke.sh - fakes-only tests for scripts/premerge-and-merge.sh and the ds-skills premerge port.
 # Temp HOME/PATH, fake gh, local bare origin; no network.
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P); PM=$ROOT/scripts/premerge-and-merge.sh
