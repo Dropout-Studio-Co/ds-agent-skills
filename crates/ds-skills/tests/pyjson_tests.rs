@@ -10,8 +10,9 @@
 //! pseudo-random doubles (`random.Random(20261129)` over raw IEEE-754 bit
 //! patterns plus uniform samples).
 //!
-//! The oracle needs CPython 3.9 or newer. A missing interpreter fails the test:
-//! set `DS_SKILLS_SKIP_PYTHON_DIFF=1` to skip it deliberately.
+//! The oracle needs CPython 3.9 or newer. A missing interpreter, or one older
+//! than 3.9, fails the test: set `DS_SKILLS_SKIP_PYTHON_DIFF=1` to skip it
+//! deliberately.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -33,10 +34,10 @@ print("%d.%d.%d" % sys.version_info[:3])
 
 /// The version of the expected CPython oracle, or `None` when the run opted out.
 ///
-/// A missing `python3` or an old one is a failure, not a silent skip: the
-/// differential test is the only proof that the writer matches Python. Both
-/// cases print what to do, and `DS_SKILLS_SKIP_PYTHON_DIFF=1` is the only way
-/// out.
+/// A missing `python3`, or one older than 3.9, is a failure rather than a silent
+/// skip: the differential test is the only proof that the writer matches Python.
+/// Both cases print what to do, and `DS_SKILLS_SKIP_PYTHON_DIFF=1` is the only
+/// way out.
 fn python3_or_skip() -> Option<String> {
     let skipped = std::env::var(SKIP_ENV).as_deref() == Ok("1");
     let output = match Command::new("python3")
@@ -53,11 +54,19 @@ fn python3_or_skip() -> Option<String> {
              install Python 3.9 or newer, or set {SKIP_ENV}=1 to skip it deliberately"
         ),
     };
-    assert!(
-        output.status.success(),
-        "the CPython differential test needs Python 3.9 or newer: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
+    if !output.status.success() {
+        let reason = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if skipped {
+            println!(
+                "python3 is unusable ({reason}); {SKIP_ENV}=1, skipping the differential test"
+            );
+            return None;
+        }
+        panic!(
+            "the CPython differential test needs Python 3.9 or newer: {reason}\n\
+             install Python 3.9 or newer, or set {SKIP_ENV}=1 to skip it deliberately"
+        );
+    }
     Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 

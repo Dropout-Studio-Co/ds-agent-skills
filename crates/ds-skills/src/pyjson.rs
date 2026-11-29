@@ -56,7 +56,8 @@ pub fn dumps(value: &Value, opts: &DumpOpts) -> String {
 /// same spelling, so `dumps(&loads("[1e999]")?)` is `[Infinity]` in both
 /// directions. The tokens are only recognised outside strings, and the other
 /// spellings CPython rejects stay rejected here too: `nan`, `inf`,
-/// `+Infinity`, `-NaN`, `1NaN`.
+/// `+Infinity`, `-NaN`, `1NaN`, and a token glued to number characters such as
+/// `NaN1` or `[NaN.5]`.
 ///
 /// # Deviations from CPython
 ///
@@ -101,9 +102,10 @@ const NON_FINITE_MARKER_ROOTS: [&str; 3] = [
 ///
 /// `None` means the document holds none of them and goes to `serde_json`
 /// unchanged. A token is only rewritten where a value may start — the start of
-/// the document or just after `[`, `,` or `:` — so what CPython rejects still
-/// fails: `1NaN`, `[NaNInfinity]`, `-NaN`, `[Infinityx]` and a token in key
-/// position are never rewritten.
+/// the document or just after `[`, `,` or `:` — and only when it is not
+/// followed by a number character, so what CPython rejects still fails:
+/// `1NaN`, `[NaNInfinity]`, `[NaN1]`, `[NaN.5]`, `-NaN`, `[Infinityx]` and a
+/// token in key position are never rewritten.
 fn encode_non_finite(text: &str) -> Option<(String, [String; 3])> {
     if !NON_FINITE_SPELLINGS
         .iter()
@@ -153,13 +155,22 @@ fn encode_non_finite(text: &str) -> Option<(String, [String; 3])> {
             None
         };
         if let Some(found) = spelling {
-            out.extend_from_slice(markers[found].as_bytes());
-            // A number now sits here, so a token glued to its end is not at a
-            // value boundary any more.
-            previous = Some(b'0');
-            rewritten = true;
-            index += NON_FINITE_SPELLINGS[found].len();
-            continue;
+            let end = index + NON_FINITE_SPELLINGS[found].len();
+            // A token that runs straight into number characters is not a value
+            // on its own: CPython reads `NaN1`, `NaN.5` and `Infinitye5` as one
+            // malformed number. Rewriting those would glue a digit onto the
+            // sentinel and parse a different, valid number, so the token is
+            // left alone and `serde_json` rejects the document.
+            let glued = bytes.get(end).is_some_and(|byte| continues_number(*byte));
+            if !glued {
+                out.extend_from_slice(markers[found].as_bytes());
+                // A number now sits here, so a token glued to its end is not at
+                // a value boundary any more.
+                previous = Some(b'0');
+                rewritten = true;
+                index = end;
+                continue;
+            }
         }
         if !byte.is_ascii_whitespace() {
             previous = Some(byte);
@@ -178,6 +189,14 @@ fn encode_non_finite(text: &str) -> Option<(String, [String; 3])> {
 /// Whether a value may begin right after `previous`, outside a string.
 fn starts_value(previous: Option<u8>) -> bool {
     matches!(previous, None | Some(b'[' | b',' | b':'))
+}
+
+/// Whether `byte` would extend the number a non-finite token starts.
+///
+/// The token spellings plus these characters are exactly what CPython's number
+/// scanner consumes, so `NaN1` or `-Infinitye5` stay one rejected token.
+fn continues_number(byte: u8) -> bool {
+    byte.is_ascii_digit() || matches!(byte, b'.' | b'e' | b'E' | b'+' | b'-')
 }
 
 /// Sentinel digits for one spelling: its root, extended until the source text
@@ -874,6 +893,18 @@ mod tests {
             "NaN NaN",
             "[NaN",
             "{NaN: 1}",
+            // A token glued to number characters is one malformed number to
+            // CPython, never a value followed by another number.
+            "[Infinity1]",
+            "[NaN0]",
+            "[-Infinity2]",
+            "NaN1",
+            "[NaN.5]",
+            "[NaNe5]",
+            "[Infinity.0e3]",
+            "[NaN-1]",
+            "[Infinity+1]",
+            "[NaN 1]",
         ] {
             assert!(loads(text).is_err(), "{text} must be rejected");
         }
