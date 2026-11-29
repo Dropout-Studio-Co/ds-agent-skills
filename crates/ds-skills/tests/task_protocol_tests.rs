@@ -995,3 +995,213 @@ fn keep_clippy_quiet_about_the_helper_imports() {
     // the imports honest when the corpus changes shape.
     assert!(!RESULT_END.is_empty() && !PLAN_END.is_empty());
 }
+
+// ------------------------------------------------------------------ fix round 1
+
+#[cfg(unix)]
+#[test]
+fn realpath_reuses_a_symlink_it_already_resolved() {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDir::new("realpath");
+    let run = temp.join("run");
+    let outside = temp.join("outside");
+    write_file(&outside.join("passwd"), "secret\n");
+    write_file(&run.join("logs/tests.json"), "{}\n");
+    symlink("../outside", run.join("evil")).expect("symlink is creatable");
+    symlink("logs", run.join("inside")).expect("symlink is creatable");
+    symlink("loop_b", run.join("loop_a")).expect("symlink is creatable");
+    symlink("loop_a", run.join("loop_b")).expect("symlink is creatable");
+
+    // CPython resolves `evil`, applies `..` to the resolved path, and then reuses
+    // the cached target instead of calling the revisit a loop.
+    let revisited = run.join("evil/../run/evil/passwd");
+    assert_eq!(
+        realpath(&revisited),
+        realpath(&outside.join("passwd")),
+        "a revisited symlink reuses its resolved target"
+    );
+    assert!(
+        !within(&run, &revisited),
+        "the escape through the revisited symlink is outside the run"
+    );
+    assert!(!evidence_artifact(&run, Some("evil/../run/evil/passwd")));
+    assert_eq!(realpath(&run.join("evil/../evil")), temp.join("evil"));
+    assert_eq!(
+        realpath(&run.join("inside/tests.json")),
+        realpath(&run.join("logs/tests.json")),
+        "a symlink that stays inside resolves normally"
+    );
+    assert!(evidence_artifact(&run, Some("inside/tests.json")));
+    assert_eq!(
+        realpath(&run.join("loop_a")),
+        run.join("loop_a"),
+        "a true loop terminates at the link itself"
+    );
+    assert_eq!(
+        realpath(&run.join("missing/deep/../x")),
+        run.join("missing/x"),
+        "components past the first missing one stay literal"
+    );
+}
+
+#[test]
+fn run_cmd_bounds_pipe_draining_by_the_timeout() {
+    for script in ["sleep 4 & echo hi", "sleep 4 & sleep 10"] {
+        let started = std::time::Instant::now();
+        let result = run_cmd(
+            &["sh", "-c", script],
+            None,
+            Duration::from_secs(1),
+            None,
+            None,
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(result.rc, None, "{script}");
+        assert_eq!(result.stdout, "", "{script}");
+        assert_eq!(result.stderr, "", "{script}");
+        assert_eq!(
+            result.error.as_deref(),
+            Some("timeout after 1s"),
+            "{script} keeps the pipes open in a grandchild"
+        );
+        assert!(
+            elapsed < Duration::from_millis(2_500),
+            "{script} took {elapsed:?}"
+        );
+    }
+}
+
+#[test]
+fn run_cmd_reports_cpython_os_error_text() {
+    let temp = TempDir::new("oserror");
+    let noexec = temp.join("noexec");
+    write_file(&noexec, "#!/bin/sh\ntrue\n");
+
+    let refused = run_cmd(
+        &[noexec.to_string_lossy().into_owned()],
+        None,
+        Duration::from_secs(5),
+        None,
+        None,
+    );
+    assert_eq!(refused.rc, None);
+    assert_eq!(
+        refused.error.as_deref(),
+        Some(format!("[Errno 13] Permission denied: '{}'", noexec.display()).as_str())
+    );
+
+    let directory = run_cmd(
+        &[temp.path.to_string_lossy().into_owned()],
+        None,
+        Duration::from_secs(5),
+        None,
+        None,
+    );
+    assert_eq!(directory.rc, None);
+    assert_eq!(
+        directory.error.as_deref(),
+        Some(format!("[Errno 13] Permission denied: '{}'", temp.path.display()).as_str())
+    );
+
+    let missing = run_cmd(
+        &["sh", "-c", "true"],
+        Some(&temp.join("nope")),
+        Duration::from_secs(5),
+        None,
+        None,
+    );
+    assert_eq!(missing.error.as_deref(), Some("not-found: sh"));
+}
+
+#[test]
+fn python_whitespace_drives_every_strip() {
+    let spaces = "\u{1c}\u{1d}\u{1e}\u{1f}";
+
+    // `str.strip()` removes `\x1c`-`\x1f`, which Rust's `str::trim` keeps.
+    let block = format!(
+        "{RESULT_BEGIN}\n{spaces}{{\"verdict\": \"pass\", \"findings\": []}}{spaces}\n{RESULT_END}"
+    );
+    let parsed = parse_result(&block).expect("the block parses");
+    assert_eq!(parsed["verdict"], "pass");
+
+    // The code fence regex uses Python's `\s`, not Rust's.
+    let fenced = format!(
+        "{RESULT_BEGIN}\n```json{spaces}{{\"verdict\": \"pass\"}}{spaces}```\n{RESULT_END}"
+    );
+    assert_eq!(
+        parse_result(&fenced).expect("the fence is stripped")["verdict"],
+        "pass"
+    );
+
+    // A summary of only whitespace is blank; a placeholder check strips too.
+    let blank = format!(
+        "{RESULT_BEGIN}\n{{\"verdict\": \"pass\", \"findings\": [{{\"severity\": \"Nit\", \"summary\": \"  \"}}]}}\n{RESULT_END}"
+    );
+    assert_eq!(
+        parse_result(&blank),
+        Err(
+            "findings must be a list of {severity: Important|Nit|Pre-existing, summary, ...}"
+                .to_string()
+        )
+    );
+    let plan = format!(
+        "{PLAN_BEGIN}\n{{\"summary\": \"  <placeholder>\", \"decisions\": [{{\"decision\": \"d\"}}]}}\n{PLAN_END}"
+    );
+    assert_eq!(
+        parse_plan_result(&plan, "plan"),
+        Err("plan block has no summary".to_string())
+    );
+
+    // `clean_label` strips the same set, and evidence rejects it as blank.
+    assert_eq!(
+        clean_label(Some(&format!("{spaces}label{spaces}")), "label").as_deref(),
+        Ok("label")
+    );
+    assert!(clean_label(Some(spaces), "label").is_err());
+    assert!(!evidence_artifact(Path::new("/tmp"), Some(spaces)));
+
+    // `\x1c`-`\x1f` end a redacted value, as they end a `\s` run in Python.
+    assert_eq!(
+        redact_text("token=abc\u{1f}def"),
+        "token=[REDACTED]\u{1f}def"
+    );
+    assert_eq!(
+        redact_text("Bearer abc\u{1c}def"),
+        "Bearer [REDACTED]\u{1c}def"
+    );
+    assert_eq!(redact_text("https://u\u{1f}p@h"), "https://u\u{1f}p@h");
+}
+
+#[test]
+fn redaction_uses_pythons_unicode_word_boundaries() {
+    // `\u{301}` and ZWJ are not word characters in Python, so a boundary precedes
+    // the keyword; `²` and `½` are, so no boundary does.
+    assert_eq!(redact_text("\u{301}token=abc"), "\u{301}token=[REDACTED]");
+    assert_eq!(
+        redact_text("x\u{200d}Bearer abc"),
+        "x\u{200d}Bearer [REDACTED]"
+    );
+    assert_eq!(redact_text("\u{b2}token=abc"), "\u{b2}token=abc");
+    assert_eq!(redact_text("\u{bd}password: x"), "\u{bd}password: x");
+    assert_eq!(
+        redact_text("a\u{301}Bearer zz"),
+        "a\u{301}Bearer [REDACTED]"
+    );
+
+    // Python's `(?i)` folds these four characters onto ASCII letters.
+    assert_eq!(redact_text("to\u{212a}en=s"), "to\u{212a}en=[REDACTED]");
+    assert_eq!(
+        redact_text("pa\u{17f}\u{17f}word=s"),
+        "pa\u{17f}\u{17f}word=[REDACTED]"
+    );
+    assert_eq!(
+        redact_text("s\u{130}gnature=x"),
+        "s\u{130}gnature=[REDACTED]"
+    );
+    assert_eq!(
+        redact_text("s\u{131}gnature=x"),
+        "s\u{131}gnature=[REDACTED]"
+    );
+    assert_eq!(redact_text("t\u{131}ken=s"), "t\u{131}ken=s");
+}

@@ -33,6 +33,10 @@ import json
 import os
 import sys
 
+if sys.version_info < (3, 9):
+    sys.stderr.write("python3 3.9 or newer is required for the differential test\n")
+    sys.exit(3)
+
 spec = importlib.util.spec_from_file_location("task_protocol_under_test", sys.argv[1])
 tp = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tp)
@@ -85,6 +89,7 @@ if job.get("paths"):
     out["repo_key"] = [tp.repo_key(root) for root in paths["repo_key"]]
     out["expanduser"] = [os.path.expanduser(value) for value in paths["expanduser"]]
     out["within"] = [tp.within(root, path) for root, path in paths["within"]]
+    out["realpath"] = [os.path.realpath(path) for path in paths["realpath"]]
     out["evidence"] = [tp.evidence_artifact(run_dir, reference)
                        for run_dir, reference in paths["evidence"]]
     out["read_text"] = [tp.read_text(path, limit) for path, limit in paths["read_text"]]
@@ -220,6 +225,21 @@ fn redact_corpus() -> Vec<&'static str> {
         "scheme+with-dots.1://user:pass@host",
         "x Authorization: Basic; y",
         "url=https://u:p@h/x token=t2 Authorization: Bearer t3",
+        "\u{301}token=abc",
+        "x\u{200d}Bearer abc",
+        "\u{b2}token=abc",
+        "\u{bd}password: x",
+        "to\u{212a}en=s",
+        "pa\u{17f}\u{17f}word=s",
+        "s\u{130}gnature=x",
+        "s\u{131}gnature=x",
+        "token=abc\u{1f}def",
+        "Bearer abc\u{1c}def",
+        "https://u\u{1f}p@h",
+        "a\u{301}Bearer zz",
+        "\u{a0}token=tok\u{212a}en",
+        "\u{85}set-cookie://\u{bd};",
+        "٠token=x",
     ]
 }
 
@@ -592,9 +612,13 @@ fn bundle_for(case: &PromptCase) -> DiffBundle {
 }
 
 fn python_output(job: &Value) -> Option<Value> {
+    if std::env::var_os("DS_SKILLS_SKIP_PYTHON_DIFF").is_some() {
+        println!("DS_SKILLS_SKIP_PYTHON_DIFF is set; skipping the differential test");
+        return None;
+    }
     let module = module_path();
     assert!(module.is_file(), "{} is readable", module.display());
-    let mut child = match Command::new("python3")
+    let mut child = Command::new("python3")
         .arg("-I")
         .arg("-c")
         .arg(PYTHON_HARNESS)
@@ -603,13 +627,12 @@ fn python_output(job: &Value) -> Option<Value> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-    {
-        Ok(child) => child,
-        Err(error) => {
-            println!("python3 unavailable ({error}); skipping the differential test");
-            return None;
-        }
-    };
+        .unwrap_or_else(|error| {
+            panic!(
+                "python3 is required for the differential test (set \
+                 DS_SKILLS_SKIP_PYTHON_DIFF=1 to skip it): {error}"
+            )
+        });
     child
         .stdin
         .as_mut()
@@ -778,7 +801,7 @@ fn matches_cpython_task_protocol() {
         "~nouser/x".to_string(),
         "".to_string(),
     ];
-    let within_cases: Vec<(String, String)> = vec![
+    let mut within_cases: Vec<(String, String)> = vec![
         (
             run_dir.to_string_lossy().into_owned(),
             run_dir.to_string_lossy().into_owned(),
@@ -810,7 +833,7 @@ fn matches_cpython_task_protocol() {
             run_dir.to_string_lossy().into_owned(),
         ),
     ];
-    let evidence_cases: Vec<(String, Option<String>)> = vec![
+    let mut evidence_cases: Vec<(String, Option<String>)> = vec![
         (
             run_dir.to_string_lossy().into_owned(),
             Some("logs/tests.json".to_string()),
@@ -829,6 +852,58 @@ fn matches_cpython_task_protocol() {
         ),
         (run_dir.to_string_lossy().into_owned(), None),
     ];
+    // Symlinks make the resolved-path cases real; CPython's non-strict
+    // `realpath` reuses a target it already resolved instead of calling the
+    // revisit a loop.
+    let mut realpath_cases: Vec<String> = vec![
+        run_dir
+            .join("logs/tests.json")
+            .to_string_lossy()
+            .into_owned(),
+        run_dir
+            .join("missing/deep/../x")
+            .to_string_lossy()
+            .into_owned(),
+        format!("{}/", run_dir.display()),
+        run_dir
+            .join("./logs/./tests.json")
+            .to_string_lossy()
+            .into_owned(),
+    ];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let outside = temp.join("outside");
+        write_file(&outside.join("passwd"), "outside\n");
+        symlink("../outside", run_dir.join("evil")).expect("symlink is creatable");
+        symlink("logs", run_dir.join("inside")).expect("symlink is creatable");
+        symlink("loop_b", run_dir.join("loop_a")).expect("symlink is creatable");
+        symlink("loop_a", run_dir.join("loop_b")).expect("symlink is creatable");
+        for path in [
+            "evil/../run/evil/passwd",
+            "evil/../evil",
+            "inside/tests.json",
+            "loop_a",
+            "evil",
+        ] {
+            within_cases.push((
+                run_dir.to_string_lossy().into_owned(),
+                run_dir.to_string_lossy().into_owned() + "/" + path,
+            ));
+            realpath_cases.push(run_dir.to_string_lossy().into_owned() + "/" + path);
+        }
+        for reference in [
+            "evil/../run/evil/passwd",
+            "inside/tests.json",
+            "evil/../evil",
+        ] {
+            evidence_cases.push((
+                run_dir.to_string_lossy().into_owned(),
+                Some(reference.to_string()),
+            ));
+        }
+    }
     let read_cases: Vec<(String, usize)> = vec![
         (invalid.to_string_lossy().into_owned(), 4_000_000),
         (invalid.to_string_lossy().into_owned(), 3),
@@ -842,6 +917,7 @@ fn matches_cpython_task_protocol() {
         "expanduser": expand_cases,
         "within": within_cases,
         "evidence": evidence_cases,
+        "realpath": realpath_cases,
         "read_text": read_cases,
     });
 
@@ -886,6 +962,13 @@ fn matches_cpython_task_protocol() {
             )),
             expected["evidence"][index],
             "evidence_artifact(#{index}, {reference:?})"
+        );
+    }
+    for (index, path) in realpath_cases.iter().enumerate() {
+        assert_eq!(
+            Value::String(realpath(Path::new(path)).to_string_lossy().into_owned()),
+            expected["realpath"][index],
+            "realpath({path:?})"
         );
     }
     for (index, (path, limit)) in read_cases.iter().enumerate() {
@@ -1080,5 +1163,231 @@ fn matches_cpython_task_protocol() {
         plan_corpus().len(),
         prompt_cases.len() + plan_prompt_cases.len(),
         trees.len()
+    );
+}
+
+/// Deterministic generator so the fuzz corpus is identical on every run.
+struct Fuzz(u64);
+
+impl Fuzz {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        self.0 >> 33
+    }
+
+    fn below(&mut self, limit: usize) -> usize {
+        (self.next() % limit as u64) as usize
+    }
+}
+
+/// Fragments that separate Rust's regex semantics from Python's: combining
+/// marks and join controls (`\w`), `\x1c`-`\x1f` (`\s`), and the four characters
+/// Python's `(?i)` folds onto ASCII letters.
+const FUZZ_ATOMS: &[&str] = &[
+    "token",
+    "TOKEN",
+    "api_key",
+    "api-key",
+    "Api.Key",
+    "password",
+    "passwd",
+    "secret",
+    "credential",
+    "signature",
+    "private_key",
+    "access-key",
+    "authorization",
+    "Authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "Set-Cookie",
+    "Basic",
+    "Bearer",
+    "bearer",
+    "x-amz-",
+    "sig",
+    "auth",
+    "=",
+    ":",
+    " = ",
+    ": ",
+    "\"",
+    "'",
+    "?",
+    "&",
+    "#",
+    ";",
+    ",",
+    "@",
+    "://",
+    "https",
+    "git+ssh",
+    "user:pw",
+    "abc123",
+    "\n",
+    "\r",
+    "\t",
+    " ",
+    "\u{1c}",
+    "\u{1f}",
+    "\u{85}",
+    "\u{a0}",
+    "\u{301}",
+    "\u{200d}",
+    "\u{b2}",
+    "\u{bd}",
+    "\u{17f}",
+    "\u{212a}",
+    "\u{130}",
+    "\u{3000}",
+    "_",
+    "-",
+    ".",
+    "/",
+    "é",
+    "ß",
+    "x",
+    "Z",
+    "9",
+    "tok\u{212a}en",
+    "pa\u{17f}\u{17f}word",
+];
+
+/// Fixed cases found by the reviewer, then 30,000 generated inputs.
+fn fuzz_corpus() -> Vec<String> {
+    let mut inputs: Vec<String> = vec![
+        "\u{301}token=abc",
+        "x\u{200d}Bearer abc",
+        "\u{b2}token=abc",
+        "token=abc\u{1f}def",
+        "https://u\u{1f}p@h",
+        "Bearer abc\u{1c}def",
+        "\u{bd}password: x",
+        "tok\u{212a}en=s",
+        "pa\u{17f}\u{17f}word=s",
+        "a\u{301}Bearer zz",
+        "AUTHORIZATION: Basic Zm9v",
+        "\u{660}token=x",
+        "\u{301}secret: \"q\"",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let fixed = inputs.len();
+    let mut fuzz = Fuzz(0x5eed_0001);
+    while inputs.len() < fixed + 30_000 {
+        let parts = 1 + fuzz.below(9);
+        let mut text = String::new();
+        for _ in 0..parts {
+            text.push_str(FUZZ_ATOMS[fuzz.below(FUZZ_ATOMS.len())]);
+        }
+        inputs.push(text);
+    }
+    inputs
+}
+
+#[test]
+fn redaction_fuzz_matches_cpython() {
+    let inputs = fuzz_corpus();
+    assert!(
+        inputs.len() >= 30_000,
+        "the corpus needs at least 30,000 inputs, got {}",
+        inputs.len()
+    );
+
+    // `redact_output` also walks containers and secret-named fields, so the job
+    // sends three nested shapes plus the plain strings.
+    let mut nested = Vec::new();
+    for (index, text) in inputs.iter().enumerate() {
+        if index % 97 != 0 {
+            continue;
+        }
+        nested.push(json!({"fuzzed": text}));
+        nested.push(json!([text, 3, null]));
+        nested.push(json!({
+            "token": text,
+            "nested": {"registryCredential": text, "keep": index},
+        }));
+    }
+
+    let job = json!({
+        "redact": inputs,
+        "redact_output": nested,
+        "secret": inputs,
+        "labels": [],
+        "slugs": [],
+        "results": [],
+        "plans": [],
+        "prompts": [],
+        "plan_prompts": [],
+    });
+    let Some(expected) = python_output(&job) else {
+        return;
+    };
+
+    for key in ["redact", "secret"] {
+        assert_eq!(
+            expected[key].as_array().expect("array").len(),
+            inputs.len(),
+            "python answered every {key} input"
+        );
+    }
+    assert_eq!(
+        expected["redact_output"].as_array().expect("array").len(),
+        nested.len(),
+        "python answered every nested value"
+    );
+
+    let mut mismatches: Vec<String> = Vec::new();
+    let mut count = 0usize;
+    let mut record = |message: String| -> () {
+        count += 1;
+        if mismatches.len() < 8 {
+            mismatches.push(message);
+        }
+    };
+    for (index, text) in inputs.iter().enumerate() {
+        let redacted = redact_text(text);
+        if Value::String(redacted.clone()) != expected["redact"][index] {
+            record(format!(
+                "redact_text({text:?}) = {redacted:?}, python = {}",
+                expected["redact"][index]
+            ));
+        }
+        let secret = is_secret_field_name(text);
+        if Value::Bool(secret) != expected["secret"][index] {
+            record(format!(
+                "is_secret_field_name({text:?}) = {secret}, python = {}",
+                expected["secret"][index]
+            ));
+        }
+    }
+    for (index, value) in nested.iter().enumerate() {
+        let ours = redact_output(value);
+        if ours != expected["redact_output"][index] {
+            record(format!(
+                "redact_output({value}) = {ours}, python = {}",
+                expected["redact_output"][index]
+            ));
+        }
+    }
+
+    assert_eq!(
+        count,
+        0,
+        "{} mismatches over {} inputs and {} nested values:\n{}",
+        count,
+        inputs.len(),
+        nested.len(),
+        mismatches.join("\n")
+    );
+    println!(
+        "redaction fuzz matched CPython on {} inputs and {} nested values",
+        inputs.len(),
+        nested.len()
     );
 }
