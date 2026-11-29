@@ -628,6 +628,16 @@ fn usage_errors_match_argparse() {
     assert_same("--help", &help, &rust_help);
     assert_eq!(help.code, 0);
     assert!(help.stdout.starts_with("usage: score.py --fixture <id>"));
+    // argparse wraps at COLUMNS - 2 (then the terminal width, then 80).
+    for columns in ["10", "20", "30", "40", "60", "80", "120", "200", ""] {
+        let argv: Vec<String> = vec!["--bogus".to_string()];
+        compare_score(
+            &format!("usage at COLUMNS={columns:?}"),
+            &evals,
+            &argv,
+            &[("COLUMNS", columns)],
+        );
+    }
 }
 
 #[test]
@@ -963,13 +973,35 @@ fn generated_inputs_sha256_matches_the_committed_file() {
     assert_eq!(check.code, 0);
 }
 
+/// CPython 3.13 rewrote `realpath`: a symlink cycle now stops at the link
+/// itself, while 3.12 and earlier stop at the link's parent directory. Both
+/// terminate, so only the exact cycle path is version-dependent.
+fn python_stops_cycles_at_the_link() -> bool {
+    let output = Command::new("python3")
+        .args([
+            "-I",
+            "-B",
+            "-c",
+            "import sys; print(sys.version_info >= (3, 13))",
+        ])
+        .output()
+        .expect("python version");
+    String::from_utf8_lossy(&output.stdout).trim() == "True"
+}
+
 #[test]
 fn realpath_matches_python() {
     let temp = TempDir::new("realpath");
     let base = temp.path.join("base");
     fs::create_dir_all(base.join("real/sub")).expect("dirs");
+    fs::create_dir_all(base.join("x")).expect("x dir");
+    fs::create_dir_all(base.join("loop")).expect("loop dir");
     std::os::unix::fs::symlink(base.join("real"), base.join("link")).expect("symlink");
     std::os::unix::fs::symlink("real/sub", base.join("relative-link")).expect("relative symlink");
+    std::os::unix::fs::symlink("../real/target", base.join("x/lnk")).expect("nested symlink");
+    std::os::unix::fs::symlink("../nowhere", base.join("broken")).expect("broken symlink");
+    std::os::unix::fs::symlink("self", base.join("loop/self")).expect("loop symlink");
+    fs::create_dir_all(base.join("real/target")).expect("target dir");
     fs::write(base.join("file.txt"), "x").expect("file");
     let cases = [
         ".",
@@ -986,27 +1018,379 @@ fn realpath_matches_python() {
         "file.txt/../real",
         "real/./sub",
         "./real//sub/",
+        // A missing part must not stop symlink resolution after it.
+        "x/missing/../lnk",
+        "x/missing/deeper/../../lnk",
+        "missing/../x/lnk",
+        "x/lnk/../..",
+        "x/lnk/../target",
+        "broken/tail",
+        "broken/../real",
     ];
     for case in cases {
-        let python = {
-            let mut command = Command::new("python3");
-            command
-                .arg("-I")
-                .arg("-B")
-                .arg("-c")
-                .arg("import os,sys; print(os.path.realpath(sys.argv[1]))")
-                .arg(case)
-                .current_dir(&base);
-            Run::from(command.output().expect("python realpath"))
-        };
-        let rust = {
-            let mut command = Command::new(binary());
-            command
-                .args(["dev", "realpath"])
-                .arg(case)
-                .current_dir(&base);
-            Run::from(command.output().expect("rust realpath"))
-        };
+        let python = python_realpath(&base, case);
+        let rust = rust_realpath(&base, case);
         assert_same(&format!("realpath {case:?}"), &python, &rust);
     }
+    for case in ["loop/self", "loop/self/tail", "loop/self/../real"] {
+        let python = python_realpath(&base, case);
+        let rust = rust_realpath(&base, case);
+        assert_eq!(python.code, rust.code, "realpath {case:?} exit code");
+        assert_eq!(python.code, 0);
+        if python_stops_cycles_at_the_link() {
+            assert_eq!(python.stdout, rust.stdout, "realpath {case:?} stdout");
+        } else {
+            assert!(rust.stdout.starts_with(base.to_string_lossy().as_ref()));
+        }
+    }
+}
+
+fn python_realpath(base: &Path, case: &str) -> Run {
+    let mut command = Command::new("python3");
+    command
+        .arg("-I")
+        .arg("-B")
+        .arg("-c")
+        .arg("import os,sys; print(os.path.realpath(sys.argv[1]))")
+        .arg(case)
+        .current_dir(base);
+    Run::from(command.output().expect("python realpath"))
+}
+
+fn rust_realpath(base: &Path, case: &str) -> Run {
+    let mut command = Command::new(binary());
+    command
+        .args(["dev", "realpath"])
+        .arg(case)
+        .current_dir(base);
+    Run::from(command.output().expect("rust realpath"))
+}
+
+fn run_python_meta(evals: &Path, id: &str) -> Run {
+    // Exactly the expression run.sh used before the port.
+    let script = "import json, sys; m = json.load(open(sys.argv[1])); \
+                  print(m[\"kind\"], m[\"tier\"], m[\"key\"])";
+    let mut command = Command::new("python3");
+    command
+        .arg("-I")
+        .arg("-B")
+        .arg("-c")
+        .arg(script)
+        .arg(evals.join("fixtures").join(id).join("meta.json"));
+    Run::from(command.output().expect("python meta"))
+}
+
+fn run_rust_meta(evals: &Path, id: &str) -> Run {
+    let mut command = Command::new(binary());
+    command
+        .args(["evals", "--evals-dir"])
+        .arg(evals)
+        .args(["meta", id]);
+    Run::from(command.output().expect("rust meta"))
+}
+
+#[test]
+fn meta_matches_the_run_sh_expression() {
+    let evals = evals_dir();
+    for fid in [
+        "F1",
+        "F2",
+        "F3",
+        "F4",
+        "F5",
+        "plan-guard-kept",
+        "plan-root-cause",
+        "review-race",
+    ] {
+        let python = run_python_meta(&evals, fid);
+        let rust = run_rust_meta(&evals, fid);
+        assert_same(&format!("meta {fid}"), &python, &rust);
+        assert_eq!(python.code, 0);
+        let fields: Vec<&str> = rust.stdout.trim().split(' ').collect();
+        assert_eq!(fields.len(), 3, "meta {fid} prints kind tier key");
+        assert!(rust.stdout.ends_with('\n'));
+    }
+    // An unknown fixture fails on both sides, and run.sh's `|| die` catches it.
+    let python = run_python_meta(&evals, "F9");
+    let rust = run_rust_meta(&evals, "F9");
+    assert_eq!(python.code, 1);
+    assert_eq!(rust.code, 2);
+    assert!(python.stdout.is_empty());
+    assert!(rust.stdout.is_empty(), "{}", rust.stdout);
+    assert!(!python.stderr.is_empty() && !rust.stderr.is_empty());
+}
+
+/// Write a manifest, run both implementations with `--append-jsonl`, and return
+/// the pair of runs plus whether each one wrote a metrics row.
+fn run_bad_manifest(temp: &TempDir, tag: &str, manifest: &str) -> (Run, Run, bool, bool) {
+    let evals = evals_dir();
+    let root = temp.join(tag);
+    fs::create_dir_all(&root).expect("bad manifest dir");
+    fs::write(root.join("manifest.json"), manifest).expect("manifest");
+    let python_jsonl = root.join("python.jsonl");
+    let rust_jsonl = root.join("rust.jsonl");
+    let argv = |jsonl: &Path| {
+        vec![
+            "--run".to_string(),
+            root.to_string_lossy().into_owned(),
+            "--append-jsonl".to_string(),
+            "--jsonl".to_string(),
+            jsonl.to_string_lossy().into_owned(),
+        ]
+    };
+    let python = run_python(&argv(&python_jsonl), &evals, &[("COLUMNS", "80")]);
+    let rust = run_rust(&argv(&rust_jsonl), &evals, &[("COLUMNS", "80")]);
+    (python, rust, python_jsonl.exists(), rust_jsonl.exists())
+}
+
+#[test]
+fn malformed_manifests_fail_without_a_row() {
+    let evals = evals_dir();
+    let keys = read_keys(&evals);
+    let temp = TempDir::new("bad-manifest");
+    let evid = temp.join("evid");
+    fs::create_dir_all(&evid).expect("evid");
+    let payloads = passing(&keys);
+    fs::write(
+        evid.join(format!("review-{}.json", keys["F4"])),
+        json!({"structured_output": payloads["F4"], "provenance": {"provenance_mode": "t3-verified"}})
+            .to_string(),
+    )
+    .expect("F4 record");
+    let good = json!({
+        "id": "F4",
+        "kind": "review",
+        "key": keys["F4"],
+        "evid": evid.to_string_lossy(),
+    });
+    let evid_text = evid.to_string_lossy().into_owned();
+    // Every shape CPython rejects with an uncaught AttributeError or TypeError.
+    let cases: Vec<(&str, String)> = vec![
+        ("manifest is a list", "[]".to_string()),
+        ("manifest is a string", "\"text\"".to_string()),
+        ("manifest is a number", "5".to_string()),
+        ("manifest is a bool", "true".to_string()),
+        (
+            "fixtures is an object",
+            r#"{"fixtures": {"a": 1}}"#.to_string(),
+        ),
+        (
+            "fixtures holds strings",
+            r#"{"fixtures": ["F1"]}"#.to_string(),
+        ),
+        ("fixtures is a number", r#"{"fixtures": 1}"#.to_string()),
+        ("fixtures is a string", r#"{"fixtures": "ab"}"#.to_string()),
+        (
+            "evid is a number",
+            r#"{"fixtures": [{"id": "F4", "kind": "review", "key": "k", "evid": 5}]}"#.to_string(),
+        ),
+        (
+            "evid is a bool",
+            r#"{"fixtures": [{"id": "F4", "kind": "review", "key": "k", "evid": true}]}"#
+                .to_string(),
+        ),
+        (
+            "id is unhashable",
+            format!(
+                r#"{{"fixtures": [{{"id": [], "kind": "review", "key": "{}", "evid": "{evid_text}"}}]}}"#,
+                keys["F4"]
+            ),
+        ),
+        (
+            "a good entry then a broken one",
+            format!(r#"{{"fixtures": [{good}, "F1"]}}"#),
+        ),
+    ];
+    for (label, manifest) in cases {
+        let (python, rust, python_row, rust_row) =
+            run_bad_manifest(&temp, &label.replace(' ', "-"), &manifest);
+        assert_eq!(python.code, 1, "{label}: python exit code");
+        assert_eq!(rust.code, 1, "{label}: rust exit code\n{}", rust.stderr);
+        assert_eq!(python.stdout, rust.stdout, "{label}: stdout differs");
+        assert!(!rust.stderr.is_empty(), "{label}: rust needs a stderr note");
+        assert!(!python_row, "{label}: python wrote a row");
+        assert!(!rust_row, "{label}: rust wrote a row");
+    }
+    // A well-formed manifest with no fixtures still scores, on both sides.
+    let (python, rust, python_row, rust_row) =
+        run_bad_manifest(&temp, "no-fixtures", r#"{"fixtures": []}"#);
+    assert_eq!(python.code, rust.code, "empty fixture list: exit code");
+    assert_eq!(python.code, 0);
+    assert_eq!(
+        python.stdout.replace("python.jsonl", "<jsonl>"),
+        rust.stdout.replace("rust.jsonl", "<jsonl>"),
+        "empty fixture list: stdout"
+    );
+    assert_eq!(python.stderr, rust.stderr, "empty fixture list: stderr");
+    assert!(python_row && rust_row);
+}
+
+#[test]
+fn nan_in_a_gate_wrapper_scores_ok() {
+    let evals = evals_dir();
+    let keys = read_keys(&evals);
+    let temp = TempDir::new("nan-record");
+    let payload = passing(&keys)["F4"].clone();
+    let record = temp.join("F4.json");
+    // json.dumps(NaN) writes a bare NaN, which Python's json.loads accepts.
+    fs::write(
+        &record,
+        format!(
+            r#"{{"structured_output": {}, "total_cost_usd": NaN, "duration_ms": 12}}"#,
+            payload
+        ),
+    )
+    .expect("nan record");
+    let argv = vec![
+        "--fixture".to_string(),
+        "F4".to_string(),
+        "--record".to_string(),
+        record.to_string_lossy().into_owned(),
+    ];
+    let python = run_python(&argv, &evals, &[("COLUMNS", "80")]);
+    let rust = run_rust(&argv, &evals, &[("COLUMNS", "80")]);
+    assert_same("NaN in the gate wrapper", &python, &rust);
+    assert_eq!(python.code, 0, "{}", python.stdout);
+    assert_eq!(python.stdout.trim(), "F4 ok");
+}
+
+/// Write a run under `m6`, append its metrics row on both sides and compare.
+///
+/// `dotted` passes `--run <dir>/.`, which pathlib still names `m6`.
+fn compare_appended_row(label: &str, manifest: &Value, dotted: bool, temp: &TempDir) {
+    let evals = evals_dir();
+    let root = temp.join(&label.replace(' ', "-"));
+    let run = root.join("m6");
+    fs::create_dir_all(&run).expect("run dir");
+    fs::write(run.join("manifest.json"), manifest.to_string()).expect("manifest");
+    let mut run_arg = run.to_string_lossy().into_owned();
+    if dotted {
+        run_arg.push_str("/.");
+    }
+    let python_state = root.join("python-state");
+    let rust_state = root.join("rust-state");
+    let python_state_text = python_state.to_string_lossy().into_owned();
+    let rust_state_text = rust_state.to_string_lossy().into_owned();
+    let argv: Vec<String> = vec!["--run".to_string(), run_arg, "--append-jsonl".to_string()];
+    let python = run_python(
+        &argv,
+        &evals,
+        &[("COLUMNS", "80"), ("XDG_STATE_HOME", &python_state_text)],
+    );
+    let rust = run_rust(
+        &argv,
+        &evals,
+        &[("COLUMNS", "80"), ("XDG_STATE_HOME", &rust_state_text)],
+    );
+    assert_eq!(
+        python.stdout.replace(&python_state_text, "<state>"),
+        rust.stdout.replace(&rust_state_text, "<state>"),
+        "{label}: stdout"
+    );
+    assert_eq!(python.code, rust.code, "{label}: exit code");
+    assert_eq!(python.stderr, rust.stderr, "{label}: stderr");
+    let python_row = fs::read_to_string(python_state.join("review-metrics/evals.jsonl"))
+        .unwrap_or_else(|_| panic!("{label}: python row"));
+    let rust_row = fs::read_to_string(rust_state.join("review-metrics/evals.jsonl"))
+        .unwrap_or_else(|_| panic!("{label}: rust row"));
+    assert_eq!(python_row, rust_row, "{label}: metrics row");
+}
+
+#[test]
+fn run_variant_keeps_its_json_type() {
+    let evals = evals_dir();
+    let keys = read_keys(&evals);
+    let payloads = passing(&keys);
+    let temp = TempDir::new("variant-type");
+    let run = build_run(&temp.path, &payloads, &evals);
+    let base: Value =
+        serde_json::from_str(&fs::read_to_string(run.join("manifest.json")).expect("manifest"))
+            .expect("manifest json");
+    for (label, variant) in [
+        ("number variant", json!(5)),
+        ("float variant", json!(1.5)),
+        ("string variant", json!("text")),
+        ("bool variant", json!(true)),
+        ("zero takes the run name", json!(0)),
+        ("null takes the run name", Value::Null),
+    ] {
+        let mut manifest = base.clone();
+        manifest["variant"] = variant;
+        compare_appended_row(label, &manifest, false, &temp);
+    }
+    let mut manifest = base.clone();
+    manifest.as_object_mut().expect("object").remove("variant");
+    compare_appended_row("dotted run name", &manifest, true, &temp);
+}
+
+#[test]
+fn build_fixtures_walks_symlinks_like_python() {
+    let evals = evals_dir();
+    let temp = TempDir::new("build-symlinks");
+    let python_dir = temp.join("python");
+    let rust_dir = temp.join("rust");
+    copy_tree(&evals, &python_dir);
+    copy_tree(&evals, &rust_dir);
+    for root in [&python_dir, &rust_dir] {
+        let src = root.join("fixtures/F1/src");
+        std::os::unix::fs::symlink("stats.py", src.join("linked.py")).expect("file symlink");
+        std::os::unix::fs::symlink("../nowhere", src.join("broken.py")).expect("broken symlink");
+        std::os::unix::fs::symlink("../../F2/src", src.join("linkeddir")).expect("dir symlink");
+        std::os::unix::fs::symlink(".", src.join("selfdir")).expect("self symlink");
+        std::os::unix::fs::symlink("../facts.md", root.join("fixtures/F1/pre/linked-facts.md"))
+            .expect("pre symlink");
+    }
+    let python = run_python_build(&python_dir, &[], &[("COLUMNS", "80")]);
+    let rust = run_rust_build(&rust_dir, &[], &[("COLUMNS", "80")]);
+    assert_same("build-fixtures with symlinks", &python, &rust);
+    assert_eq!(python.code, 0, "{}", python.stderr);
+    assert_eq!(
+        snapshot_regular_files(&python_dir),
+        snapshot_regular_files(&rust_dir),
+        "written trees differ"
+    );
+    let diff = fs::read_to_string(rust_dir.join("fixtures/F1/fixture.diff")).expect("diff");
+    assert!(
+        diff.contains("b/linked.py"),
+        "a symlink to a file is a file"
+    );
+    assert!(!diff.contains("broken.py"), "a broken symlink is skipped");
+    assert!(
+        !diff.contains("linkeddir/") && !diff.contains("selfdir"),
+        "a symlinked directory is never descended into"
+    );
+    let check = run_rust_build(&rust_dir, &["--check".to_string()], &[("COLUMNS", "80")]);
+    assert_same(
+        "regenerated symlink tree --check",
+        &run_python_build(&python_dir, &["--check".to_string()], &[("COLUMNS", "80")]),
+        &check,
+    );
+    assert_eq!(check.code, 0);
+}
+
+/// Regular files only: symlinks are never followed, so a broken one cannot fail.
+fn snapshot_regular_files(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        for entry in fs::read_dir(&directory).expect("read dir") {
+            let entry = entry.expect("entry");
+            let path = entry.path();
+            if entry.file_name() == "__pycache__" {
+                continue;
+            }
+            let metadata = fs::symlink_metadata(&path).expect("metadata");
+            if metadata.is_dir() {
+                stack.push(path);
+            } else if metadata.is_file() {
+                let relative = path
+                    .strip_prefix(root)
+                    .expect("relative")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(relative, fs::read(&path).expect("read file"));
+            }
+        }
+    }
+    out
 }

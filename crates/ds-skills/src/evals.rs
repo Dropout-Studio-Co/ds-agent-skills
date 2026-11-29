@@ -18,9 +18,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write as IoWrite};
+use std::io::{self, IsTerminal, Write as IoWrite};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
@@ -65,7 +65,7 @@ pub fn evals_score(evals_dir: &Path, argv: &[String]) -> i32 {
     let args = match parse_score_args(argv) {
         Ok(args) => args,
         Err(message) => {
-            eprintln!("{}", usage_text());
+            eprintln!("{}", usage_text(usage_width()));
             eprintln!("score.py: error: {message}");
             return 2;
         }
@@ -138,7 +138,7 @@ pub fn evals_build_fixtures(evals_dir: &Path, check: bool) -> i32 {
                 match fs::read_to_string(&path) {
                     Ok(text) => Some(universal_newlines(text)),
                     Err(error) => {
-                        eprintln!("build_fixtures: {}: {error}", path.display());
+                        eprintln!("build_fixtures: {}: {}", path.display(), os_text(&error));
                         return 1;
                     }
                 }
@@ -164,11 +164,11 @@ pub fn evals_build_fixtures(evals_dir: &Path, check: bool) -> i32 {
         if let Some(parent) = path.parent()
             && let Err(error) = fs::create_dir_all(parent)
         {
-            eprintln!("build_fixtures: {}: {error}", parent.display());
+            eprintln!("build_fixtures: {}: {}", parent.display(), os_text(&error));
             return 1;
         }
         if let Err(error) = fs::write(&path, text) {
-            eprintln!("build_fixtures: {}: {error}", path.display());
+            eprintln!("build_fixtures: {}: {}", path.display(), os_text(&error));
             return 1;
         }
     }
@@ -390,20 +390,52 @@ fn parse_score_args(argv: &[String]) -> Result<ScoreArgs, String> {
     Ok(args)
 }
 
+/// The wrap width argparse's `HelpFormatter` derives:
+/// `shutil.get_terminal_size().columns - 2`.
+///
+/// `COLUMNS` wins when it is set to a positive number, then the width of the
+/// terminal on stdout, then the 80-column fallback.
+fn usage_width() -> usize {
+    let columns = env::var("COLUMNS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .or_else(terminal_columns)
+        .unwrap_or(80);
+    columns.saturating_sub(2)
+}
+
+/// `os.get_terminal_size()`: only a real terminal behind stdout has a width.
+fn terminal_columns() -> Option<usize> {
+    if !io::stdout().is_terminal() {
+        return None;
+    }
+    // `os.get_terminal_size` reads the terminal attached to stdout; `stty`
+    // reads the one on its stdin, so hand it that same terminal.
+    let tty = fs::File::open("/dev/tty").ok()?;
+    let output = Command::new("stty")
+        .arg("size")
+        .stdin(Stdio::from(tty))
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.split_whitespace().nth(1)?.parse::<usize>().ok()
+}
+
 /// The wrapped `usage:` block argparse prints before an error.
 ///
-/// argparse wraps at `width - 2`, treats each bracketed option as one unit and
-/// indents continuation lines by `len("usage: ") + len(prog) + 1`.
-fn usage_text() -> String {
-    let width = env::var("COLUMNS")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(80)
-        .saturating_sub(2)
-        .max(11);
-    let indent = 7 + "score.py".len() + 1;
-    let mut parts: Vec<String> = vec!["score.py".to_string()];
+/// Mirrors `argparse.HelpFormatter._format_usage`: the one-line form is used
+/// while it fits, otherwise parts wrap against `width`, the program keeps the
+/// first line while `len("usage: ") + len(prog)` fits in 75% of the width, and
+/// continuation lines are indented by `len("usage: ") + len(prog) + 1`.
+fn usage_text(width: usize) -> String {
+    let prefix = "usage: ";
+    let prog = "score.py";
+    let mut parts: Vec<String> = Vec::new();
     for (option, value) in USAGE_OPTIONS {
         if value.is_empty() {
             parts.push(format!("[{option}]"));
@@ -411,34 +443,49 @@ fn usage_text() -> String {
             parts.push(format!("[{option} {value}]"));
         }
     }
+    let one_line = format!("{prog} {}", parts.join(" "));
+    if prefix.len() + one_line.len() <= width {
+        return format!("{prefix}{one_line}");
+    }
+    let short_prog = (prefix.len() + prog.len()) as f64 <= 0.75 * width as f64;
+    let indent = if short_prog {
+        " ".repeat(prefix.len() + prog.len() + 1)
+    } else {
+        " ".repeat(prefix.len())
+    };
+    let mut pool: Vec<&str> = Vec::new();
+    if short_prog {
+        pool.push(prog);
+    }
+    pool.extend(parts.iter().map(String::as_str));
     let mut lines: Vec<String> = Vec::new();
-    let mut line: Vec<&str> = Vec::new();
-    let mut length = indent - 1;
-    for part in &parts {
-        if length + 1 + part.len() > width && !line.is_empty() {
-            lines.push(line.join(" "));
-            line.clear();
-            length = indent - 1;
+    let mut current: Vec<&str> = Vec::new();
+    let mut length = if short_prog {
+        prefix.len() - 1
+    } else {
+        indent.len() - 1
+    };
+    for part in pool {
+        if !current.is_empty() && length + 1 + part.len() > width {
+            lines.push(current.join(" "));
+            current.clear();
+            length = indent.len() - 1;
         }
-        line.push(part);
+        current.push(part);
         length += 1 + part.len();
     }
-    if !line.is_empty() {
-        lines.push(line.join(" "));
+    if !current.is_empty() {
+        lines.push(current.join(" "));
     }
-    let padding = " ".repeat(indent);
-    lines
-        .into_iter()
-        .enumerate()
-        .map(|(index, line)| {
-            if index == 0 {
-                format!("usage: {line}")
-            } else {
-                format!("{padding}{line}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut rendered: Vec<String> = Vec::new();
+    if short_prog {
+        rendered.push(format!("{prefix}{}", lines[0]));
+        rendered.extend(lines[1..].iter().map(|line| format!("{indent}{line}")));
+    } else {
+        rendered.push(format!("{prefix}{prog}"));
+        rendered.extend(lines.iter().map(|line| format!("{indent}{line}")));
+    }
+    rendered.join("\n")
 }
 
 // ---------------------------------------------------------------------------
@@ -517,17 +564,68 @@ fn score_run(
     };
     let mut results: Vec<ResultRow> = Vec::new();
     let mut false_importants = 0u64;
+    // `manifest.get("fixtures")`: only an object has `.get`.
+    if !manifest.is_object() {
+        eprintln!(
+            "score.py: {} is not a prepared run: the manifest is {}",
+            args.run,
+            py_type(&manifest)
+        );
+        return 1;
+    }
+    // `manifest.get("fixtures") or []`: anything truthy that is not a list makes
+    // CPython raise while iterating, so a run that would crash must not score.
     let entries: &[Value] = match manifest.get("fixtures") {
+        None => &[],
+        Some(value) if !truthy(Some(value)) => &[],
         Some(Value::Array(items)) => items,
-        _ => &[],
+        Some(value) => {
+            eprintln!(
+                "score.py: {} is not a prepared run: fixtures is {}",
+                args.run,
+                py_type(value)
+            );
+            return 1;
+        }
     };
     for entry in entries {
+        let Some(entry) = entry.as_object() else {
+            eprintln!(
+                "score.py: {} is not a prepared run: a fixtures entry is {}",
+                args.run,
+                py_type(entry)
+            );
+            return 1;
+        };
+        // `Path(entry.get("evid") or "")`: only a string is a path, and a falsy
+        // value falls back to the empty string.
+        let evid = match entry.get("evid") {
+            None => "",
+            Some(value) if !truthy(Some(value)) => "",
+            Some(Value::String(text)) => text.as_str(),
+            Some(value) => {
+                eprintln!(
+                    "score.py: {} is not a prepared run: evid is {}",
+                    args.run,
+                    py_type(value)
+                );
+                return 1;
+            }
+        };
         let id = entry.get("id").cloned().unwrap_or(Value::Null);
         let kind = entry.get("kind").cloned().unwrap_or(Value::Null);
         let key = entry.get("key").cloned().unwrap_or(Value::Null);
-        let evid = entry.get("evid").and_then(Value::as_str).unwrap_or("");
         let name = format!("{}-{}.json", py_str(&kind), py_str(&key));
         let record = Path::new(evid).join(&name);
+        // A list or object id is unhashable, so CPython never reaches scoring.
+        if record.is_file() && matches!(id, Value::Array(_) | Value::Object(_)) {
+            eprintln!(
+                "score.py: {} is not a prepared run: id {} is unhashable",
+                args.run,
+                py_repr(&id)
+            );
+            return 1;
+        }
         let (status, notes, false_count) = if record.is_file() {
             match evaluate(&id, &record, evals, skill, rubric, keys) {
                 Ok(result) => result,
@@ -550,12 +648,14 @@ fn score_run(
     let passed = results.iter().filter(|row| row.status == "ok").count();
     let invalid = results.iter().filter(|row| row.status == "invalid").count();
     let missing = results.iter().filter(|row| row.status == "missing").count();
+    // `args.variant or manifest.get("variant") or Path(args.run).name`: the
+    // manifest's JSON type survives into the row and the summary.
     let variant = if !args.variant.is_empty() {
-        args.variant.clone()
+        Value::String(args.variant.clone())
     } else {
         match manifest.get("variant") {
-            Some(value) if truthy(Some(value)) => py_str(value),
-            _ => path_name(&args.run),
+            Some(value) if truthy(Some(value)) => value.clone(),
+            _ => Value::String(path_name(&args.run)),
         }
     };
     let score = if results.is_empty() {
@@ -580,7 +680,7 @@ fn score_run(
         "false_important".into(),
         Value::Number(Number::from(false_importants)),
     );
-    row.insert("variant".into(), Value::String(variant.clone()));
+    row.insert("variant".into(), variant.clone());
     row.insert("score".into(), Value::Number(score.clone()));
     let misses: Vec<Value> = results
         .iter()
@@ -603,7 +703,7 @@ fn score_run(
         .collect();
     row.insert("misses".into(), Value::Array(misses));
     let mut summary = Map::new();
-    summary.insert("variant".into(), Value::String(variant));
+    summary.insert("variant".into(), variant);
     summary.insert(
         "fixtures".into(),
         Value::Number(Number::from(results.len() as u64)),
@@ -651,8 +751,9 @@ fn score_run(
     }
     if let Err(error) = append_row(&target, &Value::Object(row)) {
         eprintln!(
-            "score.py: cannot append to {}: {error}",
-            pathlib_str(&target.to_string_lossy())
+            "score.py: cannot append to {}: {}",
+            pathlib_str(&target.to_string_lossy()),
+            os_text(&error)
         );
         return 1;
     }
@@ -1066,7 +1167,7 @@ fn read_record(path: &Path, limit: u64) -> (Option<Value>, String) {
         Err(error) => {
             return (
                 None,
-                format!("record {name} not readable: {}", os_strerror(&error)),
+                format!("record {name} not readable: {}", os_text(&error)),
             );
         }
     }
@@ -1207,12 +1308,14 @@ fn state_dir() -> Result<PathBuf, String> {
 }
 
 fn read_json(path: &Path) -> Result<Value, String> {
-    let text = fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let text = fs::read_to_string(path)
+        .map_err(|error| format!("{}: {}", path.display(), os_text(&error)))?;
     pyjson::loads(&text).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 fn read_keys(path: &Path) -> Result<HashMap<String, String>, String> {
-    let text = fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let text = fs::read_to_string(path)
+        .map_err(|error| format!("{}: {}", path.display(), os_text(&error)))?;
     let mut keys = HashMap::new();
     for line in text.split('\n') {
         if line.trim().is_empty() {
@@ -1229,28 +1332,26 @@ fn read_keys(path: &Path) -> Result<HashMap<String, String>, String> {
     Ok(keys)
 }
 
-fn os_strerror(error: &io::Error) -> String {
-    match error.kind() {
-        io::ErrorKind::NotFound => "No such file or directory".to_string(),
-        io::ErrorKind::PermissionDenied => "Permission denied".to_string(),
-        io::ErrorKind::IsADirectory => "Is a directory".to_string(),
-        io::ErrorKind::NotADirectory => "Not a directory".to_string(),
-        _ => error.to_string(),
+/// An `OSError`-style message text: the libc message without Rust's
+/// ` (os error N)` suffix, which `strerror` never carries in Python.
+fn os_text(error: &io::Error) -> String {
+    let text = error.to_string();
+    let Some(head) = text.strip_suffix(')') else {
+        return text;
+    };
+    match head.rfind(" (os error ") {
+        Some(index) if head[index + 11..].chars().all(|c| c.is_ascii_digit()) => {
+            head[..index].to_string()
+        }
+        _ => text,
     }
 }
 
 fn py_os_error(error: &io::Error, path: &Path) -> String {
-    let (errno, text) = match error.kind() {
-        io::ErrorKind::NotFound => (2, "No such file or directory"),
-        io::ErrorKind::PermissionDenied => (13, "Permission denied"),
-        io::ErrorKind::IsADirectory => (21, "Is a directory"),
-        io::ErrorKind::NotADirectory => (20, "Not a directory"),
-        _ => (0, ""),
-    };
-    if errno == 0 {
-        return format!("{}: '{}'", error, path.display());
+    match error.raw_os_error() {
+        Some(errno) => format!("[Errno {errno}] {}: '{}'", os_text(error), path.display()),
+        None => format!("{}: '{}'", os_text(error), path.display()),
     }
-    format!("[Errno {errno}] {text}: '{}'", path.display())
 }
 
 // ---------------------------------------------------------------------------
@@ -1286,6 +1387,25 @@ fn py_repr(value: &Value) -> String {
                 .join(", ")
         ),
         other => py_str(other),
+    }
+}
+
+/// `type(value).__name__` for a decoded JSON value.
+fn py_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "NoneType",
+        Value::Bool(_) => "bool",
+        Value::Number(number) => {
+            let text = number.to_string();
+            if text.contains(['.', 'e', 'E']) {
+                "float"
+            } else {
+                "int"
+            }
+        }
+        Value::String(_) => "str",
+        Value::Array(_) => "list",
+        Value::Object(_) => "dict",
     }
 }
 
@@ -1348,13 +1468,13 @@ fn pathlib_str(text: &str) -> String {
     }
 }
 
-/// `Path(text).name`: the last path component, without normalising `..`.
+/// `pathlib.PurePath(text).name`: the last part after dropping empty and `.`
+/// parts, so `m6/.` names `m6` and `.` names nothing.
 fn path_name(text: &str) -> String {
-    let stripped = text.trim_end_matches('/');
-    if stripped.is_empty() {
-        return String::new();
-    }
-    stripped.rsplit('/').next().unwrap_or_default().to_string()
+    text.split('/')
+        .rfind(|part| !part.is_empty() && *part != ".")
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// Python's `round(x, 3)` for a value in `[0, 1]`, ties to even.
@@ -1440,81 +1560,92 @@ fn civil_date(days: i64) -> String {
 // Path resolution (Python's os.path.realpath, non-strict)
 // ---------------------------------------------------------------------------
 
+/// One item on `realpath`'s work stack: an unresolved path part, or the marker
+/// that records a symlink's fully resolved target once its parts are consumed.
+enum Step {
+    Part(String),
+    Resolved,
+}
+
+/// `os.path.realpath(path)`, non-strict, Unix only.
+///
+/// Ports CPython's `posixpath.realpath` (3.13+): parts resolve one at a time, a
+/// missing part is kept and the parts after it still resolve, a symlink restarts
+/// resolution with its target, and a symlink cycle reuses what is already known
+/// instead of failing. Non-strict mode never raises, so `run.sh` can rely on it
+/// to canonicalise an out-dir before checking it.
 fn realpath(path: &str) -> Result<PathBuf, String> {
-    let start = if Path::new(path).is_absolute() {
-        PathBuf::from(path)
+    let mut resolved = if path.starts_with('/') {
+        "/".to_string()
     } else {
-        match env::current_dir() {
-            Ok(cwd) => cwd.join(path),
-            Err(error) => return Err(format!("cannot read the working directory: {error}")),
-        }
+        let cwd = env::current_dir()
+            .map_err(|error| format!("cannot read the working directory: {}", os_text(&error)))?;
+        cwd.to_string_lossy().into_owned()
     };
-    if !start.has_root() {
-        return Err(format!("cannot resolve {path:?}"));
+    let mut pending: Vec<Step> = Vec::new();
+    for part in path.split('/').rev() {
+        pending.push(Step::Part(part.to_string()));
     }
-    let mut pending: Vec<String> = Vec::new();
-    for component in start.components() {
-        match component {
-            Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
-            Component::ParentDir => pending.push("..".to_string()),
-            Component::Normal(name) => pending.push(name.to_string_lossy().into_owned()),
-        }
-    }
-    let mut resolved = PathBuf::from("/");
-    let mut lexical = false;
-    let mut links = 0;
-    let mut index = 0;
-    while index < pending.len() {
-        let name = pending[index].clone();
-        index += 1;
-        match name.as_str() {
-            "" | "." => {}
-            ".." => {
-                resolved.pop();
-            }
-            other => {
-                if lexical {
-                    resolved.push(other);
-                    continue;
+    let mut remaining = pending.len();
+    let mut seen: HashMap<String, Option<String>> = HashMap::new();
+    while remaining > 0 {
+        let part = match pending.pop() {
+            Some(Step::Part(part)) => part,
+            Some(Step::Resolved) => {
+                // The link path sits directly under the marker.
+                if let Some(Step::Part(link)) = pending.pop() {
+                    seen.insert(link, Some(resolved.clone()));
                 }
-                let candidate = resolved.join(other);
-                match fs::symlink_metadata(&candidate) {
-                    Ok(metadata) if metadata.file_type().is_symlink() => {
-                        links += 1;
-                        if links > 40 {
-                            return Err(format!("symlink loop from {}", candidate.display()));
-                        }
-                        let target = fs::read_link(&candidate)
-                            .map_err(|error| format!("{}: {error}", candidate.display()))?;
-                        if target.is_absolute() {
-                            resolved = PathBuf::from("/");
-                        }
-                        let mut parts: Vec<String> = Vec::new();
-                        for component in target.components() {
-                            match component {
-                                Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
-                                Component::ParentDir => parts.push("..".to_string()),
-                                Component::Normal(name) => {
-                                    parts.push(name.to_string_lossy().into_owned())
-                                }
-                            }
-                        }
-                        parts.extend(pending.drain(index..));
-                        pending = parts;
-                        index = 0;
-                    }
-                    Ok(metadata) if metadata.is_dir() => resolved.push(other),
-                    _ => {
-                        // Missing or not a directory: stop resolving and finish
-                        // lexically, exactly like `os.path.realpath` does.
-                        lexical = true;
-                        resolved.push(other);
-                    }
-                }
+                continue;
             }
+            None => break,
+        };
+        remaining -= 1;
+        if part.is_empty() || part == "." {
+            continue;
         }
+        if part == ".." {
+            resolved = match resolved.rfind('/') {
+                Some(index) if index > 0 => resolved[..index].to_string(),
+                _ => "/".to_string(),
+            };
+            continue;
+        }
+        let candidate = if resolved == "/" {
+            format!("/{part}")
+        } else {
+            format!("{resolved}/{part}")
+        };
+        let is_link = fs::symlink_metadata(&candidate)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false);
+        if !is_link {
+            resolved = candidate;
+            continue;
+        }
+        if let Some(cached) = seen.get(&candidate) {
+            // A cycle that is still unresolved stops at the link itself.
+            resolved = cached.clone().unwrap_or_else(|| candidate.clone());
+            continue;
+        }
+        let Ok(target) = fs::read_link(&candidate) else {
+            resolved = candidate;
+            continue;
+        };
+        let target = target.to_string_lossy().into_owned();
+        if target.starts_with('/') {
+            resolved = "/".to_string();
+        }
+        seen.insert(candidate.clone(), None);
+        pending.push(Step::Part(candidate));
+        pending.push(Step::Resolved);
+        let parts: Vec<&str> = target.split('/').collect();
+        for part in parts.iter().rev() {
+            pending.push(Step::Part((*part).to_string()));
+        }
+        remaining += parts.len();
     }
-    Ok(resolved)
+    Ok(PathBuf::from(resolved))
 }
 
 // ---------------------------------------------------------------------------
@@ -1523,15 +1654,17 @@ fn realpath(path: &str) -> Result<PathBuf, String> {
 
 fn generated(evals: &Path) -> Result<(BTreeMap<String, String>, usize), String> {
     let fixtures = evals.join("fixtures");
-    let entries =
-        fs::read_dir(&fixtures).map_err(|error| format!("{}: {error}", fixtures.display()))?;
+    let entries = fs::read_dir(&fixtures)
+        .map_err(|error| format!("{}: {}", fixtures.display(), os_text(&error)))?;
     let mut ids: Vec<String> = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|error| format!("{}: {error}", fixtures.display()))?;
-        let file_type = entry
-            .file_type()
-            .map_err(|error| format!("{}: {error}", entry.path().display()))?;
-        if file_type.is_dir() {
+        let entry =
+            entry.map_err(|error| format!("{}: {}", fixtures.display(), os_text(&error)))?;
+        // `Path.is_dir()` follows symlinks, so a linked fixture counts.
+        let is_dir = fs::metadata(entry.path())
+            .map(|metadata| metadata.is_dir())
+            .unwrap_or(false);
+        if is_dir {
             ids.push(entry.file_name().to_string_lossy().into_owned());
         }
     }
@@ -1547,8 +1680,9 @@ fn generated(evals: &Path) -> Result<(BTreeMap<String, String>, usize), String> 
             .and_then(Value::as_str)
             .ok_or_else(|| format!("fixtures/{id}/fixture.json has no kind"))?;
         let key = if kind == "plan" {
-            let body = fs::read_to_string(root.join("facts.md"))
-                .map_err(|error| format!("{}: {error}", root.join("facts.md").display()))?;
+            let body = fs::read_to_string(root.join("facts.md")).map_err(|error| {
+                format!("{}: {}", root.join("facts.md").display(), os_text(&error))
+            })?;
             let body = universal_newlines(body);
             let key = sha256_hex(body.as_bytes());
             out.insert(
@@ -1586,7 +1720,7 @@ fn generated(evals: &Path) -> Result<(BTreeMap<String, String>, usize), String> 
         if !snapshot.contains_key(name) {
             let path = evals.join(name);
             let text = fs::read_to_string(&path)
-                .map_err(|error| format!("{}: {error}", path.display()))?;
+                .map_err(|error| format!("{}: {}", path.display(), os_text(&error)))?;
             snapshot.insert(name.to_string(), text);
         }
     }
@@ -1604,17 +1738,22 @@ fn universal_newlines(text: String) -> String {
 }
 
 /// Every text file under `root` as `{path relative to base: text}`.
+///
+/// Follows `Path.rglob` plus `is_file()`: a symlink to a file counts as a file,
+/// a broken symlink and every other non-regular file are skipped, and a symlink
+/// to a directory is never descended into (`rglob` walks real directories only).
 fn tree_files(root: &Path, base: &Path) -> Result<BTreeMap<String, String>, String> {
     let mut out = BTreeMap::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(directory) = stack.pop() {
         let entries = match fs::read_dir(&directory) {
             Ok(entries) => entries,
-            Err(error) => return Err(format!("{}: {error}", directory.display())),
+            Err(error) => return Err(format!("{}: {}", directory.display(), os_text(&error))),
         };
         let mut names: Vec<PathBuf> = Vec::new();
         for entry in entries {
-            let entry = entry.map_err(|error| format!("{}: {error}", directory.display()))?;
+            let entry =
+                entry.map_err(|error| format!("{}: {}", directory.display(), os_text(&error)))?;
             names.push(entry.path());
         }
         names.sort();
@@ -1625,14 +1764,20 @@ fn tree_files(root: &Path, base: &Path) -> Result<BTreeMap<String, String>, Stri
             if name == "__pycache__" {
                 continue;
             }
-            let metadata =
-                fs::metadata(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-            if metadata.is_dir() {
+            let link = fs::symlink_metadata(&path)
+                .map_err(|error| format!("{}: {}", path.display(), os_text(&error)))?;
+            if link.is_dir() {
                 stack.push(path);
                 continue;
             }
-            if !metadata.is_file() {
-                continue;
+            if !link.is_file() {
+                // A symlink only counts when it resolves to a regular file.
+                let follows = fs::metadata(&path)
+                    .map(|metadata| metadata.is_file())
+                    .unwrap_or(false);
+                if !follows {
+                    continue;
+                }
             }
             let relative = path
                 .strip_prefix(base)
@@ -1640,7 +1785,7 @@ fn tree_files(root: &Path, base: &Path) -> Result<BTreeMap<String, String>, Stri
                 .to_string_lossy()
                 .replace('\\', "/");
             let text = fs::read_to_string(&path)
-                .map_err(|error| format!("{}: {error}", path.display()))?;
+                .map_err(|error| format!("{}: {}", path.display(), os_text(&error)))?;
             out.insert(relative, universal_newlines(text));
         }
     }
@@ -2262,8 +2407,16 @@ mod tests {
     #[test]
     fn usage_wrap_matches_argparse_layout() {
         assert_eq!(
-            usage_text(),
+            usage_text(78),
             "usage: score.py [--fixture FIXTURE] [--record RECORD] [--run RUN]\n                [--variant VARIANT] [--jsonl JSONL] [--append-jsonl]\n                [--allow-partial] [--help]"
         );
+        assert_eq!(
+            usage_text(38),
+            "usage: score.py [--fixture FIXTURE]\n                [--record RECORD]\n                [--run RUN]\n                [--variant VARIANT]\n                [--jsonl JSONL]\n                [--append-jsonl]\n                [--allow-partial]\n                [--help]"
+        );
+        assert_eq!(usage_text(28).lines().count(), 9);
+        if env::var_os("COLUMNS").is_none() {
+            assert_eq!(usage_width(), 78);
+        }
     }
 }
