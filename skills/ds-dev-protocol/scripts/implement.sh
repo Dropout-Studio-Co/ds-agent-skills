@@ -42,6 +42,7 @@ printf '%s' "$step" | grep -Eq '^[A-Za-z0-9._-]+$' || die "bad step name: $step"
 case ${IMPL_DEADLINE:-3600} in ''|*[!0-9]*|0) die "IMPL_DEADLINE must be whole seconds above 0" ;; esac; DEADLINE=${IMPL_DEADLINE:-3600}
 # TMO is the timeout handed to each model call; T0 starts the round clock the resume's remaining budget is measured from.
 TMO=$DEADLINE; T0=$SECONDS
+command -v timeout >/dev/null 2>&1 || die "timeout(1) is not on PATH; it bounds every model call (macOS: brew install coreutils, then link gtimeout as timeout)"
 WT=$(git rev-parse --show-toplevel 2>/dev/null) || die "not inside a git worktree"; WT=$(cd "$WT" && pwd -P)
 [ "$(pwd -P)" = "$WT" ] || die "run from the worktree root: $WT"
 GD=$(git rev-parse --path-format=absolute --git-dir) && GC=$(git rev-parse --path-format=absolute --git-common-dir) || die "cannot read git dirs"

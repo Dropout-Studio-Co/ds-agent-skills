@@ -10,7 +10,7 @@ chk() { local d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d";
 export T HOME=$T/home; EVR=$HOME/.local/state/dev-evidence; E=$EVR/task
 PLANEFF=$(rt effort plan medium); PA0=neon-a; PMODEL=$PM
 export DEF_PROVIDER="$IP" DEF_ID="$ID" DEF_VARIANT="$IE" PM PR PA0 PDK PLANEFF
-mkdir -p "$E" "$T/bin" "$T/oc" "$T/sys"; ln -s "$(command -v python3)" "$T/sys/python3"
+mkdir -p "$E" "$T/bin" "$T/oc" "$T/sys"; ln -s "$(command -v python3)" "$T/sys/python3"; TO=$(command -v timeout) || { echo "implement-smoke: timeout(1) not on PATH" >&2; exit 1; }; case $TO in /usr/bin/timeout|/bin/timeout) ;; *) ln -s "$TO" "$T/sys/timeout" ;; esac
 cat > "$T/oc/opencode" <<'FAKE'
 #!/bin/bash
 printf 'opencode %s | cfg=%s free=%s cc=%s xdg=%s state=%s tmp=%s pwd=%s\n' "$*" "${OPENCODE_CONFIG_DIR:-}" "${OPENCODE_DISABLE_FREE_MODELS:-}" "${OPENCODE_DISABLE_CLAUDE_CODE:-}" "${XDG_CACHE_HOME:-}" "${XDG_STATE_HOME:-}" "${TMPDIR:-}" "$PWD" >> "$T/calls.log"
@@ -42,10 +42,10 @@ esac
 [ -z "${FAKE_TOOLQUOTE:-}" ] || printf '{"type": "tool", "sessionID": "%s", "part": {"output": "%s"}}\n' "$id" "$LEAK"
 printf '{"type": "step_finish", "sessionID": "%s", "part": {"cost": %s}}\n' "$id" "$c"
 FAKE
-cat > "$T/bin/lsof" <<'FAKE'
+REAL_LSOF=$(command -v lsof) || { echo "implement-smoke: lsof not on PATH" >&2; exit 1; }; export REAL_LSOF; cat > "$T/bin/lsof" <<'FAKE'
 #!/bin/bash
 # Claim one process that can never be signalled (above the PID ceiling, not ours), so the reaper must fail closed.
-[ -e "$T/taint" ] && printf 'p999999\nn%s\n' "$W"; exec /usr/sbin/lsof "$@"
+[ -e "$T/taint" ] && printf 'p999999\nn%s\n' "$W"; exec "$REAL_LSOF" "$@"
 FAKE
 chmod +x "$T/bin"/* "$T/oc"/*
 export W=$T/wt; R=$T/repo; git init -q -b main "$R"; mkdir -p "$R/src" "$R/tests"
