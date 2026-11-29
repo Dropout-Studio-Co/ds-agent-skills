@@ -4,13 +4,13 @@ set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P); IM=$ROOT/scripts/implement.sh
 T=$(mktemp -d "${TMPDIR:-/tmp}/impl-smoke.XXXXXX"); T=$(cd "$T" && pwd -P); FAILED=0 OUTSIDE=0
 trap '[ "$OUTSIDE" = 0 ] || kill "$OUTSIDE" 2>/dev/null; rm -rf "$T"' EXIT
-ok() { printf 'ok   impl: %s\n' "$1"; }; bad() { printf 'FAIL impl: %s\n' "$1"; FAILED=1; }
+ok() { printf 'ok   impl: %s\n' "$1"; }; bad() { printf 'FAIL impl: %s\n' "$1"; FAILED=1; [ -z "${CI:-}" ] || [ ! -f "$T/out" ] || sed 's/^/  | /' "$T/out" | tail -n 20; }
 chk() { local d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
+. "$(dirname "$0")/ds-skills-env.sh"; rt() { ds_skills routing --skill-dir "$ROOT" "$@"; }; IFS=$'\t' read -r IR IP IMDL ID IE IPIN IDK ICM <<< "$(rt impl-tsv)"; IFS=$'\t' read -r PN PR PM PO PDK <<< "$(rt gate-tsv plan)"
 export T HOME=$T/home; EVR=$HOME/.local/state/dev-evidence; E=$EVR/task
-IFS=$'\t' read -r IR IP IMDL ID IE IPIN IDK ICM <<< "$(python3 -I "$ROOT/scripts/routing_lib.py" impl-tsv)"; IFS=$'\t' read -r PN PR PM PO PDK <<< "$(python3 -I "$ROOT/scripts/routing_lib.py" gate-tsv plan)"
-PLANEFF=$(python3 -I "$ROOT/scripts/routing_lib.py" effort plan medium); PA0=neon-a; PMODEL=$PM
+PLANEFF=$(rt effort plan medium); PA0=neon-a; PMODEL=$PM
 export DEF_PROVIDER="$IP" DEF_ID="$ID" DEF_VARIANT="$IE" PM PR PA0 PDK PLANEFF
-mkdir -p "$E" "$T/bin" "$T/oc" "$T/sys"; ln -s "$(command -v python3)" "$T/sys/python3"
+mkdir -p "$E" "$T/bin" "$T/oc" "$T/sys"; ln -s "$(command -v python3)" "$T/sys/python3"; TO=$(command -v timeout) || { echo "implement-smoke: timeout(1) not on PATH" >&2; exit 1; }; case $TO in /usr/bin/timeout|/bin/timeout) ;; *) ln -s "$TO" "$T/sys/timeout" ;; esac
 cat > "$T/oc/opencode" <<'FAKE'
 #!/bin/bash
 printf 'opencode %s | cfg=%s free=%s cc=%s xdg=%s state=%s tmp=%s pwd=%s\n' "$*" "${OPENCODE_CONFIG_DIR:-}" "${OPENCODE_DISABLE_FREE_MODELS:-}" "${OPENCODE_DISABLE_CLAUDE_CODE:-}" "${XDG_CACHE_HOME:-}" "${XDG_STATE_HOME:-}" "${TMPDIR:-}" "$PWD" >> "$T/calls.log"
@@ -42,10 +42,10 @@ esac
 [ -z "${FAKE_TOOLQUOTE:-}" ] || printf '{"type": "tool", "sessionID": "%s", "part": {"output": "%s"}}\n' "$id" "$LEAK"
 printf '{"type": "step_finish", "sessionID": "%s", "part": {"cost": %s}}\n' "$id" "$c"
 FAKE
-cat > "$T/bin/lsof" <<'FAKE'
+REAL_LSOF=$(command -v lsof) || { echo "implement-smoke: lsof not on PATH" >&2; exit 1; }; export REAL_LSOF; cat > "$T/bin/lsof" <<'FAKE'
 #!/bin/bash
 # Claim one process that can never be signalled (above the PID ceiling, not ours), so the reaper must fail closed.
-[ -e "$T/taint" ] && printf 'p999999\nn%s\n' "$W"; exec /usr/sbin/lsof "$@"
+[ -e "$T/taint" ] && printf 'p999999\nn%s\n' "$W"; exec "$REAL_LSOF" "$@"
 FAKE
 chmod +x "$T/bin"/* "$T/oc"/*
 export W=$T/wt; R=$T/repo; git init -q -b main "$R"; mkdir -p "$R/src" "$R/tests"

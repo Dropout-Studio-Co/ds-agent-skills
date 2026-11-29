@@ -3,7 +3,7 @@
 # stands in for `ELECTRON_RUN_AS_NODE=1 $T3_ACP_MCP_NODE acp-mcp-call <tool> <json>`; temp HOME/PATH, no network.
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P); GATE=$ROOT/scripts/gate.sh
-rt() { python3 -I "$ROOT/scripts/routing_lib.py" "$@"; }
+. "$(dirname "$0")/ds-skills-env.sh"; rt() { ds_skills routing --skill-dir "$ROOT" "$@"; }
 IFS=$'\t' read -r NP NR NM NO NDK <<< "$(rt gate-tsv plan)"; IFS=$'\t' read -r OP OR OM OO ODK <<< "$(rt gate-tsv review)"
 NEON_ALL=(neon-a neon-b neon-c); NEON_ACCT=${NEON_ALL[0]}; OPUS_ALL=("${NEON_ALL[@]}"); OPUS_ACCT=$NEON_ACCT
 export DEF_MODEL="$OM" DEF_INSTANCE="$OPUS_ACCT" DEF_OPTION="$OO" OR OM OPUS_ACCT

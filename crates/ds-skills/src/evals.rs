@@ -1886,6 +1886,7 @@ fn meta_json(meta: &Value, id: &str, key: &str) -> Result<String, String> {
                 sort_keys: true,
                 ensure_ascii: true,
                 separators: None,
+                escape_lone_surrogates: false,
             }
         )
     ))

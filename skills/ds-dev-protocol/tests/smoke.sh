@@ -3,13 +3,13 @@
 # Fakes only: temp HOME/PATH, local bare origin, no model call, no network. Every check runs outside the skill tree.
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P); export ROOT
-T=$(mktemp -d "${TMPDIR:-/tmp}/ds-smoke.XXXXXX"); T=$(cd "$T" && pwd -P)
-export T HOME="$T/home"; mkdir -p "$HOME" "$T/py"
+export RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup} CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}; CRATE=$(cd "$ROOT/../.." && pwd -P)/crates/ds-skills; HOST=$(rustc -vV | sed -n 's/^host: //p'); cargo build -q --release --locked --target "$HOST" --target-dir "$CRATE/target" --manifest-path "$CRATE/Cargo.toml" || { printf 'FAIL ds-skills build\n'; exit 1; }
+export DS_SKILLS_BIN=$CRATE/target/$HOST/release/ds-skills; . "$ROOT/scripts/ds-skills.sh"; rt() { ds_skills routing --skill-dir "$ROOT" "$@"; }; export -f ds_skills
+T=$(mktemp -d "${TMPDIR:-/tmp}/ds-smoke.XXXXXX"); T=$(cd "$T" && pwd -P); export T HOME="$T/home"; mkdir -p "$HOME" "$T/py"
 FAILED=0; trap 'rm -rf "$T"' EXIT
 ok() { printf 'ok   %s\n' "$1"; }; bad() { printf 'FAIL %s\n' "$1"; FAILED=1; }
 chk() { local d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
 SCRIPT=$ROOT/scripts; TESTS=$ROOT/tests
-RLIB=$SCRIPT/routing_lib.py; rt() { python3 -I "$RLIB" "$@"; }
 IFS=$'\t' read -r NPROV NROUTE NMODEL NOPT NDK <<< "$(rt gate-tsv plan)"; IFS=$'\t' read -r OPROV OROUTE OMODEL OOPT ODK <<< "$(rt gate-tsv review)"
 IFS=$'\t' read -r IROUTE IPROV IMODEL IMODELID IEFF IPIN IDK IMAX <<< "$(rt impl-tsv)"; CE=$(rt conductor-tsv | cut -f5); CLABEL=$(rt conductor-tsv | cut -f6)
 NEON_INST=(neon-a neon-b neon-c); OPUS_INST=(opus-a opus-b); NEON_ACCT=${NEON_INST[0]}; OPUS_ACCT=${OPUS_INST[0]}
@@ -81,11 +81,10 @@ chk "OpenCode Anthropic OAuth ban" bash -c "grep -qF \"never configure OpenCode'
 chk "gate.sh never runs a model itself" bash -c "! grep -qE 'claude -p|opencode run|cswap' '$SCRIPT/gate.sh' && grep -qF 'T3_ACP_MCP_NODE' '$SCRIPT/gate_lib.py' && grep -qF 'ELECTRON_RUN_AS_NODE' '$SCRIPT/gate_lib.py'"
 chk "gate_lib.py defines log_metrics" grep -qF 'def log_metrics' "$SCRIPT/gate_lib.py"
 chk "gate-smoke drives the real ACP node path" bash -c "grep -qF 'T3_ACP_MCP_NODE' '$TESTS/gate-smoke.sh' && grep -qF 'acp-mcp-call' '$TESTS/gate-smoke.sh'"
-chk "implement.sh reads routing.json and carries no model literal" bash -c "grep -qF 'routing_lib.py' '$SCRIPT/implement.sh' && grep -qF 'impl-tsv' '$SCRIPT/implement.sh' && ! grep -qE 'claude -p|claude-sonnet|--model claude|cswap|sonnetcfg|snclass|SNM' '$SCRIPT/implement.sh' '$SCRIPT/implement_lib.py'"
+chk "implement.sh reads routing.json and carries no model literal" bash -c "grep -qF 'ds_skills routing' '$SCRIPT/implement.sh' && grep -qF 'impl-tsv' '$SCRIPT/implement.sh' && ! grep -qE 'claude -p|claude-sonnet|--model claude|cswap|sonnetcfg|snclass|SNM' '$SCRIPT/implement.sh' '$SCRIPT/implement_lib.py'"
 chk "no home paths in the skill" bash -c "! grep -rqE '/Use[r]s/' '$ROOT' --exclude-dir=__pycache__ --exclude-dir=graft"
 # --- behaviour eval set: fixtures, scripts and tests (off the gate path) ---
-EVALS=$ROOT/evals
-chk "evals line limits" bash -c "for pair in build_fixtures.py:180 fixture-check.sh:90 run.sh:140 score.py:200; do n=\${pair%%:*}; l=\${pair##*:}; [ \$(wc -l < '$EVALS'/\$n) -le \$l ] || exit 1; done"
+EVALS=$ROOT/evals; chk "evals line limits" bash -c "for pair in build_fixtures.py:180 fixture-check.sh:90 run.sh:140 score.py:200; do n=\${pair%%:*}; l=\${pair##*:}; [ \$(wc -l < '$EVALS'/\$n) -le \$l ] || exit 1; done"
 chk "evals scripts executable" bash -c "[ -x '$EVALS/run.sh' ] && [ -x '$EVALS/fixture-check.sh' ] && [ -x '$EVALS/score.py' ]"
 for f in "$EVALS"/*.sh; do chk "bash -n ${f#$ROOT/}" bash -n "$f"; done
 if [ -x /usr/bin/python3 ]; then for f in "$EVALS"/*.py; do n=$(basename "$f")
@@ -100,7 +99,7 @@ chk "build_fixtures --check" bash -c "cd '$EVALS' && python3 -I -B build_fixture
 chk "evals inputs.sha256" bash -c "cd '$EVALS' && shasum -a 256 -c inputs.sha256 >/dev/null"
 chk "tests/test_evals.py" bash -c "python3 -I -B -m unittest discover -s '$TESTS' -p 'test_evals.py' >/dev/null 2>&1"
 if [ -x /usr/bin/python3 ]; then chk "tests/test_evals.py (system /usr/bin/python3)" bash -c "/usr/bin/python3 -I -B -m unittest discover -s '$TESTS' -p 'test_evals.py' >/dev/null 2>&1"; fi
-chk "evals/fixture-check.sh" bash "$EVALS/fixture-check.sh"
+if [ "${DS_SKIP_TIMING_FIXTURE:-}" = 1 ]; then printf 'skip evals/fixture-check.sh (DS_SKIP_TIMING_FIXTURE=1: review-race repro is timing-dependent)\n'; else chk "evals/fixture-check.sh" bash "$EVALS/fixture-check.sh"; fi
 chk "zero __pycache__ before the suites" bash -c "[ -z \"\$(find '$ROOT' -name __pycache__ -print -quit)\" ]"
 # --- routing source of truth: static contract, guard, sync, validation, alt-routing and commit hook ---
 RLIB=$SCRIPT/routing_lib.py
@@ -136,7 +135,7 @@ raise SystemExit(1 if bad else 0)
 PY
 chk "zero hardcoded active models, providers or accounts" python3 -I "$T/guard.py" "$ROOT"
 chk "pre-commit hook is executable and parses" bash -c "bash -n '$HOOK' && [ -x '$HOOK' ]"
-rt2() { python3 -I "$T/skill/scripts/routing_lib.py" "$@"; }
+rt2() { ds_skills routing --skill-dir "$T/skill" "$@"; }
 mutate() { rm -rf "$T/skill"; cp -R "$ROOT" "$T/skill"; python3 -I "$T/mutate.py" "$T/skill" "$1"; }
 cat > "$T/mutate.py" <<'PY'
 import json, os, sys
@@ -201,12 +200,12 @@ rt2 sync >/dev/null 2>&1; src=$?
 rt2 check >/dev/null 2>&1; crc=$?
 s1=$(shasum -a 256 "$T/skill/SKILL.md" "$T/skill/opencode/opencode.json"); rt2 sync >/dev/null 2>&1
 s2=$(shasum -a 256 "$T/skill/SKILL.md" "$T/skill/opencode/opencode.json"); SPIN=$(rt2 impl-tsv | cut -f6)
-chk "routing sync repairs drift and is idempotent" bash -c "[ '$drc' = 1 ] && [ '$src' = 0 ] && [ '$crc' = 0 ] && [ '$s1' = '$s2' ] && python3 -I '$T/skill/scripts/routing_lib.py' opencode-config | grep -qF '\"model\": \"$SPIN\"'"
+chk "routing sync repairs drift and is idempotent" bash -c "[ '$drc' = 1 ] && [ '$src' = 0 ] && [ '$crc' = 0 ] && [ '$s1' = '$s2' ] && ds_skills routing --skill-dir '$T/skill' opencode-config | grep -qF '\"model\": \"$SPIN\"'"
 # --- alt routing: only routing.json changes, sync, then every runtime accepts the new route and rejects the old one ---
 rm -rf "$T/skill"; cp -R "$ROOT" "$T/skill"
-IFS=$'\t' read -r ONP ONR ONM ONO ONDK <<< "$(python3 -I "$ROOT/scripts/routing_lib.py" gate-tsv plan)"
-IFS=$'\t' read -r OPP OPR OPM OPO OPDK <<< "$(python3 -I "$ROOT/scripts/routing_lib.py" gate-tsv review)"
-IFS=$'\t' read -r OIR OIP OIM OID OIE OIPIN OIA OIC <<< "$(python3 -I "$ROOT/scripts/routing_lib.py" impl-tsv)"
+IFS=$'\t' read -r ONP ONR ONM ONO ONDK <<< "$(rt gate-tsv plan)"
+IFS=$'\t' read -r OPP OPR OPM OPO OPDK <<< "$(rt gate-tsv review)"
+IFS=$'\t' read -r OIR OIP OIM OID OIE OIPIN OIA OIC <<< "$(rt impl-tsv)"
 ONAC=old-plan-a; OPAC=old-review-a
 python3 -I - "$T/skill/routing.json" <<'PY'
 import json, sys
@@ -229,7 +228,7 @@ PY
 }
 APDK=$(rt2 gate-tsv plan | cut -f5); ARDK=$(rt2 gate-tsv review | cut -f5)
 export CAPS=$(caps "alt-plan-1|$APDK|alt-plan-a" "alt-plan-1|$APDK|alt-plan-b" "alt-review-1|$ARDK|alt-review-a")
-chk "alt routing derived files follow routing.json" bash -c "python3 -I '$T/skill/scripts/routing_lib.py' check && python3 -I '$T/skill/scripts/routing_lib.py' opencode-config | grep -qF '\"model\": \"alt-impl/alt-code-1#high\"' && grep -qF 'alt-plan-1' '$T/skill/SKILL.md' && grep -qF 'alt-review-1' '$T/skill/SKILL.md'"
+chk "alt routing derived files follow routing.json" bash -c "ds_skills routing --skill-dir '$T/skill' check && ds_skills routing --skill-dir '$T/skill' opencode-config | grep -qF '\"model\": \"alt-impl/alt-code-1#high\"' && grep -qF 'alt-plan-1' '$T/skill/SKILL.md' && grep -qF 'alt-review-1' '$T/skill/SKILL.md'"
 cat > "$T/acp" <<'PY'
 #!/usr/bin/env python3
 import json, os, sys
@@ -256,7 +255,7 @@ GE=$T/gev; mkdir -p "$GE"; printf 'facts\n' > "$GE/facts.md"; GK=$(shasum -a 256
 printf '{"gate":"plan","tier":"medium","acceptance_criteria":["a"],"design":"d","files":["f.txt"],"tests":["t"],"risks":[],"rollback":"r"}\n' > "$GE/rec.json"
 gaterc() { ( cd "$GR" && EVID="$GE" REC="$GE/rec.json" INST="$1" MODEL="$2" OPTION="$3" EFF="$4" T3_ACP_MCP_NODE="$T/acp" T3_ACP_MCP_ENTRYPOINT="" bash "$T/skill/scripts/gate.sh" plan medium --record "$GE/rec.json" --child-thread "$5" --parent-thread parent-1 ) > "$T/gout" 2>&1; }
 gaterc alt-plan-a alt-plan-1 "$(rt2 gate-tsv plan | cut -f4)" "$(rt2 effort plan medium)" alt-c1; gr1=$?
-gaterc "$ONAC" "$ONM" "$ONO" "$(python3 -I "$ROOT/scripts/routing_lib.py" effort plan medium)" old-c1; gr2=$?
+gaterc "$ONAC" "$ONM" "$ONO" "$(rt effort plan medium)" old-c1; gr2=$?
 chk "gate.sh accepts the synced alt route and rejects the old one" bash -c "[ $gr1 = 0 ] && [ $gr2 = 2 ] && test -s '$GE/plan-$GK.json'"
 RB=$(git -C "$GR" merge-base origin/main "$GH"); printf 'review notes\n' > "$GR/REVIEW.md"; git -C "$GR" add REVIEW.md; git -C "$GR" -c user.name=t -c user.email=t@e commit -qm review; GH=$(git -C "$GR" rev-parse HEAD)
 mkdir -p "$T/trailbin"; printf '#!/bin/sh\nprintf "blast %s\\n" "$*"\n' > "$T/trailbin/trail"; chmod +x "$T/trailbin/trail"
@@ -267,7 +266,7 @@ chk "build-packet Effort headers medium/high/epoch and invalid tags rejected" ba
 printf '{"gate":"review","head_sha":"%s","verdict":"fail","summary":"ok","findings":[]}\n' "$GH" > "$GE/rec-review.json"
 gatev() { ( cd "$GR" && EVID="$GE" REC="$GE/rec-review.json" INST="$1" MODEL="$2" OPTION="$3" EFF="$4" T3_ACP_MCP_NODE="$T/acp" T3_ACP_MCP_ENTRYPOINT="" bash "$T/skill/scripts/gate.sh" review medium --record "$GE/rec-review.json" --child-thread "$5" --parent-thread parent-1 ) > "$T/rout" 2>&1; }
 gatev alt-review-a alt-review-1 effort "$(rt2 effort review medium)" alt-r1f; rr1=$?
-gatev "$OPAC" "$OPM" "$OPO" "$(python3 -I "$ROOT/scripts/routing_lib.py" effort review medium)" old-r1; rr2=$?
+gatev "$OPAC" "$OPM" "$OPO" "$(rt effort review medium)" old-r1; rr2=$?
 chk "gate.sh review accepts the alt route and rejects the old one" bash -c "[ $rr1 = 1 ] && [ $rr2 = 2 ] && test -s '$GE/review-$GH.json'"
 ( cd "$GR" && EVID="$GE" bash "$T/skill/scripts/build-packet.sh" review medium --base origin/main --high-effort reactive-round )
 gatev alt-review-a alt-review-1 effort "$(rt2 effort review medium)" alt-r2m; rr_r2m=$?
@@ -294,9 +293,9 @@ plan_row "$alt_plan_route" "$alt_plan_model" "$alt_plan_acct" "$(rt2 effort plan
 mkdir -p "$T/ocbin" "$T/calls"; : > "$T/calls/calls.log"; : > "$T/calls/config.log"
 printf '#!/bin/bash\nprintf "%%s\\n" "$*" >> "$CALLS/calls.log"\nprintf "%%s\\n" "$OPENCODE_CONFIG_CONTENT" >> "$CALLS/config.log"\nexit 1\n' > "$T/ocbin/opencode"; chmod +x "$T/ocbin/opencode"
 imprun() { ( cd "$IW" && PATH="$T/ocbin:$PATH" CALLS="$T/calls" EVID="$IE" bash "$T/skill/scripts/implement.sh" medium --bootstrap none ) > "$T/iout" 2>&1; IRC=$?; }
-imprun; ir1=$IRC
+imprun; ir1=$IRC; [ -z "${CI:-}" ] || [ "$ir1" = 3 ] || sed "s/^/  | /" "$T/iout" | tail -n 20
 chk "implement.sh injects the alt pinned model at runtime" bash -c "[ $ir1 = 3 ] && grep -qF -- '--model $alt_pin' '$T/calls/calls.log' && grep -qF '\"model\": \"$alt_pin\"' '$T/calls/config.log' && ! grep -qF -- '--model $OIPIN' '$T/calls/calls.log'"
-: > "$T/calls/calls.log"; plan_row "$ONR" "$ONM" "$ONAC" "$(python3 -I "$ROOT/scripts/routing_lib.py" effort plan medium)" "$ONP"; imprun; ir2=$IRC
+: > "$T/calls/calls.log"; plan_row "$ONR" "$ONM" "$ONAC" "$(rt effort plan medium)" "$ONP"; imprun; ir2=$IRC
 chk "implement.sh rejects a plan row on the old route" bash -c "[ $ir2 = 2 ] && [ ! -s '$T/calls/calls.log' ]"
 cp "$T/skill/routing.json" "$T/routing.keep"; printf '{' > "$T/skill/routing.json"; imprun; ir3=$IRC
 chk "implement.sh fails closed on invalid routing.json" bash -c "[ $ir3 = 2 ] && [ ! -s '$T/calls/calls.log' ]"; cp "$T/routing.keep" "$T/skill/routing.json"
@@ -336,36 +335,37 @@ PY
 prun() { ( cd "$T" && EVID="$1" bash "$T/skill/scripts/premerge-and-merge.sh" --diff "$T/pdiff" ) > "$T/pout" 2>&1; PRC=$?; }
 pev "$T/pev-alt" "$(rt2 gate-tsv plan | cut -f2)" "$(rt2 gate-tsv plan | cut -f3)" "${alt_plan_acct}" "$(rt2 effort plan medium)" "$(rt2 gate-tsv review | cut -f2)" "$(rt2 gate-tsv review | cut -f3)" alt-review-a "$(rt2 effort review medium)"
 prun "$T/pev-alt"; pr1=$PRC
-pev "$T/pev-old" "$ONR" "$ONM" "$ONAC" "$(python3 -I "$ROOT/scripts/routing_lib.py" effort plan medium)" "$OPR" "$OPM" "$OPAC" "$(python3 -I "$ROOT/scripts/routing_lib.py" effort review medium)"
+pev "$T/pev-old" "$ONR" "$ONM" "$ONAC" "$(rt effort plan medium)" "$OPR" "$OPM" "$OPAC" "$(rt effort review medium)"
 prun "$T/pev-old"; pr2=$PRC
 chk "premerge accepts the alt routes and rejects the old ones" bash -c "[ $pr1 = 0 ] && [ $pr2 = 1 ] && grep -q 'FAIL .*provenance' '$T/pout'"
 cp "$T/skill/routing.json" "$T/routing.keep"; printf '{' > "$T/skill/routing.json"; prun "$T/pev-alt"; pr3=$PRC
 chk "premerge fails closed on invalid routing.json" bash -c "[ $pr3 = 1 ] && grep -q 'invalid routing.json' '$T/pout'"; cp "$T/routing.keep" "$T/skill/routing.json"
 # --- .githooks/pre-commit in isolated temp repos ---
-hookrepo() { local d=$1; rm -rf "$d"; mkdir -p "$d/skills" "$d/.githooks"; cp -R "$ROOT" "$d/skills/ds-dev-protocol"; cp "$HOOK" "$d/.githooks/pre-commit"
+hookrepo() { local d=$1; rm -rf "$d"; mkdir -p "$d/skills" "$d/.githooks" "$d/crates"; ln -s "$CRATE" "$d/crates/ds-skills"; cp -R "$ROOT" "$d/skills/ds-dev-protocol"; cp "$HOOK" "$d/.githooks/pre-commit"
   git init -q "$d"; git -C "$d" config user.name t; git -C "$d" config user.email t@e; git -C "$d" config core.hooksPath .githooks
   git -C "$d" add -A; git -C "$d" commit -qm base >/dev/null 2>&1; }
 hrun() { ( cd "$1" && bash .githooks/pre-commit ) >/dev/null 2>&1; HRC=$?; }
-D=$T/hook1; hookrepo "$D"; printf 'unrelated\n' > "$D/notes.txt"; git -C "$D" add notes.txt; hrun "$D"
-chk "pre-commit passes an unrelated commit" test "$HRC" = 0
+D=$T/hook1; hookrepo "$D"; printf 'unrelated\n' > "$D/notes.txt"; git -C "$D" add notes.txt; hrun "$D"; chk "pre-commit passes an unrelated commit" test "$HRC" = 0
 D=$T/hook2; hookrepo "$D"; python3 -I - "$D" <<'PY'
 import json, sys
 p = sys.argv[1] + "/skills/ds-dev-protocol/routing.json"; d = json.load(open(p)); d["routes"]["neon"]["label"] = "Hook Planner"; d["routes"]["deepseek"]["model_id"] = "hook-code-1"; open(p, "w").write(json.dumps(d, indent=1) + "\n")
 PY
-git -C "$D" add skills/ds-dev-protocol/routing.json; hrun "$D"
-chk "pre-commit auto-syncs and stages the derived files" bash -c "[ '$HRC' = 0 ] && git -C '$D' diff --cached --name-only | grep -qx skills/ds-dev-protocol/opencode/opencode.json && git -C '$D' diff --cached --name-only | grep -qx skills/ds-dev-protocol/SKILL.md"
-D=$T/hook3; hookrepo "$D"; printf '{"model": "hand/edit#low"}\n' > "$D/skills/ds-dev-protocol/opencode/opencode.json"; git -C "$D" add skills/ds-dev-protocol/opencode/opencode.json; hrun "$D"
-chk "pre-commit refuses hand-edited derived files" test "$HRC" = 1
-D=$T/hook4; hookrepo "$D"; printf '{' > "$D/skills/ds-dev-protocol/routing.json"; git -C "$D" add skills/ds-dev-protocol/routing.json
-A=$(shasum -a 256 "$D/skills/ds-dev-protocol/opencode/opencode.json" "$D/skills/ds-dev-protocol/SKILL.md"); hrun "$D"
-B=$(shasum -a 256 "$D/skills/ds-dev-protocol/opencode/opencode.json" "$D/skills/ds-dev-protocol/SKILL.md")
-chk "pre-commit refuses invalid routing.json without touching files" bash -c "[ '$HRC' = 1 ] && [ '$A' = '$B' ]"
+git -C "$D" add skills/ds-dev-protocol/routing.json; hrun "$D"; chk "pre-commit auto-syncs and stages the derived files" bash -c "[ '$HRC' = 0 ] && git -C '$D' diff --cached --name-only | grep -qx skills/ds-dev-protocol/opencode/opencode.json && git -C '$D' diff --cached --name-only | grep -qx skills/ds-dev-protocol/SKILL.md"
+D=$T/hook3; hookrepo "$D"; printf '{"model": "hand/edit#low"}\n' > "$D/skills/ds-dev-protocol/opencode/opencode.json"; git -C "$D" add skills/ds-dev-protocol/opencode/opencode.json; hrun "$D"; chk "pre-commit refuses hand-edited derived files" test "$HRC" = 1
+D=$T/hook4; hookrepo "$D"; printf '{' > "$D/skills/ds-dev-protocol/routing.json"; git -C "$D" add skills/ds-dev-protocol/routing.json; A=$(shasum -a 256 "$D/skills/ds-dev-protocol/opencode/opencode.json" "$D/skills/ds-dev-protocol/SKILL.md"); hrun "$D"
+B=$(shasum -a 256 "$D/skills/ds-dev-protocol/opencode/opencode.json" "$D/skills/ds-dev-protocol/SKILL.md"); chk "pre-commit refuses invalid routing.json without touching files" bash -c "[ '$HRC' = 1 ] && [ '$A' = '$B' ]"
 D=$T/hook5; hookrepo "$D"; python3 -I - "$D" <<'PY'
 import json, sys
 p = sys.argv[1] + "/skills/ds-dev-protocol/routing.json"; d = json.load(open(p)); d["routes"]["opus"]["label"] = "Staged Reviewer"; open(p, "w").write(json.dumps(d, indent=1) + "\n")
 PY
-git -C "$D" add skills/ds-dev-protocol/routing.json; printf 'unstaged\n' >> "$D/skills/ds-dev-protocol/SKILL.md"; hrun "$D"
-chk "pre-commit refuses unstaged edits in a watched file" test "$HRC" = 1
+git -C "$D" add skills/ds-dev-protocol/routing.json; printf 'unstaged\n' >> "$D/skills/ds-dev-protocol/SKILL.md"; hrun "$D"; chk "pre-commit refuses unstaged edits in a watched file" test "$HRC" = 1
+D=$T/hook6; hookrepo "$D"; export CARGO_TARGET_DIR=$T/cargo-alt CARGO_BUILD_TARGET=not-a-real-triple; python3 -I - "$D/skills/ds-dev-protocol/routing.json" <<'PY'
+import json, sys
+p = sys.argv[1]; d = json.load(open(p)); d["routes"]["neon"]["label"] = "Hook Planner"; open(p, "w").write(json.dumps(d, indent=1) + "\n")
+PY
+git -C "$D" add skills/ds-dev-protocol/routing.json; hrun "$D"; ATC=0; [ -e "$T/cargo-alt/release/ds-skills" ] && ATC=1; chk "pre-commit builds into the crate target dir, never CARGO_TARGET_DIR or CARGO_BUILD_TARGET" bash -c "[ '$HRC' = 0 ] && [ $ATC = 0 ] && [ ! -e '$CRATE/target/not-a-real-triple' ]"
+printf '{' > "$D/skills/ds-dev-protocol/routing.json"; git -C "$D" add skills/ds-dev-protocol/routing.json; hrun "$D"; unset CARGO_TARGET_DIR CARGO_BUILD_TARGET; chk "pre-commit catches invalid routing.json with CARGO_TARGET_DIR and CARGO_BUILD_TARGET set" test "$HRC" = 1
+chk "every build site pins the crate target dir and host triple" bash -c "for f in '$HOOK' '$TESTS/ds-skills-env.sh' '$TESTS/smoke.sh' '$TESTS/test_evals.py'; do grep -q -- '--target-dir' \"\$f\" && grep -qE -- '--target[^-]' \"\$f\" || exit 1; done"
 # --- split suites ---
 printf '\n'; for s in gate-smoke.sh premerge-smoke.sh implement-smoke.sh ui-routing-smoke.sh; do
   if bash "$TESTS/$s"; then ok "$s passed"; else bad "$s failed"; fi

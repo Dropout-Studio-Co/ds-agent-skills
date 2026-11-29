@@ -24,6 +24,7 @@ if [ "${1:-}" = --help ]; then usage; exit 0; fi
 [ $# -ge 2 ] || { usage >&2; exit 2; }
 SKILL=${SKILL:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
 LIB=$SKILL/scripts/gate_lib.py
+. "$SKILL/scripts/ds-skills.sh"
 gate=$1; tier=$2; shift 2
 key=""
 refuse() { [ "$preflight" = 0 ] || die "$*"; python3 -I "$LIB" --log-invalid --evid "$EVID" --gate "$gate" --tier "$tier" --key "${key:-}" --ui "${ui:-0}" --trigger "${trigger:-0}" --high-effort "${high_effort:-}" --effort "${effort:-}" --child-thread "${child:-}" --parent-thread "${parent:-}" --reason "$*" >/dev/null 2>&1 || true; die "$*"; }
@@ -60,10 +61,10 @@ if [ "$gate" = plan ] && [ -n "$diff${base:-}" ]; then die "plan reads EVID/fact
 if [ "$gate" = epoch ] && [ -n "$diff${base:-}" ]; then die "epoch reads EVID/epoch.md; no --diff or --base"; fi
 if [ "$gate" = epoch ] && [ "$trigger" = 1 ]; then die "--trigger is not valid with epoch"; fi
 if [ -n "$high_effort" ]; then
-  python3 -I "$SKILL/scripts/routing_lib.py" check-triggers "$gate" "$high_effort" >/dev/null || die "invalid --high-effort tags: $high_effort"
+  ds_skills routing --skill-dir "$SKILL" check-triggers "$gate" "$high_effort" >/dev/null || die "invalid --high-effort tags: $high_effort"
 fi
 etrig=$trigger; [ -z "$high_effort" ] || etrig=1; cmd=effort; [ "$ui" = 0 ] || cmd=ui-effort
-effort=$(python3 -I "$SKILL/scripts/routing_lib.py" "$cmd" "$gate" "$tier" "$etrig" 2>/dev/null) || effort=""
+if effout=$(ds_skills routing --skill-dir "$SKILL" "$cmd" "$gate" "$tier" "$etrig" 2>&1); then effort=$effout; else rc=$?; if [ "$rc" = 127 ]; then die "$effout"; fi; effort=""; fi
 repo=0; git rev-parse --git-dir >/dev/null 2>&1 && repo=1 || true
 reponame=outside; head=""; base_ref=""; mb=""; dsha=""; repocheck=0
 tmpd=$(mktemp -d "${TMPDIR:-/tmp}/gate.XXXXXX"); trap 'rm -rf "$tmpd"' EXIT; want=$tmpd/source

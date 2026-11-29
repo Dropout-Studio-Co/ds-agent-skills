@@ -74,3 +74,20 @@ jobs:
         env:
           DS_IMPL: rust
           DS_SKIP_TIMING_FIXTURE: "1"
+
+      # implement.sh bounds each model call with timeout(1); the macOS image may ship
+      # only GNU gtimeout, so expose it as timeout for this job.
+      - name: provide timeout on macOS
+        if: runner.os == 'macOS'
+        run: |
+          if ! command -v timeout >/dev/null; then
+            command -v gtimeout >/dev/null || brew install coreutils
+            mkdir -p "$RUNNER_TEMP/bin" && ln -sf "$(command -v gtimeout)" "$RUNNER_TEMP/bin/timeout"
+            echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          fi
+          command -v timeout lsof
+
+      - name: ds-dev-protocol smoke tests
+        run: bash skills/ds-dev-protocol/tests/smoke.sh
+        env:
+          DS_SKIP_TIMING_FIXTURE: "1"

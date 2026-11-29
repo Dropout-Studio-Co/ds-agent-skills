@@ -28,6 +28,8 @@ struct Cli {
 enum Commands {
     /// Behaviour eval set of the ds-dev-protocol review and plan gates.
     Evals(EvalsArgs),
+    /// routing.json reader, validator and syncer (port of routing_lib.py).
+    Routing(RoutingArgs),
     /// Development-only helpers; not part of the supported surface.
     #[command(hide = true)]
     Dev {
@@ -72,6 +74,16 @@ struct EvalsScoreArgs {
         num_args = 0..,
         value_name = "ARGS"
     )]
+    args: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct RoutingArgs {
+    /// Skill directory that holds routing.json.
+    #[arg(long, value_name = "DIR")]
+    skill_dir: std::path::PathBuf,
+    /// Python-compatible command and its positional arguments.
+    #[arg(value_name = "CMD", allow_hyphen_values = true, num_args = 0..)]
     args: Vec<String>,
 }
 
@@ -150,6 +162,9 @@ fn main() -> ExitCode {
                 ExitCode::from(evals::evals_meta(&args.evals_dir, &id) as u8)
             }
         },
+        Some(Commands::Routing(args)) => {
+            ExitCode::from(ds_skills::routing::cli(&args.skill_dir, &args.args))
+        }
         Some(Commands::Dev { command }) => match command {
             DevCommands::JsonDumps(args) => json_dumps(&args),
             DevCommands::Realpath { path } => ExitCode::from(evals::realpath_command(&path) as u8),
@@ -184,6 +199,7 @@ fn json_dumps(args: &JsonDumpsArgs) -> ExitCode {
             (Some(item), Some(key)) => Some((item.clone(), key.clone())),
             _ => None,
         },
+        ..DumpOpts::default()
     };
     let rendered = pyjson::dumps(&value, &opts);
     let mut stdout = io::stdout().lock();

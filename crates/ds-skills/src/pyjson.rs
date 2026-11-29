@@ -19,6 +19,13 @@ pub struct DumpOpts {
     pub ensure_ascii: bool,
     /// Explicit `(item_separator, key_separator)` pair.
     pub separators: Option<(String, String)>,
+    /// Escape the [`loads_cpython`] placeholder characters in
+    /// `U+F0000..=U+F07FF` as the lone surrogate they stand for.
+    ///
+    /// Only set this for a value [`loads_cpython`] produced: it is the only
+    /// source of those placeholders, and a real Plane 15/16 character must stay
+    /// a real character (which is what CPython writes).
+    pub escape_lone_surrogates: bool,
 }
 
 impl Default for DumpOpts {
@@ -29,6 +36,7 @@ impl Default for DumpOpts {
             sort_keys: false,
             ensure_ascii: true,
             separators: None,
+            escape_lone_surrogates: false,
         }
     }
 }
@@ -78,6 +86,385 @@ pub fn loads(text: &str) -> Result<Value, String> {
                 serde_json::from_str(&rewritten).map_err(|error| error.to_string())?;
             decode_non_finite(&mut value, &markers);
             Ok(value)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CPython-compatible reader
+// ---------------------------------------------------------------------------
+
+/// First code point that stands in for a lone UTF-16 surrogate.
+const SURROGATE_FIRST: u32 = 0xf_0000;
+/// How many UTF-16 surrogate code units exist.
+const SURROGATE_COUNT: u32 = 0x800;
+
+/// CPython's `sys.get_int_max_str_digits()` default: longer integer literals
+/// are rejected by its JSON scanner.
+const MAX_INT_DIGITS: usize = 4300;
+
+/// The placeholder that stands in for the lone surrogate `unit`.
+fn surrogate_marker(unit: u32) -> char {
+    char::from_u32(SURROGATE_FIRST + (unit - 0xd800)).unwrap_or('\u{fffd}')
+}
+
+/// The surrogate code unit behind a placeholder char, if `letter` is one.
+///
+/// Routing's `repr` uses it too: CPython prints a lone surrogate as `\ud800`.
+pub fn lone_surrogate(letter: char) -> Option<u32> {
+    let code = letter as u32;
+    (SURROGATE_FIRST..SURROGATE_FIRST + SURROGATE_COUNT)
+        .contains(&code)
+        .then(|| 0xd800 + (code - SURROGATE_FIRST))
+}
+
+/// CPython's `text.encode("utf-8")` for the text [`loads_cpython`] produced.
+///
+/// Success returns the text unchanged. A text that still holds a lone
+/// surrogate fails with CPython's `UnicodeEncodeError` message, which its
+/// `routing_lib.py` reports as `routing_lib: <message>` with exit 2:
+/// positions are counted in characters, like CPython's `str` index.
+pub fn encode_utf8(text: &str) -> Result<String, String> {
+    for (position, letter) in text.chars().enumerate() {
+        if let Some(unit) = lone_surrogate(letter) {
+            return Err(format!(
+                "'utf-8' codec can't encode character '\\u{unit:04x}' in position {position}: surrogates not allowed"
+            ));
+        }
+    }
+    Ok(text.to_string())
+}
+
+/// Parse one JSON document exactly like CPython's `json.loads`.
+///
+/// Object keys keep insertion order, a duplicate key keeps its first position
+/// and takes the last value, `NaN`/`Infinity`/`-Infinity` are accepted, and
+/// every failure carries CPython's decoder message (a UTF-8 BOM and an integer
+/// longer than [`MAX_INT_DIGITS`] included).
+///
+/// A lone `\uD800`-style surrogate is kept as a placeholder character (a Rust
+/// `String` cannot hold an unpaired surrogate); [`encode_utf8`] and [`dumps`]
+/// put it back into CPython's form, so an escape CPython keeps but cannot
+/// encode fails the same way, at the same place; a literal character in
+/// `U+F0000..=U+F07FF` is indistinguishable from one, which routing data never
+/// holds.
+pub fn loads_cpython(text: &str) -> Result<Value, String> {
+    if text.starts_with('\u{feff}') {
+        return Err(
+            "Unexpected UTF-8 BOM (decode using utf-8-sig): line 1 column 1 (char 0)".to_string(),
+        );
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let reader = CpythonReader { chars: &chars };
+    let start = reader.skip_whitespace(0);
+    let (value, end) = reader.value(start)?;
+    let end = reader.skip_whitespace(end);
+    if end != chars.len() {
+        return Err(reader.error("Extra data", end));
+    }
+    Ok(value)
+}
+
+/// Build a number that keeps its source text, the way `arbitrary_precision`
+/// (and CPython) do; [`dumps`] then renders it exactly like Python.
+fn number_from(text: &str) -> Value {
+    Value::Number(serde_json::Number::from_string_unchecked(text.to_string()))
+}
+
+/// One recursive-descent JSON scanner that reports CPython's messages.
+struct CpythonReader<'a> {
+    chars: &'a [char],
+}
+
+impl CpythonReader<'_> {
+    /// `message: line L column C (char N)`, with CPython's 1-based line/column.
+    fn error(&self, message: &str, position: usize) -> String {
+        let mut line = 1usize;
+        let mut column = 1usize;
+        for letter in self.chars.iter().take(position) {
+            if *letter == '\n' {
+                line += 1;
+                column = 0;
+            }
+            column += 1;
+        }
+        format!("{message}: line {line} column {column} (char {position})")
+    }
+
+    fn skip_whitespace(&self, mut index: usize) -> usize {
+        while matches!(self.chars.get(index), Some(' ' | '\t' | '\n' | '\r')) {
+            index += 1;
+        }
+        index
+    }
+
+    fn starts_with(&self, index: usize, text: &str) -> bool {
+        let letters: Vec<char> = text.chars().collect();
+        self.chars.len() >= index + letters.len()
+            && self.chars[index..index + letters.len()] == letters[..]
+    }
+
+    fn value(&self, index: usize) -> Result<(Value, usize), String> {
+        let index = self.skip_whitespace(index);
+        let Some(&letter) = self.chars.get(index) else {
+            return Err(self.error("Expecting value", index));
+        };
+        match letter {
+            '"' => self.string(index),
+            '{' => self.object(index),
+            '[' => self.array(index),
+            _ => self.scalar(index),
+        }
+    }
+
+    fn scalar(&self, index: usize) -> Result<(Value, usize), String> {
+        for (text, value) in [
+            ("null", Value::Null),
+            ("true", Value::Bool(true)),
+            ("false", Value::Bool(false)),
+        ] {
+            if self.starts_with(index, text) {
+                return Ok((value, index + text.len()));
+            }
+        }
+        // CPython accepts these three constants by default; keep them numeric.
+        if self.starts_with(index, "-Infinity") {
+            return Ok((number_from("-1e999"), index + 9));
+        }
+        if self.starts_with(index, "Infinity") {
+            return Ok((number_from("1e999"), index + 8));
+        }
+        if self.starts_with(index, "NaN") {
+            return Ok((number_from("NaN"), index + 3));
+        }
+        match self.number_end(index) {
+            Some(end) => Ok((self.number(index, end)?, end)),
+            None => Err(self.error("Expecting value", index)),
+        }
+    }
+
+    /// `-?(?:0|[1-9]\d*)(\.\d+)?([eE][-+]?\d+)?`, returning the end offset.
+    fn number_end(&self, index: usize) -> Option<usize> {
+        let mut cursor = index;
+        if self.chars.get(cursor) == Some(&'-') {
+            cursor += 1;
+        }
+        match self.chars.get(cursor) {
+            Some('0') => cursor += 1,
+            Some('1'..='9') => {
+                cursor += 1;
+                while matches!(self.chars.get(cursor), Some('0'..='9')) {
+                    cursor += 1;
+                }
+            }
+            _ => return None,
+        }
+        if self.chars.get(cursor) == Some(&'.') {
+            let digits = cursor + 1;
+            if !matches!(self.chars.get(digits), Some('0'..='9')) {
+                return Some(cursor);
+            }
+            cursor = digits + 1;
+            while matches!(self.chars.get(cursor), Some('0'..='9')) {
+                cursor += 1;
+            }
+        }
+        if matches!(self.chars.get(cursor), Some('e' | 'E')) {
+            let mut exponent = cursor + 1;
+            if matches!(self.chars.get(exponent), Some('+' | '-')) {
+                exponent += 1;
+            }
+            if matches!(self.chars.get(exponent), Some('0'..='9')) {
+                cursor = exponent + 1;
+                while matches!(self.chars.get(cursor), Some('0'..='9')) {
+                    cursor += 1;
+                }
+            }
+        }
+        Some(cursor)
+    }
+
+    fn number(&self, index: usize, end: usize) -> Result<Value, String> {
+        let text: String = self.chars[index..end].iter().collect();
+        let integral = !text.contains(['.', 'e', 'E']);
+        if integral {
+            let digits = text.strip_prefix('-').unwrap_or(&text).len();
+            if digits > MAX_INT_DIGITS {
+                return Err(format!(
+                    "Exceeds the limit ({MAX_INT_DIGITS} digits) for integer string conversion: value has {digits} digits; use sys.set_int_max_str_digits() to increase the limit"
+                ));
+            }
+            if text == "-0" {
+                return Ok(number_from("0"));
+            }
+        }
+        Ok(number_from(&text))
+    }
+
+    fn string(&self, index: usize) -> Result<(Value, usize), String> {
+        let start = index;
+        let mut out = String::new();
+        let mut position = index + 1;
+        loop {
+            let Some(&letter) = self.chars.get(position) else {
+                return Err(self.error("Unterminated string starting at", start));
+            };
+            match letter {
+                '"' => return Ok((Value::String(out), position + 1)),
+                '\\' => {
+                    let escape = position;
+                    position += 1;
+                    let Some(&code) = self.chars.get(position) else {
+                        return Err(self.error("Unterminated string starting at", start));
+                    };
+                    match code {
+                        '"' => {
+                            out.push('"');
+                            position += 1;
+                        }
+                        '\\' => {
+                            out.push('\\');
+                            position += 1;
+                        }
+                        '/' => {
+                            out.push('/');
+                            position += 1;
+                        }
+                        'b' => {
+                            out.push('\u{08}');
+                            position += 1;
+                        }
+                        'f' => {
+                            out.push('\u{0c}');
+                            position += 1;
+                        }
+                        'n' => {
+                            out.push('\n');
+                            position += 1;
+                        }
+                        'r' => {
+                            out.push('\r');
+                            position += 1;
+                        }
+                        't' => {
+                            out.push('\t');
+                            position += 1;
+                        }
+                        'u' => match self.hex4(position + 1) {
+                            None => {
+                                // CPython keeps a malformed `\u` escape literally.
+                                out.push('\\');
+                                out.push('u');
+                                position += 1;
+                            }
+                            Some((first, next)) => {
+                                let (letter, next) = self.combine_surrogates(first, next);
+                                out.push(letter);
+                                position = next;
+                            }
+                        },
+                        _ => return Err(self.error("Invalid \\escape", escape)),
+                    }
+                }
+                control if (control as u32) < 0x20 => {
+                    return Err(self.error("Invalid control character at", position));
+                }
+                other => {
+                    out.push(other);
+                    position += 1;
+                }
+            }
+        }
+    }
+
+    fn hex4(&self, index: usize) -> Option<(u32, usize)> {
+        let mut value = 0u32;
+        for offset in 0..4 {
+            let digit = self.chars.get(index + offset)?.to_digit(16)?;
+            value = value * 16 + digit;
+        }
+        Some((value, index + 4))
+    }
+
+    /// Join a `\uXXXX` pair into one letter; a lone surrogate becomes the
+    /// placeholder [`encode_utf8`] reports, like CPython's unpaired `str` unit.
+    fn combine_surrogates(&self, first: u32, next: usize) -> (char, usize) {
+        if (0xd800..0xdc00).contains(&first)
+            && self.chars.get(next) == Some(&'\\')
+            && self.chars.get(next + 1) == Some(&'u')
+            && let Some((second, after)) = self.hex4(next + 2)
+            && (0xdc00..0xe000).contains(&second)
+        {
+            let code = 0x1_0000 + ((first - 0xd800) << 10) + (second - 0xdc00);
+            return (char::from_u32(code).unwrap_or('\u{fffd}'), after);
+        }
+        if (0xd800..0xe000).contains(&first) {
+            return (surrogate_marker(first), next);
+        }
+        (char::from_u32(first).unwrap_or('\u{fffd}'), next)
+    }
+
+    fn object(&self, index: usize) -> Result<(Value, usize), String> {
+        let mut map = serde_json::Map::new();
+        let mut position = self.skip_whitespace(index + 1);
+        if self.chars.get(position) == Some(&'}') {
+            return Ok((Value::Object(map), position + 1));
+        }
+        loop {
+            if self.chars.get(position) != Some(&'"') {
+                return Err(self.error(
+                    "Expecting property name enclosed in double quotes",
+                    position,
+                ));
+            }
+            let (key, next) = self.string(position)?;
+            let Value::String(key) = key else {
+                unreachable!("string() returns a string");
+            };
+            position = self.skip_whitespace(next);
+            if self.chars.get(position) != Some(&':') {
+                return Err(self.error("Expecting ':' delimiter", position));
+            }
+            let (value, next) = self.value(position + 1)?;
+            map.insert(key, value);
+            position = self.skip_whitespace(next);
+            match self.chars.get(position) {
+                Some('}') => return Ok((Value::Object(map), position + 1)),
+                Some(',') => {
+                    let comma = position;
+                    position = self.skip_whitespace(position + 1);
+                    if self.chars.get(position) == Some(&'}') {
+                        return Err(
+                            self.error("Illegal trailing comma before end of object", comma)
+                        );
+                    }
+                }
+                _ => return Err(self.error("Expecting ',' delimiter", position)),
+            }
+        }
+    }
+
+    fn array(&self, index: usize) -> Result<(Value, usize), String> {
+        let mut items = Vec::new();
+        let mut position = self.skip_whitespace(index + 1);
+        if self.chars.get(position) == Some(&']') {
+            return Ok((Value::Array(items), position + 1));
+        }
+        loop {
+            let (value, next) = self.value(position)?;
+            items.push(value);
+            position = self.skip_whitespace(next);
+            match self.chars.get(position) {
+                Some(']') => return Ok((Value::Array(items), position + 1)),
+                Some(',') => {
+                    let comma = position;
+                    position = self.skip_whitespace(position + 1);
+                    if self.chars.get(position) == Some(&']') {
+                        return Err(self.error("Illegal trailing comma before end of array", comma));
+                    }
+                }
+                _ => return Err(self.error("Expecting ',' delimiter", position)),
+            }
         }
     }
 }
@@ -267,7 +654,9 @@ fn write_value(
         Value::Bool(true) => out.push_str("true"),
         Value::Bool(false) => out.push_str("false"),
         Value::Number(number) => write_number(out, number),
-        Value::String(text) => write_string(out, text, opts.ensure_ascii),
+        Value::String(text) => {
+            write_string(out, text, opts.ensure_ascii, opts.escape_lone_surrogates)
+        }
         Value::Array(items) => write_array(out, items, opts, item_sep, key_sep, level),
         Value::Object(map) => write_object(out, map, opts, item_sep, key_sep, level),
     }
@@ -336,7 +725,7 @@ fn write_object(
                 out.push_str(item_sep);
                 out.push_str(&newline_indent);
             }
-            write_string(out, key, opts.ensure_ascii);
+            write_string(out, key, opts.ensure_ascii, opts.escape_lone_surrogates);
             out.push_str(key_sep);
             let value = map.get(key.as_str()).expect("key from the same map");
             write_value(out, value, opts, item_sep, key_sep, level + 1);
@@ -349,7 +738,7 @@ fn write_object(
             if index > 0 {
                 out.push_str(item_sep);
             }
-            write_string(out, key, opts.ensure_ascii);
+            write_string(out, key, opts.ensure_ascii, opts.escape_lone_surrogates);
             out.push_str(key_sep);
             let value = map.get(key.as_str()).expect("key from the same map");
             write_value(out, value, opts, item_sep, key_sep, level);
@@ -413,9 +802,16 @@ fn exact_integer(text: &str) -> Option<String> {
 
 const HEX_DIGITS: [u8; 16] = *b"0123456789abcdef";
 
-fn write_string(out: &mut String, text: &str, ensure_ascii: bool) {
+fn write_string(out: &mut String, text: &str, ensure_ascii: bool, escape_lone_surrogates: bool) {
     out.push('"');
     for letter in text.chars() {
+        if escape_lone_surrogates && let Some(unit) = lone_surrogate(letter) {
+            // A placeholder from `loads_cpython` keeps CPython's escape in
+            // both modes: Python returns the raw unit only with
+            // `ensure_ascii=False`, and cannot encode it when it writes.
+            push_unicode_escape(out, unit);
+            continue;
+        }
         match letter {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -765,7 +1161,7 @@ mod tests {
 
     fn string(text: &str, ensure_ascii: bool) -> String {
         let mut out = String::new();
-        write_string(&mut out, text, ensure_ascii);
+        write_string(&mut out, text, ensure_ascii, false);
         out
     }
 
@@ -917,6 +1313,29 @@ mod tests {
     }
 
     #[test]
+    fn plane_15_and_16_characters_are_not_surrogate_escapes() {
+        // U+F0000 is the first `loads_cpython` placeholder, but a real
+        // character must stay a character: CPython dumps it as the surrogate
+        // pair with `ensure_ascii`, and writes it raw otherwise.
+        let text = "\u{f0000}\u{f07ff}";
+        let value = Value::String(text.to_string());
+        assert_eq!(
+            dumps(&value, &DumpOpts::default()),
+            r#""\udb80\udc00\udb81\udfff""#
+        );
+        assert_eq!(
+            dumps(
+                &value,
+                &DumpOpts {
+                    ensure_ascii: false,
+                    ..DumpOpts::default()
+                }
+            ),
+            format!("\"{text}\"")
+        );
+    }
+
+    #[test]
     fn lone_surrogate_escapes_are_rejected() {
         // CPython keeps an unpaired surrogate in its `str`; a Rust `String`
         // cannot, so `loads` fails loudly instead of dropping it.
@@ -931,6 +1350,64 @@ mod tests {
             ),
             r#"["\ud83d\ude00"]"#
         );
+    }
+
+    #[test]
+    fn lone_surrogates_round_trip_and_refuse_to_encode() {
+        // The CPython reader keeps what CPython keeps; only `encode_utf8`
+        // fails, exactly where CPython's own write fails.
+        let value = loads_cpython(r#""ab\ud800cd""#).expect("CPython accepts it");
+        assert_eq!(
+            dumps(
+                &value,
+                &DumpOpts {
+                    escape_lone_surrogates: true,
+                    ..DumpOpts::default()
+                }
+            ),
+            r#""ab\ud800cd""#,
+            "dumps writes the escape back"
+        );
+        let Value::String(text) = value else {
+            panic!("a string");
+        };
+        assert_eq!(
+            encode_utf8(&text),
+            Err(
+                "'utf-8' codec can't encode character '\\ud800' in position 2: surrogates not allowed"
+                    .to_string()
+            )
+        );
+        assert_eq!(encode_utf8("ab😀cd"), Ok("ab😀cd".to_string()));
+        // A real pair decodes to one character and encodes fine.
+        let pair = loads_cpython(r#""\ud83d\ude00""#).expect("valid JSON");
+        let Value::String(emoji) = pair else {
+            panic!("a string");
+        };
+        assert_eq!(emoji, "😀");
+        assert_eq!(encode_utf8(&emoji), Ok(emoji));
+    }
+
+    #[test]
+    fn the_cpython_reader_reports_a_bom_and_an_over_long_integer() {
+        assert_eq!(
+            loads_cpython("\u{feff}{}"),
+            Err(
+                "Unexpected UTF-8 BOM (decode using utf-8-sig): line 1 column 1 (char 0)"
+                    .to_string()
+            )
+        );
+        let huge = format!("[1{}]", "0".repeat(4300));
+        assert_eq!(
+            loads_cpython(&huge),
+            Err(
+                "Exceeds the limit (4300 digits) for integer string conversion: value has 4301 digits; use sys.set_int_max_str_digits() to increase the limit"
+                    .to_string()
+            )
+        );
+        assert!(loads_cpython(&format!("[1{}]", "0".repeat(4299))).is_ok());
+        // Floats are not integers and carry no digit limit.
+        assert!(loads_cpython(&format!("[1.{}]", "0".repeat(5000))).is_ok());
     }
 
     #[test]
