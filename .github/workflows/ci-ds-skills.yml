@@ -1,0 +1,61 @@
+name: ci-ds-skills
+
+# Standard GitHub-hosted runners only (free tier); no paid or third-party runners.
+#   pull_request        -> test on Linux and macOS (path-filtered)
+#   workflow_dispatch   -> test on Linux and macOS
+
+on:
+  pull_request:
+    paths:
+      - "crates/ds-skills/**"
+      - "skills/**"
+      - ".githooks/**"
+      - ".github/workflows/ci-ds-skills.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-ds-skills-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  MANIFEST_PATH: crates/ds-skills/Cargo.toml
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            crates/ds-skills/target
+          key: ${{ runner.os }}-cargo-ds-skills-${{ hashFiles('crates/ds-skills/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-ds-skills-
+
+      - name: cargo fmt --check
+        run: cargo fmt --manifest-path "$MANIFEST_PATH" --all --check
+
+      - name: cargo clippy
+        run: cargo clippy --manifest-path "$MANIFEST_PATH" --all-targets -- -D warnings
+
+      - name: cargo test
+        run: cargo test --manifest-path "$MANIFEST_PATH" --locked
