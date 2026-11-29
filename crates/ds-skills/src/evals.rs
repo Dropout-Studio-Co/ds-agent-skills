@@ -567,7 +567,7 @@ fn score_run(
     // `manifest.get("fixtures")`: only an object has `.get`.
     if !manifest.is_object() {
         eprintln!(
-            "score.py: {} is not a prepared run: the manifest is {}",
+            "score.py: {} is not a prepared run: the manifest is not an object (got {})",
             args.run,
             py_type(&manifest)
         );
@@ -581,7 +581,7 @@ fn score_run(
         Some(Value::Array(items)) => items,
         Some(value) => {
             eprintln!(
-                "score.py: {} is not a prepared run: fixtures is {}",
+                "score.py: {} is not a prepared run: fixtures is not a list (got {})",
                 args.run,
                 py_type(value)
             );
@@ -591,7 +591,7 @@ fn score_run(
     for entry in entries {
         let Some(entry) = entry.as_object() else {
             eprintln!(
-                "score.py: {} is not a prepared run: a fixtures entry is {}",
+                "score.py: {} is not a prepared run: a fixtures entry is not an object (got {})",
                 args.run,
                 py_type(entry)
             );
@@ -605,7 +605,7 @@ fn score_run(
             Some(Value::String(text)) => text.as_str(),
             Some(value) => {
                 eprintln!(
-                    "score.py: {} is not a prepared run: evid is {}",
+                    "score.py: {} is not a prepared run: evid is not a string (got {})",
                     args.run,
                     py_type(value)
                 );
