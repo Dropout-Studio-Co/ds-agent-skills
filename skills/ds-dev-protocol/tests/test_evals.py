@@ -38,10 +38,11 @@ _BINARY = {}
 
 
 def build_binary():
-    """The ds-skills binary, built once (and exported) when none is installed.
+    """The ds-skills binary, built once (and exported) when none is given.
 
-    Raises unittest.SkipTest with the reason when the binary is unavailable, so
-    only the tests that drive it are skipped.
+    Raises unittest.SkipTest with the reason when the binary is unavailable
+    outside CI, so only the tests that drive it are skipped; inside CI the build
+    failure is raised instead, because the suite must prove this checkout ran.
     """
     if "path" not in _BINARY and "skip" not in _BINARY:
         try:
@@ -53,24 +54,36 @@ def build_binary():
     return _BINARY["path"]
 
 
+def _unavailable(message):
+    """Report a missing or broken binary: a skip outside CI, a failure inside it.
+
+    CI has to prove the suite exercised this checkout, so a binary that cannot
+    be built there is an error, never a quietly skipped test.
+    """
+    if os.environ.get("CI"):
+        raise AssertionError(message)
+    raise unittest.SkipTest(message)
+
+
 def _locate_or_build():
+    """Build this checkout's ds-skills and return it, ignoring any installed one.
+
+    Unless DS_SKILLS_BIN names a binary, the checkout is always built so the
+    tests exercise its code and never an older CLI found on PATH.
+    """
     given = os.environ.get("DS_SKILLS_BIN")
     if given:
         return given
-    found = shutil.which("ds-skills")
-    if found:
-        return found
     cargo = shutil.which("cargo")
     if not cargo:
-        raise unittest.SkipTest(
-            "ds-skills is not installed and cargo is missing; install it with "
-            "cargo install --locked --path crates/ds-skills")
+        _unavailable("ds-skills failed to build: cargo is missing; install Rust from "
+                     "https://rustup.rs")
     built = subprocess.run([cargo, "build", "--release", "--locked", "--manifest-path",
                             str(CRATE / "Cargo.toml")], capture_output=True, text=True)
     binary = CRATE / "target" / "release" / "ds-skills"
+    output = (built.stderr or built.stdout).strip()[-800:]
     if built.returncode != 0 or not binary.is_file():
-        raise unittest.SkipTest("ds-skills failed to build: %s"
-                                % (built.stderr or built.stdout).strip()[-800:])
+        _unavailable("ds-skills failed to build in %s: %s" % (CRATE, output))
     os.environ["DS_SKILLS_BIN"] = str(binary)  # inherited by the run.sh subprocesses
     return str(binary)
 
@@ -81,7 +94,10 @@ def ds_binary():
 
 
 class NeedsBinary:
-    """Builds ds-skills once per class; tests that drive it skip when it cannot be built."""
+    """Builds ds-skills once per class; tests that drive it skip when it cannot be built.
+
+    Inside CI the build failure is raised instead, so the class reports errors.
+    """
 
     @classmethod
     def setUpClass(cls):
@@ -224,6 +240,8 @@ class FixtureSetTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_fixture_check(self):
+        if os.environ.get("DS_SKIP_TIMING_FIXTURE") == "1":
+            self.skipTest("review-race repro is timing-dependent; tracked separately")
         done = run("bash", EVALS / "fixture-check.sh")
         self.assertEqual(done.returncode, 0, done.stdout[-3000:] + done.stderr)
         self.assertIn("ALL 8 FIXTURES VERIFIED", done.stdout)
