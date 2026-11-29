@@ -50,8 +50,180 @@ pub fn dumps(value: &Value, opts: &DumpOpts) -> String {
 /// text: its own fast float parser is up to one ulp off, which would break the
 /// byte-identical guarantee, while the text path uses Rust's correctly rounded
 /// `f64` parser.
+///
+/// Bare `NaN`, `Infinity` and `-Infinity` are accepted wherever a value may
+/// begin, as CPython's `json.loads` does, and [`dumps`] writes them back in the
+/// same spelling, so `dumps(&loads("[1e999]")?)` is `[Infinity]` in both
+/// directions. The tokens are only recognised outside strings, and the other
+/// spellings CPython rejects stay rejected here too: `nan`, `inf`,
+/// `+Infinity`, `-NaN`, `1NaN`.
+///
+/// # Deviations from CPython
+///
+/// Both are rejected loudly instead of being accepted:
+///
+/// - a lone UTF-16 surrogate escape such as `"\ud800"`, because a Rust
+///   `String` cannot hold an unpaired surrogate (CPython keeps it in its
+///   `str`);
+/// - nesting deeper than 127 levels, `serde_json`'s recursion limit (CPython
+///   accepts deeper documents).
 pub fn loads(text: &str) -> Result<Value, String> {
-    serde_json::from_str(text).map_err(|error| error.to_string())
+    match encode_non_finite(text) {
+        None => serde_json::from_str(text).map_err(|error| error.to_string()),
+        Some((rewritten, markers)) => {
+            // The sentinels are integers, so the whole document is strict JSON
+            // for `serde_json`; the markers are decoded back afterwards.
+            let mut value: Value =
+                serde_json::from_str(&rewritten).map_err(|error| error.to_string())?;
+            decode_non_finite(&mut value, &markers);
+            Ok(value)
+        }
+    }
+}
+
+/// Spellings CPython accepts for non-finite floats.
+const NON_FINITE_SPELLINGS: [&str; 3] = ["NaN", "Infinity", "-Infinity"];
+
+/// Digit strings that stand in for those tokens while `serde_json` parses.
+///
+/// A marker has to be a valid JSON integer that no real input can be confused
+/// with, so a root is only used once the source text provably does not contain
+/// it (see [`encode_non_finite`]). Three roots, all of the same length and
+/// distinct in their first digit, keep the markers from being prefixes of each
+/// other.
+const NON_FINITE_MARKER_ROOTS: [&str; 3] = [
+    "31415926535897932384626433832795028841971693993751",
+    "27182818284590452353602874713526624977572470936999",
+    "14142135623730950488016887242096980785696718753769",
+];
+
+/// Rewrite the bare non-finite tokens into sentinel integers.
+///
+/// `None` means the document holds none of them and goes to `serde_json`
+/// unchanged. A token is only rewritten where a value may start — the start of
+/// the document or just after `[`, `,` or `:` — so what CPython rejects still
+/// fails: `1NaN`, `[NaNInfinity]`, `-NaN`, `[Infinityx]` and a token in key
+/// position are never rewritten.
+fn encode_non_finite(text: &str) -> Option<(String, [String; 3])> {
+    if !NON_FINITE_SPELLINGS
+        .iter()
+        .any(|spelling| text.contains(spelling))
+    {
+        return None;
+    }
+    let markers = std::array::from_fn(|index| marker(NON_FINITE_MARKER_ROOTS[index], text));
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(text.len() + 64);
+    // Last byte outside a string that was not whitespace.
+    let mut previous: Option<u8> = None;
+    let mut in_string = false;
+    let mut rewritten = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            out.push(byte);
+            match byte {
+                // Copy the escaped byte too, so an escaped quote cannot close
+                // the string and its payload can never match a token.
+                b'\\' => {
+                    index += 1;
+                    if let Some(next) = bytes.get(index) {
+                        out.push(*next);
+                    }
+                }
+                b'"' => in_string = false,
+                _ => {}
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            previous = Some(b'"');
+            out.push(byte);
+            index += 1;
+            continue;
+        }
+        let spelling = if byte.is_ascii() {
+            NON_FINITE_SPELLINGS
+                .iter()
+                .position(|spelling| starts_value(previous) && text[index..].starts_with(spelling))
+        } else {
+            None
+        };
+        if let Some(found) = spelling {
+            out.extend_from_slice(markers[found].as_bytes());
+            // A number now sits here, so a token glued to its end is not at a
+            // value boundary any more.
+            previous = Some(b'0');
+            rewritten = true;
+            index += NON_FINITE_SPELLINGS[found].len();
+            continue;
+        }
+        if !byte.is_ascii_whitespace() {
+            previous = Some(byte);
+        }
+        out.push(byte);
+        index += 1;
+    }
+    if !rewritten {
+        return None;
+    }
+    // Only ASCII integers were inserted, so the result is still valid UTF-8.
+    let rewritten = String::from_utf8(out).expect("inserting ASCII keeps UTF-8 valid");
+    Some((rewritten, markers))
+}
+
+/// Whether a value may begin right after `previous`, outside a string.
+fn starts_value(previous: Option<u8>) -> bool {
+    matches!(previous, None | Some(b'[' | b',' | b':'))
+}
+
+/// Sentinel digits for one spelling: its root, extended until the source text
+/// cannot contain it.
+fn marker(root: &str, text: &str) -> String {
+    let mut marker = String::from(root);
+    while text.contains(marker.as_str()) {
+        marker.push('0');
+    }
+    marker
+}
+
+/// Turn the sentinel integers back into the non-finite numbers they stand for.
+fn decode_non_finite(value: &mut Value, markers: &[String; 3]) {
+    match value {
+        Value::Number(number) => {
+            if let Some(index) = markers
+                .iter()
+                .position(|marker| number.as_str() == marker.as_str())
+            {
+                *value = non_finite(NON_FINITE_SPELLINGS[index]);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                decode_non_finite(item, markers);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                decode_non_finite(item, markers);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A number carrying Python's spelling of a non-finite float.
+///
+/// `arbitrary_precision` numbers are text backed and `Number::from_f64` refuses
+/// non-finite values, so the text is set directly. [`write_number`] reaches it
+/// through the retained-text fallback, which prints the same spelling.
+fn non_finite(spelling: &str) -> Value {
+    Value::Number(serde_json::Number::from_string_unchecked(
+        spelling.to_owned(),
+    ))
 }
 
 /// Python's default separators depend on whether output is indented.
@@ -653,5 +825,91 @@ mod tests {
         assert_eq!(float(f64::NAN), "NaN");
         assert_eq!(float(f64::INFINITY), "Infinity");
         assert_eq!(float(f64::NEG_INFINITY), "-Infinity");
+    }
+
+    #[test]
+    fn non_finite_tokens_round_trip_like_cpython() {
+        let cases: &[(&str, &str)] = &[
+            ("[NaN, Infinity, -Infinity]", "[NaN, Infinity, -Infinity]"),
+            (
+                r#"{"a": NaN, "s": "NaN Infinity"}"#,
+                r#"{"a": NaN, "s": "NaN Infinity"}"#,
+            ),
+            ("[1e999, -1e999]", "[Infinity, -Infinity]"),
+            ("NaN", "NaN"),
+            (
+                r#"[{"k": -Infinity}, [NaN]]"#,
+                r#"[{"k": -Infinity}, [NaN]]"#,
+            ),
+        ];
+        for (text, expected) in cases {
+            let value = loads(text).unwrap_or_else(|error| panic!("{text}: {error}"));
+            assert_eq!(dumps(&value, &DumpOpts::default()), *expected, "{text}");
+        }
+        // A dumped infinity parses back to the same infinity.
+        let rendered = dumps(
+            &loads("[1e999, -1e999]").expect("valid JSON"),
+            &DumpOpts::default(),
+        );
+        assert_eq!(rendered, "[Infinity, -Infinity]");
+        assert_eq!(
+            dumps(
+                &loads(&rendered).expect("infinities reload"),
+                &DumpOpts::default()
+            ),
+            rendered
+        );
+    }
+
+    #[test]
+    fn loads_keeps_the_spellings_cpython_rejects() {
+        for text in [
+            "[nan]",
+            "[inf]",
+            "[+Infinity]",
+            "[-NaN]",
+            "[1NaN]",
+            "[InfinityInfinity]",
+            "[Infinityx]",
+            "NaN NaN",
+            "[NaN",
+            "{NaN: 1}",
+        ] {
+            assert!(loads(text).is_err(), "{text} must be rejected");
+        }
+        // Quotes keep the tokens inert: they stay strings.
+        let value = loads(r#"["NaN", "Infinity", "-Infinity"]"#).expect("valid JSON");
+        assert_eq!(
+            dumps(&value, &DumpOpts::default()),
+            r#"["NaN", "Infinity", "-Infinity"]"#
+        );
+    }
+
+    #[test]
+    fn lone_surrogate_escapes_are_rejected() {
+        // CPython keeps an unpaired surrogate in its `str`; a Rust `String`
+        // cannot, so `loads` fails loudly instead of dropping it.
+        assert!(loads(r#"["\ud800"]"#).is_err());
+        assert!(loads(r#"["\udc00"]"#).is_err());
+        assert!(loads(r#"["\ud800x"]"#).is_err());
+        // A real pair still decodes.
+        assert_eq!(
+            dumps(
+                &loads(r#"["\ud83d\ude00"]"#).expect("valid JSON"),
+                &DumpOpts::default()
+            ),
+            r#"["\ud83d\ude00"]"#
+        );
+    }
+
+    #[test]
+    fn deep_nesting_is_rejected() {
+        // CPython parses deeper documents; `serde_json` stops at 128 levels.
+        let ok = format!("{}{}", "[".repeat(127), "]".repeat(127));
+        assert!(loads(&ok).is_ok());
+        let too_deep = format!("{}{}", "[".repeat(128), "]".repeat(128));
+        assert!(loads(&too_deep).is_err());
+        let objects = format!("{}{}{}", r#"{"a":"#.repeat(129), "1", "}".repeat(129));
+        assert!(loads(&objects).is_err());
     }
 }

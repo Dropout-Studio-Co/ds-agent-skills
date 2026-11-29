@@ -5,15 +5,61 @@
 //! combination and compares the bytes with the Rust writer. The corpus holds
 //! unicode (emoji, CJK, astral pairs), control characters, nested empty
 //! containers, float edge cases, integers beyond `u64`, key-order cases,
-//! duplicate keys and 190 deterministic pseudo-random doubles
-//! (`random.Random(20261129)` over raw IEEE-754 bit patterns plus uniform
-//! samples).
+//! duplicate keys, the non-finite literals Python accepts (`NaN`, `Infinity`,
+//! `-Infinity`, plus `1e999` which becomes `Infinity`) and 190 deterministic
+//! pseudo-random doubles (`random.Random(20261129)` over raw IEEE-754 bit
+//! patterns plus uniform samples).
+//!
+//! The oracle needs CPython 3.9 or newer. A missing interpreter fails the test:
+//! set `DS_SKILLS_SKIP_PYTHON_DIFF=1` to skip it deliberately.
 
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use ds_skills::pyjson::{DumpOpts, dumps, loads};
+
+/// Turns the missing-interpreter failure into an explicit opt-out.
+const SKIP_ENV: &str = "DS_SKILLS_SKIP_PYTHON_DIFF";
+
+/// Prints the interpreter version, refusing anything older than 3.9.
+const PYTHON_VERSION: &str = r#"
+import sys
+
+if sys.version_info < (3, 9):
+    sys.exit("python %s is older than 3.9" % sys.version.split()[0])
+print("%d.%d.%d" % sys.version_info[:3])
+"#;
+
+/// The version of the expected CPython oracle, or `None` when the run opted out.
+///
+/// A missing `python3` or an old one is a failure, not a silent skip: the
+/// differential test is the only proof that the writer matches Python. Both
+/// cases print what to do, and `DS_SKILLS_SKIP_PYTHON_DIFF=1` is the only way
+/// out.
+fn python3_or_skip() -> Option<String> {
+    let skipped = std::env::var(SKIP_ENV).as_deref() == Ok("1");
+    let output = match Command::new("python3")
+        .args(["-I", "-c", PYTHON_VERSION])
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) if skipped => {
+            println!("python3 unavailable ({error}); {SKIP_ENV}=1, skipping the differential test");
+            return None;
+        }
+        Err(error) => panic!(
+            "python3 is required by the CPython differential test but could not be run: {error}\n\
+             install Python 3.9 or newer, or set {SKIP_ENV}=1 to skip it deliberately"
+        ),
+    };
+    assert!(
+        output.status.success(),
+        "the CPython differential test needs Python 3.9 or newer: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
 
 fn render(text: &str, opts: &DumpOpts) -> String {
     dumps(&loads(text).expect("corpus line parses"), opts)
@@ -232,6 +278,9 @@ fn corpus_path() -> PathBuf {
 
 #[test]
 fn matches_cpython_json_dumps() {
+    let Some(python_version) = python3_or_skip() else {
+        return;
+    };
     let corpus_path = corpus_path();
     let corpus = std::fs::read_to_string(&corpus_path).expect("corpus file is readable");
     let lines: Vec<&str> = corpus
@@ -255,20 +304,14 @@ fn matches_cpython_json_dumps() {
         .collect::<Vec<_>>();
     let payload = serde_json::json!({ "options": options }).to_string();
 
-    let mut child = match Command::new("python3")
+    let mut child = Command::new("python3")
         .args(["-I", "-c", PYTHON_DUMPS])
         .arg(&corpus_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-    {
-        Ok(child) => child,
-        Err(error) => {
-            println!("python3 unavailable ({error}); skipping the differential test");
-            return;
-        }
-    };
+        .expect("python3 was already verified to run");
     child
         .stdin
         .as_mut()
@@ -305,7 +348,7 @@ fn matches_cpython_json_dumps() {
     }
 
     println!(
-        "matched CPython json.dumps on {} corpus lines x {} option sets = {} documents",
+        "matched CPython {python_version} json.dumps on {} corpus lines x {} option sets = {} documents",
         lines.len(),
         sets.len(),
         expected.len()
