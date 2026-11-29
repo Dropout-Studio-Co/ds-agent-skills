@@ -748,17 +748,28 @@ fn ancestors(me: &str) -> BTreeSet<String> {
 /// PIDs whose working directory is `wt` or under it, minus the excluded set.
 ///
 /// A failed `lsof` is a hard error rather than an empty set: the caller treats a
-/// non-zero exit as a tainted worktree, and an empty set would report a clean
-/// worktree while a leftover process keeps running. `lsof` exits 1 when nothing
-/// matched, which is the one non-zero exit that really means "no targets".
+/// non-zero exit as a tainted worktree, and an empty (or truncated) set would
+/// report a clean worktree while a leftover process keeps running. A non-zero
+/// `lsof` means its list may be incomplete, so only a clean exit is trusted; a
+/// clean run that matched nothing is an empty set. In practice the filter always
+/// matches at least the calling process, whose `cwd` is open, so the refusal
+/// fires only when the process list is genuinely unavailable.
 fn targets(wt: &str, keep: &BTreeSet<String>) -> Result<BTreeSet<String>, String> {
     let account = uid()?;
     let output = Command::new("lsof")
         .args(["-a", "-u", &account, "-d", "cwd", "-Fpn"])
         .output()
-        .map_err(|error| format!("cannot run lsof: {error}"))?;
-    if !output.status.success() && !(output.status.code() == Some(1) && output.stdout.is_empty()) {
-        return Err(format!("lsof failed ({})", output.status));
+        .map_err(|error| {
+            format!(
+                "cannot run lsof ({}): the worktree cannot be confirmed clear",
+                pytext::os_error(&error, Path::new("lsof"))
+            )
+        })?;
+    if !output.status.success() {
+        return Err(format!(
+            "lsof cannot list processes (exit {}): the worktree cannot be confirmed clear",
+            return_code(&output.status)
+        ));
     }
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
     let mut found: BTreeSet<String> = BTreeSet::new();
@@ -777,16 +788,29 @@ fn targets(wt: &str, keep: &BTreeSet<String>) -> Result<BTreeSet<String>, String
     Ok(found)
 }
 
+/// `subprocess.run`'s `returncode`: the exit code, or `-N` for signal `N`.
+fn return_code(status: &std::process::ExitStatus) -> i64 {
+    use std::os::unix::process::ExitStatusExt;
+    match status.code() {
+        Some(code) => i64::from(code),
+        None => -i64::from(status.signal().unwrap_or_default()),
+    }
+}
+
 fn signal(pids: &BTreeSet<String>, name: &str) {
     for pid in pids {
         let _ = Command::new("kill").args(["-s", name, pid]).output();
     }
 }
 
+/// `os.path.realpath` of the worktree, as the text the `lsof` cwd paths use.
+///
+/// Python's `os.path.realpath` never fails: a path that does not exist is
+/// normalised lexically instead of raising like `fs::canonicalize`.
 fn realpath(path: &str) -> String {
-    fs::canonicalize(path)
-        .map(|resolved| resolved.display().to_string())
-        .unwrap_or_else(|_| path.to_string())
+    crate::task_protocol::realpath(Path::new(path))
+        .display()
+        .to_string()
 }
 
 fn pids_or_reap(command: &str, argv: &[String]) -> u8 {

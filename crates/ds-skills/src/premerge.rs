@@ -399,7 +399,7 @@ impl Evidence {
             .args(["diff", "--no-color", "--full-index", &merge_base, sha])
             .output()
             .ok()?;
-        Some((merge_base, pytext::sha256_bytes(&diff.stdout)))
+        Some((merge_base, crate::task_protocol::sha256_hex(&diff.stdout)))
     }
 
     fn bound(&self, row: &Value, key: &str) -> bool {

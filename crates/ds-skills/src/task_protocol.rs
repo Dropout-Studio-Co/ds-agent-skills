@@ -827,29 +827,9 @@ fn user_home(user: &str) -> Option<PathBuf> {
 
 // ------------------------------------------------------------------ python text
 
-/// Python's `str.isspace()`: Unicode whitespace, including `\x1c`-`\x1f`, which
-/// Rust's `char::is_whitespace` leaves out.
-fn py_is_space(letter: char) -> bool {
-    matches!(
-        letter,
-        '\u{9}'..='\u{d}'
-            | '\u{1c}'..='\u{20}'
-            | '\u{85}'
-            | '\u{a0}'
-            | '\u{1680}'
-            | '\u{2000}'..='\u{200a}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202f}'
-            | '\u{205f}'
-            | '\u{3000}'
-    )
-}
-
-/// Python's `str.strip()`.
-fn py_strip(text: &str) -> &str {
-    text.trim_matches(py_is_space)
-}
+// `py_strip` (and the `str.isspace()` set it trims) is shared with the helper
+// ports through [`crate::pytext`], so CPython's whitespace rule exists once.
+use crate::pytext::py_strip;
 
 /// Regex class body matching exactly Python's `\s`.
 const PY_SPACE_CLASS: &str = r"\x09-\x0d\x1c-\x1f \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}";

@@ -120,12 +120,15 @@ if cmd == "row":
 if cmd in ("pids", "reap"):
     # pids WT PID: this user's processes whose cwd is WT or under it, minus PID and its ancestors.
     # reap WT PID: TERM the targets, wait 3 s, SIGSTOP until no unstopped target is left (a stopped process cannot fork; at most
-    # 20 passes), SIGKILL, rescan. Exit 1 with the survivors' PIDs when any target is left: the caller treats the worktree as tainted.
+    # 20 passes), SIGKILL, rescan. Exit 1 with the survivors' PIDs, or a stderr reason when lsof cannot list them; either way tainted.
     import signal; wt, me = os.path.realpath(a[1]), a[2]; keep = set(); p = me
     while p and p not in keep and p != "0":
         keep.add(p); r = subprocess.run(["ps", "-o", "ppid=", "-p", p], capture_output=True, text=True); p = r.stdout.strip()
     def targets():
-        r = subprocess.run(["lsof", "-a", "-u", str(os.getuid()), "-d", "cwd", "-Fpn"], capture_output=True, text=True, errors="replace"); pid = None; out = set()
+        try: r = subprocess.run(["lsof", "-a", "-u", str(os.getuid()), "-d", "cwd", "-Fpn"], capture_output=True, text=True, errors="replace")
+        except OSError as problem: sys.stderr.write("implement_lib.py: %s: cannot run lsof (%s): the worktree cannot be confirmed clear\n" % (cmd, problem)); sys.exit(1)
+        if r.returncode: sys.stderr.write("implement_lib.py: %s: lsof cannot list processes (exit %s): the worktree cannot be confirmed clear\n" % (cmd, r.returncode)); sys.exit(1)
+        pid = None; out = set()
         for l in r.stdout.splitlines():
             if l.startswith("p"): pid = l[1:]
             elif l.startswith("n") and pid and pid not in keep and (l[1:] == wt or l[1:].startswith(wt + "/")): out.add(pid)

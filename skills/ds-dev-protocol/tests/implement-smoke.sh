@@ -44,8 +44,8 @@ printf '{"type": "step_finish", "sessionID": "%s", "part": {"cost": %s}}\n' "$id
 FAKE
 REAL_LSOF=$(command -v lsof) || { echo "implement-smoke: lsof not on PATH" >&2; exit 1; }; export REAL_LSOF; cat > "$T/bin/lsof" <<'FAKE'
 #!/bin/bash
-# Claim one process that can never be signalled (above the PID ceiling, not ours), so the reaper must fail closed.
-[ -e "$T/taint" ] && printf 'p999999\nn%s\n' "$W"; exec "$REAL_LSOF" "$@"
+# Claim one process that can never be signalled (above the PID ceiling, not ours), so the reaper must fail closed; $T/nolsof makes it fail with no list at all.
+[ -e "$T/nolsof" ] && exit 127; [ -e "$T/taint" ] && printf 'p999999\nn%s\n' "$W"; exec "$REAL_LSOF" "$@"
 FAKE
 chmod +x "$T/bin"/* "$T/oc"/*
 export W=$T/wt; R=$T/repo; git init -q -b main "$R"; mkdir -p "$R/src" "$R/tests"
@@ -65,11 +65,10 @@ for kv in sys.argv[4:]:
 open(p, "a").write(json.dumps(d) + "\n")
 PY
 }
-fresh() { rm -f "$T/taint" "$T/runseq"; git -C "$W" reset -q --hard; git -C "$W" clean -qffdx; rm -rf "$E"; mkdir -p "$E"; mkplan p1; : > "$T/calls.log"; unset FAKE_ACTION FAKE_RESUME_ACTION FAKE_COST FAKE_RESUME_COST FAKE_ERR FAKE_ERR_RESUME FAKE_PROBE_MODEL FAKE_PROBE_LEAK FAKE_LEAK FAKE_LEAK_RESUME FAKE_TIN FAKE_TOOLQUOTE FAKE_RESUME_SLEEP IMPL_DEADLINE NOOC NOEV CWD XDG_CACHE_HOME XDG_STATE_HOME; }
+fresh() { rm -f "$T/taint" "$T/nolsof" "$T/runseq"; git -C "$W" reset -q --hard; git -C "$W" clean -qffdx; rm -rf "$E"; mkdir -p "$E"; mkplan p1; : > "$T/calls.log"; unset FAKE_ACTION FAKE_RESUME_ACTION FAKE_COST FAKE_RESUME_COST FAKE_ERR FAKE_ERR_RESUME FAKE_PROBE_MODEL FAKE_PROBE_LEAK FAKE_LEAK FAKE_LEAK_RESUME FAKE_TIN FAKE_TOOLQUOTE FAKE_RESUME_SLEEP IMPL_DEADLINE NOOC NOEV CWD XDG_CACHE_HOME XDG_STATE_HOME; }
 im() { local p="$T/bin:$T/sys:/usr/bin:/bin:/usr/sbin:/sbin"; [ -n "${NOOC:-}" ] || p="$T/oc:$p"
   ( cd "${CWD:-$W}" && if [ -z "${NOEV:-}" ]; then export EVID=$E; else unset EVID; fi; PATH=$p bash "$IM" "$@" ) > "$T/out" 2>&1; IRC=$?; }
 nmodel() { grep -cE '^(opencode|claude) ' "$T/calls.log"; }
-runs() { grep -c '^opencode run ' "$T/calls.log"; }
 clean() { [ -z "$(git -C "$W" status --porcelain --untracked-files=all)" ]; }
 RES='printf "{\"status\": \"done\", \"tests_run\": [\"t\"], \"not_checked\": []}" > .impl/result.json'; SK=it.sk
 # --- preconditions: exit 2, no opencode call ---
@@ -135,8 +134,7 @@ chk "not_checked copied to EVID/impl-<tag>.json" bash -c "[ $IRC = 0 ] && grep -
 fresh; FAKE_ACTION='printf "{\"status\": \"done\", \"not_checked\": \"none\"}" > .impl/result.json' im medium --bootstrap none
 chk "not_checked must be a list" bash -c "[ $IRC = 1 ] && tail -1 '$E/impl.log' | grep -q 'not_checked'"
 # --- outcome checks: exit 1, failed, clean tree, patch saved ---
-fcase() { fresh; FAKE_ACTION=$2 im medium --bootstrap none
-  if [ "$IRC" = 1 ] && tail -1 "$E/impl.log" | grep -q '"status": "failed"' && clean && ls "$E"/impl-*-discarded.patch >/dev/null 2>&1; then ok "fail: $1"; else bad "fail: $1 (rc $IRC)"; fi; }
+fcase() { fresh; FAKE_ACTION=$2 im medium --bootstrap none; if [ "$IRC" = 1 ] && tail -1 "$E/impl.log" | grep -q '"status": "failed"' && clean && ls "$E"/impl-*-discarded.patch >/dev/null 2>&1; then ok "fail: $1"; else bad "fail: $1 (rc $IRC)"; fi; }
 fcase "no result.json" "echo b > src/a.txt; :"
 fcase "path outside the plan files" "echo b > other.txt; $RES"
 fcase ".github file matched only by a directory entry" "mkdir -p .github/workflows; echo x > .github/workflows/x.yml; $RES"
@@ -165,6 +163,8 @@ fresh; FAKE_ACTION="echo planted > src/a.txt; touch '$T/taint'; $RES" im medium 
 chk "survivor after the main run: exit 6, failed row, no result copy, no patch, no bootstrap" bash -c "[ $IRC = 6 ] && tail -1 '$E/impl.log' | grep -q '\"route\": \"deepseek\".*\"status\": \"failed\", \"reason\": \"worktree processes survived' && ! ls '$E'/impl-*-result.json '$E'/*discarded.patch && test ! -e '$T/boot3' && grep -q planted '$W/src/a.txt'"
 fresh; echo '{"status": "start", "step": "main"}' >> "$E/impl.log"; echo junk > "$W/junk.txt"; touch "$T/taint"; im --discard --bootstrap "touch $T/boot4"
 chk "survivor on --discard: exit 6, no reset, no bootstrap" bash -c "[ $IRC = 6 ] && test -e '$W/junk.txt' && test ! -e '$T/boot4'"
+fresh; touch "$T/nolsof"; FAKE_ACTION="$RES" im medium --bootstrap none
+chk "reaper: an lsof that cannot list processes taints the worktree" bash -c "[ $IRC = 6 ] && grep -q 'lsof cannot list processes' '$T/out' && tail -1 '$E/impl.log' | grep -q '\"reason\": \"the process reaper could not confirm'"
 # --- rounds, discard, check ---
 fresh; PS=$(shasum -a 256 "$E/plan-p1.json" | awk '{print $1}'); for i in 1 2 3; do printf '{"step": "main", "round": %s, "plan_sha256": "%s", "route": "deepseek", "status": "failed"}\n' "$i" "$PS" >> "$E/impl.log"; done
 im medium --bootstrap none; chk "round cap: exit 4, no model call, no do-it-yourself" bash -c "[ $IRC = 4 ] && [ \$(grep -cE '^(opencode|claude) ' '$T/calls.log') = 0 ] && ! grep -q 'implement the step yourself' '$IM'"

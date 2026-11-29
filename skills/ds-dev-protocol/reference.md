@@ -76,9 +76,9 @@ Every gate is produced by a T3 Code `delegate_task` child thread; `gate.sh <gate
 - 3: no implementer available; record the blocked external status with `Routes tried:`; never call another model.
 - 4: round cap; re-plan.
 - 5: escalate through `EVID/escalation-<tag>.md` and `--notes`, or re-plan.
-- 6: worktree processes survived; read, run, bootstrap or commit nothing from that worktree, remove it from the main checkout with `git worktree remove --force <wt>`, never reuse the path, continue from the last accepted commit in a fresh worktree, and record the PIDs in `PROGRESS.md` and the report.
+- 6: worktree processes survived, or `lsof` could not list this user's processes so the worktree could not be confirmed clear; read, run, bootstrap or commit nothing from that worktree, remove it from the main checkout with `git worktree remove --force <wt>`, never reuse the path, continue from the last accepted commit in a fresh worktree, and record the PIDs in `PROGRESS.md` and the report.
 
-Run nothing else in the worktree during a run: the runner stops every process whose working directory is inside it (exit 6 if one survives). After a killed run, `implement.sh --discard --bootstrap <cmd|none>` resets the worktree; resets wipe ignored files, so the bootstrap (from AGENTS.md/CLAUDE.md/README, recorded in `PROGRESS.md`) must recreate them.
+Run nothing else in the worktree during a run: the runner stops every process whose working directory is inside it (exit 6 if one survives, or if the process list cannot be read). After a killed run, `implement.sh --discard --bootstrap <cmd|none>` resets the worktree; resets wipe ignored files, so the bootstrap (from AGENTS.md/CLAUDE.md/README, recorded in `PROGRESS.md`) must recreate them.
 
 ## Conductor parent-thread recovery
 

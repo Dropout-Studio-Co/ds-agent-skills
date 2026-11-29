@@ -1862,17 +1862,15 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
             );
         }
     };
-    let Some(payload) = pytext::loads(&record_text) else {
-        let problem = crate::routing::py_loads(&record_text)
-            .err()
-            .unwrap_or_else(|| "Expecting value".to_string());
-        stop!(
+    let payload = match pytext::loads_message(&record_text) {
+        Ok(payload) => payload,
+        Err(problem) => stop!(
             2,
             with_obs(vec![(
                 "reason",
                 format!("--record is not readable JSON: {problem}"),
             )])
-        );
+        ),
     };
     if payload.is_object() {
     } else {
@@ -1891,20 +1889,15 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
     let schema = match fs::read(&schema_path) {
         Ok(bytes) => {
             let text = String::from_utf8_lossy(&bytes);
-            match pytext::loads(&text) {
-                Some(schema) => schema,
-                None => {
-                    let problem = crate::routing::py_loads(&text)
-                        .err()
-                        .unwrap_or_else(|| "Expecting value".to_string());
-                    stop!(
-                        2,
-                        with_obs(vec![(
-                            "reason",
-                            format!("gate schema unavailable: {problem}"),
-                        )])
-                    );
-                }
+            match pytext::loads_message(&text) {
+                Ok(schema) => schema,
+                Err(problem) => stop!(
+                    2,
+                    with_obs(vec![(
+                        "reason",
+                        format!("gate schema unavailable: {problem}"),
+                    )])
+                ),
             }
         }
         Err(error) => {

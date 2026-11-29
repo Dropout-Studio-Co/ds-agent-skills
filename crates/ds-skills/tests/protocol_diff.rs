@@ -380,7 +380,7 @@ impl Sandbox {
                 .unwrap_or_default();
             if is_gate_file_name(&name) {
                 tokens.push((
-                    ds_skills::pytext::sha256_bytes(bytes),
+                    ds_skills::task_protocol::sha256_hex(bytes),
                     "<GATE_SHA>".to_string(),
                 ));
             }
@@ -2258,7 +2258,7 @@ fn diff_sha(repo: &Path, base: &str, head: &str) -> String {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .output()
         .expect("git diff");
-    ds_skills::pytext::sha256_bytes(&output.stdout)
+    ds_skills::task_protocol::sha256_hex(&output.stdout)
 }
 
 #[test]
@@ -3122,7 +3122,7 @@ fn premerge_carry_refuses_an_empty_diff() {
         "file_sha256": review_sha,
         "base_ref": "origin/main",
         "base_sha": earlier,
-        "diff_sha256": ds_skills::pytext::sha256_bytes(b""),
+        "diff_sha256": ds_skills::task_protocol::sha256_hex(b""),
         "route": contracts.route.clone(),
         "model": contracts.model.clone(),
         "effort": contracts.effort.clone(),

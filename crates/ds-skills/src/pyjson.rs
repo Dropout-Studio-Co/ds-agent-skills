@@ -846,7 +846,7 @@ fn push_unicode_escape(out: &mut String, code: u32) {
 
 /// Python's `float.__repr__`: shortest round-trip digits, scientific notation
 /// outside decimal exponents `-4..16`, integral values keep a `.0`.
-fn format_float(number: f64) -> String {
+pub fn format_float(number: f64) -> String {
     if number.is_nan() {
         return "NaN".to_string();
     }

@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::{Map, Number, Value};
 
 use crate::pyjson::{self, DumpOpts};
+use crate::pytext::basename;
 
 /// First marker line of the generated `SKILL.md` routing block.
 pub const START: &str = "<!-- routing:start -->";
@@ -128,14 +129,8 @@ pub fn abspath(path: &Path) -> PathBuf {
     out
 }
 
-fn basename(path: &Path) -> String {
-    path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
 /// Python's `OSError` text: `[Errno 2] No such file or directory: '<path>'`.
-fn os_error(error: &std::io::Error, path: &Path) -> String {
+pub fn os_error(error: &std::io::Error, path: &Path) -> String {
     match error.raw_os_error() {
         Some(code) => format!("[Errno {code}] {}: '{}'", strerror(code), path.display()),
         None => error.to_string(),
@@ -150,8 +145,8 @@ fn strerror(code: i32) -> String {
         .to_string()
 }
 
-/// Python's `repr()` for the values `routing.json` can hold.
-fn py_repr(value: &Value) -> String {
+/// Python's `repr()` for the values these helpers handle.
+pub fn py_repr(value: &Value) -> String {
     match value {
         Value::Null => "None".to_string(),
         Value::Bool(true) => "True".to_string(),
@@ -173,7 +168,7 @@ fn py_repr(value: &Value) -> String {
 }
 
 /// Python's `repr()` for a string: single quotes unless that would need escaping.
-fn py_repr_str(text: &str) -> String {
+pub fn py_repr_str(text: &str) -> String {
     let quote = if text.contains('\'') && !text.contains('"') {
         '"'
     } else {
@@ -207,7 +202,7 @@ fn py_repr_str(text: &str) -> String {
 }
 
 /// Python's `str()` for one JSON value.
-fn py_str(value: &Value) -> String {
+pub fn py_str(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
         other => py_repr(other),
