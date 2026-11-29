@@ -175,7 +175,9 @@ fn newline_indent(indent: usize, level: usize) -> String {
 }
 
 fn write_number(out: &mut String, number: &serde_json::Number) {
-    if let Some(int) = number.as_i64() {
+    if let Some(integer) = exact_integer(number.as_str()) {
+        out.push_str(&integer);
+    } else if let Some(int) = number.as_i64() {
         out.push_str(&int.to_string());
     } else if let Some(uint) = number.as_u64() {
         out.push_str(&uint.to_string());
@@ -190,6 +192,32 @@ fn write_number(out: &mut String, number: &serde_json::Number) {
             Err(_) => out.push_str(&text),
         }
     }
+}
+
+/// Exact rendering of a JSON integer literal, or `None` for float literals.
+///
+/// Python parses integers of any size into `int` and prints them verbatim, so
+/// `123456789012345678901234567890` stays exact. Without this, such a number
+/// only reaches [`format_float`], which would print `1.2345678901234568e+29`.
+///
+/// `arbitrary_precision` keeps the source text, so the check is on the text
+/// itself: optional `-` then digits, with no `.`, `e` or `E`. Python's `int`
+/// normalises the sign of zero and drops leading zeros, so `-0` becomes `0`.
+fn exact_integer(text: &str) -> Option<String> {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return Some(String::from("0"));
+    }
+    let mut out = String::with_capacity(text.len());
+    if text.starts_with('-') {
+        out.push('-');
+    }
+    out.push_str(trimmed);
+    Some(out)
 }
 
 const HEX_DIGITS: [u8; 16] = *b"0123456789abcdef";
@@ -601,6 +629,23 @@ mod tests {
             dumps(&value, &DumpOpts::default()),
             "[1.0, 1000000000000000.0, -0.0]"
         );
+    }
+
+    #[test]
+    fn out_of_range_integers_print_exactly() {
+        // Python ints are unbounded, so `json.dumps` repeats the digits as-is.
+        let text = "[123456789012345678901234567890, 18446744073709551616, \
+                    -123456789012345678901234567890, -0]";
+        assert_eq!(
+            dumps(&loads(text).expect("valid JSON"), &DumpOpts::default()),
+            "[123456789012345678901234567890, 18446744073709551616, \
+             -123456789012345678901234567890, 0]"
+        );
+        assert_eq!(exact_integer("-0").as_deref(), Some("0"));
+        assert_eq!(exact_integer("007").as_deref(), Some("7"));
+        assert_eq!(exact_integer("1.0"), None);
+        assert_eq!(exact_integer("1e999"), None);
+        assert_eq!(exact_integer("-1E+2"), None);
     }
 
     #[test]

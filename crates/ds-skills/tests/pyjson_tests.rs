@@ -4,9 +4,10 @@
 //! `json.dumps` over `tests/fixtures/json_corpus.jsonl` for every option
 //! combination and compares the bytes with the Rust writer. The corpus holds
 //! unicode (emoji, CJK, astral pairs), control characters, nested empty
-//! containers, float edge cases, large integers, key-order cases, duplicate
-//! keys and 190 deterministic pseudo-random doubles (`random.Random(20261129)`
-//! over raw IEEE-754 bit patterns plus uniform samples).
+//! containers, float edge cases, integers beyond `u64`, key-order cases,
+//! duplicate keys and 190 deterministic pseudo-random doubles
+//! (`random.Random(20261129)` over raw IEEE-754 bit patterns plus uniform
+//! samples).
 
 use std::io::Write;
 use std::path::PathBuf;
