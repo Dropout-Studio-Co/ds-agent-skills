@@ -62,18 +62,13 @@ jobs:
 
       # The behaviour eval suite builds ds-skills from this checkout and drives
       # run.sh with it. Both modes run: the Python helpers and their ports.
-      # DS_SKIP_TIMING_FIXTURE drops only the timing-dependent review-race
-      # repro in fixture-check.sh (tracked separately; it flakes on main too).
       - name: eval tests (default mode)
         run: python3 -I -B -m unittest discover -s skills/ds-dev-protocol/tests -p test_evals.py
-        env:
-          DS_SKIP_TIMING_FIXTURE: "1"
 
       - name: eval tests (DS_IMPL=rust)
         run: python3 -I -B -m unittest discover -s skills/ds-dev-protocol/tests -p test_evals.py
         env:
           DS_IMPL: rust
-          DS_SKIP_TIMING_FIXTURE: "1"
 
       # implement.sh bounds each model call with timeout(1); the macOS image may ship
       # only GNU gtimeout, so expose it as timeout for this job.
@@ -89,5 +84,3 @@ jobs:
 
       - name: ds-dev-protocol smoke tests
         run: bash skills/ds-dev-protocol/tests/smoke.sh
-        env:
-          DS_SKIP_TIMING_FIXTURE: "1"
