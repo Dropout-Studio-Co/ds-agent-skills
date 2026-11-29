@@ -106,10 +106,19 @@ fn status_is(value: &Value, wanted: &[&str]) -> bool {
     value.as_str().is_some_and(|text| wanted.contains(&text))
 }
 
-fn append(path: &Path, text: &str) {
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = file.write_all(text.as_bytes());
-    }
+/// Append one line to a log file.
+///
+/// The callers that record gate evidence treat a failure as fatal: Python's
+/// `open(...).write(...)` raises there, and a gate that cannot log its row must
+/// not report a verdict.
+fn append(path: &Path, text: &str) -> Result<(), String> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|error| format!("cannot append to {}: {error}", path.display()))?;
+    file.write_all(text.as_bytes())
+        .map_err(|error| format!("cannot append to {}: {error}", path.display()))
 }
 
 /// `git(...)` with the inherited working directory: stdout stripped, `None`
@@ -221,7 +230,7 @@ struct Log {
 }
 
 impl Log {
-    fn emit(&self, triggers: &[String], fields: Vec<(&'static str, Value)>) {
+    fn emit(&self, triggers: &[String], fields: Vec<(&'static str, Value)>) -> Result<(), String> {
         let mut row = Map::new();
         row.insert("ts".into(), Value::String(pytext::now()));
         row.insert(
@@ -290,13 +299,21 @@ impl Log {
                 ..DumpOpts::default()
             },
         );
-        append(&self.evid.join("gates.log"), &format!("{rendered}\n"));
+        append(&self.evid.join("gates.log"), &format!("{rendered}\n"))
     }
 
     /// Record one row and return the shell exit code.
+    ///
+    /// A row that cannot be appended fails the command with exit 1: CPython
+    /// raises out of `main()` there, so the shell sees a failure and no verdict.
     fn stop(&self, triggers: &[String], code: u8, fields: Vec<(&'static str, Value)>) -> u8 {
-        self.emit(triggers, fields);
-        code
+        match self.emit(triggers, fields) {
+            Ok(()) => code,
+            Err(problem) => {
+                eprintln!("gate_lib.py: {problem}");
+                1
+            }
+        }
     }
 }
 
@@ -1030,7 +1047,9 @@ fn log_metrics(evid: &Path, args: &Args, payload: &Value, model: &str, round_no:
     {
         return;
     }
-    append(&path, &lines);
+    // Python wraps this whole block in `except OSError: return`, so the metrics
+    // log stays best-effort: only the audit rows are fatal.
+    let _ = append(&path, &lines);
 }
 
 // ---------------------------------------------------------------------------
@@ -1687,13 +1706,17 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
                 ])
             );
         };
-        log.emit(
+        if let Err(problem) = log.emit(
             &triggers,
             with_obs(vec![
                 ("status", "invalid".into()),
                 ("reason", "usage_limit".into()),
             ]),
-        );
+        ) {
+            // CPython raises here, so the retry message is never printed.
+            eprintln!("gate_lib.py: {problem}");
+            return 1;
+        }
         let account = if instance_text.is_empty() {
             "unknown"
         } else {
@@ -2020,14 +2043,10 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
         },
     );
     let target = evid.join(&name);
-    if fs::write(&target, format!("{rendered}\n")).is_err() {
-        stop!(
-            2,
-            with_obs(vec![(
-                "reason",
-                format!("cannot write {}", target.display()),
-            )])
-        );
+    if let Err(error) = fs::write(&target, format!("{rendered}\n")) {
+        // CPython's write raises before any row is logged.
+        eprintln!("gate_lib.py: cannot write {}: {error}", target.display());
+        return 1;
     }
 
     let count = |names: &[&str]| -> Value {
@@ -2056,7 +2075,10 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
     ];
     // The row records the routed model, effort and driver kind; the observed
     // values were checked against them above, and Python does not log them.
-    log.emit(&triggers, fields);
+    if let Err(problem) = log.emit(&triggers, fields) {
+        eprintln!("gate_lib.py: {problem}");
+        return 1;
+    }
     log_metrics(&evid, &log.args, &payload, &model, round_no);
 
     println!(

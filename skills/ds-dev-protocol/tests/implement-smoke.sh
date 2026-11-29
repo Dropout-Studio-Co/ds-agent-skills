@@ -2,13 +2,11 @@
 # tests/implement-smoke.sh - fakes-only tests for the routing-driven scripts/implement.sh; temp HOME, no model call, no network.
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P); IM=$ROOT/scripts/implement.sh
-T=$(mktemp -d "${TMPDIR:-/tmp}/impl-smoke.XXXXXX"); T=$(cd "$T" && pwd -P); FAILED=0 OUTSIDE=0
-trap '[ "$OUTSIDE" = 0 ] || kill "$OUTSIDE" 2>/dev/null; rm -rf "$T"' EXIT
+T=$(mktemp -d "${TMPDIR:-/tmp}/impl-smoke.XXXXXX"); T=$(cd "$T" && pwd -P); FAILED=0 OUTSIDE=0; trap '[ "$OUTSIDE" = 0 ] || kill "$OUTSIDE" 2>/dev/null; rm -rf "$T"' EXIT
 ok() { printf 'ok   impl: %s\n' "$1"; }; bad() { printf 'FAIL impl: %s\n' "$1"; FAILED=1; [ -z "${CI:-}" ] || [ ! -f "$T/out" ] || sed 's/^/  | /' "$T/out" | tail -n 20; }
 chk() { local d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
 . "$(dirname "$0")/ds-skills-env.sh"; rt() { ds_skills routing --skill-dir "$ROOT" "$@"; }; IFS=$'\t' read -r IR IP IMDL ID IE IPIN IDK ICM <<< "$(rt impl-tsv)"; IFS=$'\t' read -r PN PR PM PO PDK <<< "$(rt gate-tsv plan)"
-export T HOME=$T/home; EVR=$HOME/.local/state/dev-evidence; E=$EVR/task
-PLANEFF=$(rt effort plan medium); PA0=neon-a; PMODEL=$PM
+export T HOME=$T/home; EVR=$HOME/.local/state/dev-evidence; E=$EVR/task; PLANEFF=$(rt effort plan medium); PA0=neon-a; PMODEL=$PM
 export DEF_PROVIDER="$IP" DEF_ID="$ID" DEF_VARIANT="$IE" PM PR PA0 PDK PLANEFF
 mkdir -p "$E" "$T/bin" "$T/oc" "$T/sys"; ln -s "$(command -v python3)" "$T/sys/python3"; TO=$(command -v timeout) || { echo "implement-smoke: timeout(1) not on PATH" >&2; exit 1; }; case $TO in /usr/bin/timeout|/bin/timeout) ;; *) ln -s "$TO" "$T/sys/timeout" ;; esac
 cat > "$T/oc/opencode" <<'FAKE'
@@ -47,11 +45,11 @@ REAL_LSOF=$(command -v lsof) || { echo "implement-smoke: lsof not on PATH" >&2; 
 # Claim one process that can never be signalled (above the PID ceiling, not ours), so the reaper must fail closed; $T/nolsof makes it fail with no list at all.
 [ -e "$T/nolsof" ] && exit 127; [ -e "$T/taint" ] && printf 'p999999\nn%s\n' "$W"; exec "$REAL_LSOF" "$@"
 FAKE
+printf '#!/bin/bash\n[ -e "$T/nops" ] && exit 127\nexec "%s" "$@"\n' "$(command -v ps)" > "$T/bin/ps"
 chmod +x "$T/bin"/* "$T/oc"/*
-export W=$T/wt; R=$T/repo; git init -q -b main "$R"; mkdir -p "$R/src" "$R/tests"
-printf 'a\n' > "$R/src/a.txt"; printf "it('x', () => {})\n" > "$R/tests/a.test.js"; printf '{"devDependencies": {}}\n' > "$R/package.json"
-printf 'lock\n' > "$R/bun.lock"; printf '*.ok\nignored.txt\n' > "$R/.gitignore"
-git -C "$R" add -A; git -C "$R" -c user.name=t -c user.email=t@e commit -qm base; git -C "$R" worktree add -q --detach "$W"
+export W=$T/wt; R=$T/repo; git init -q -b main "$R"; mkdir -p "$R/src" "$R/tests"; printf 'a\n' > "$R/src/a.txt"
+printf "it('x', () => {})\n" > "$R/tests/a.test.js"; printf '{"devDependencies": {}}\n' > "$R/package.json"; printf 'lock\n' > "$R/bun.lock"
+printf '*.ok\nignored.txt\n' > "$R/.gitignore"; git -C "$R" add -A; git -C "$R" -c user.name=t -c user.email=t@e commit -qm base; git -C "$R" worktree add -q --detach "$W"
 # mkplan NAME [field=value ...]: a T3-verified Neon plan row (route/model/provenance/engine) that `ds-skills implement plan` accepts.
 mkplan() { local f=plan-$1.json; shift; local fs fld
   printf '{"structured_output": {"gate": "plan", "tier": "medium", "acceptance_criteria": ["ac"], "design": "d-%s", "files": ["src/a.txt", "src/b.txt", "tests/", "docs/", "package.json", "bun.lock", ".github/"], "tests": ["t"]}}\n' "${f%.json}" > "$E/$f"; fs=$(shasum -a 256 "$E/$f" | awk '{print $1}')
@@ -65,7 +63,7 @@ for kv in sys.argv[4:]:
 open(p, "a").write(json.dumps(d) + "\n")
 PY
 }
-fresh() { rm -f "$T/taint" "$T/nolsof" "$T/runseq"; git -C "$W" reset -q --hard; git -C "$W" clean -qffdx; rm -rf "$E"; mkdir -p "$E"; mkplan p1; : > "$T/calls.log"; unset FAKE_ACTION FAKE_RESUME_ACTION FAKE_COST FAKE_RESUME_COST FAKE_ERR FAKE_ERR_RESUME FAKE_PROBE_MODEL FAKE_PROBE_LEAK FAKE_LEAK FAKE_LEAK_RESUME FAKE_TIN FAKE_TOOLQUOTE FAKE_RESUME_SLEEP IMPL_DEADLINE NOOC NOEV CWD XDG_CACHE_HOME XDG_STATE_HOME; }
+fresh() { rm -f "$T/taint" "$T/nolsof" "$T/nops" "$T/runseq"; git -C "$W" reset -q --hard; git -C "$W" clean -qffdx; rm -rf "$E"; mkdir -p "$E"; mkplan p1; : > "$T/calls.log"; unset FAKE_ACTION FAKE_RESUME_ACTION FAKE_COST FAKE_RESUME_COST FAKE_ERR FAKE_ERR_RESUME FAKE_PROBE_MODEL FAKE_PROBE_LEAK FAKE_LEAK FAKE_LEAK_RESUME FAKE_TIN FAKE_TOOLQUOTE FAKE_RESUME_SLEEP IMPL_DEADLINE NOOC NOEV CWD XDG_CACHE_HOME XDG_STATE_HOME; }
 im() { local p="$T/bin:$T/sys:/usr/bin:/bin:/usr/sbin:/sbin"; [ -n "${NOOC:-}" ] || p="$T/oc:$p"
   ( cd "${CWD:-$W}" && if [ -z "${NOEV:-}" ]; then export EVID=$E; else unset EVID; fi; PATH=$p bash "$IM" "$@" ) > "$T/out" 2>&1; IRC=$?; }
 nmodel() { grep -cE '^(opencode|claude) ' "$T/calls.log"; }
@@ -165,6 +163,8 @@ fresh; echo '{"status": "start", "step": "main"}' >> "$E/impl.log"; echo junk > 
 chk "survivor on --discard: exit 6, no reset, no bootstrap" bash -c "[ $IRC = 6 ] && test -e '$W/junk.txt' && test ! -e '$T/boot4'"
 fresh; touch "$T/nolsof"; FAKE_ACTION="$RES" im medium --bootstrap none
 chk "reaper: an lsof that cannot list processes taints the worktree" bash -c "[ $IRC = 6 ] && grep -q 'lsof cannot list processes' '$T/out' && tail -1 '$E/impl.log' | grep -q '\"reason\": \"the process reaper could not confirm'"
+fresh; touch "$T/nops"; FAKE_ACTION="$RES" im medium --bootstrap none
+chk "reaper: a ps that cannot report the parent chain taints the worktree" bash -c "[ $IRC = 6 ] && grep -q 'ps cannot report the parent chain' '$T/out' && tail -1 '$E/impl.log' | grep -q '\"reason\": \"the process reaper could not confirm'"
 # --- rounds, discard, check ---
 fresh; PS=$(shasum -a 256 "$E/plan-p1.json" | awk '{print $1}'); for i in 1 2 3; do printf '{"step": "main", "round": %s, "plan_sha256": "%s", "route": "deepseek", "status": "failed"}\n' "$i" "$PS" >> "$E/impl.log"; done
 im medium --bootstrap none; chk "round cap: exit 4, no model call, no do-it-yourself" bash -c "[ $IRC = 4 ] && [ \$(grep -cE '^(opencode|claude) ' '$T/calls.log') = 0 ] && ! grep -q 'implement the step yourself' '$IM'"

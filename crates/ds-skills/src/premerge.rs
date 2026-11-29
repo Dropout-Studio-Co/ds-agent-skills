@@ -171,42 +171,56 @@ fn fail(out: &mut Vec<String>, text: impl Into<String>) {
 // Tier floor
 // ---------------------------------------------------------------------------
 
-fn ascii_space(byte: u8) -> bool {
-    byte.is_ascii_whitespace()
-}
-
-fn is_word(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
 /// `re.findall(r"\bTier:\s*\**\s*(low|medium|high)\b", text, re.I)`, lowercased.
-fn tier_lines(path: &str) -> Vec<String> {
+///
+/// CPython's `\s` is `str.isspace`, its `\b` is `str.isalnum()`, and its `re.I`
+/// folds U+0130/U+0131 onto `i`, U+017F onto `s` and U+212A onto `k`; all three
+/// are applied per character here. The helper then lowercases the *matched text*
+/// with `str.lower()` and looks it up in `RANK`, so a tier spelled with a dotted
+/// or dotless `i` is a `KeyError` there — a hard failure, mirrored here.
+fn tier_lines(path: &str) -> Result<Vec<String>, String> {
     let Some(text) = pytext::read_text(Path::new(path)) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let bytes = text.as_bytes();
+    let letters: Vec<char> = text.chars().collect();
     let mut found: Vec<String> = Vec::new();
     let mut index = 0usize;
-    while index + 5 <= bytes.len() {
-        if bytes[index..index + 5].eq_ignore_ascii_case(b"tier:")
-            && (index == 0 || !is_word(bytes[index - 1]))
-        {
+    while index + 5 <= letters.len() {
+        let keyword_folds = letters[index..index + 5]
+            .iter()
+            .map(|letter| pytext::ignore_case(*letter))
+            .eq("tier:".chars());
+        let at_boundary = index == 0 || !pytext::is_word_char(letters[index - 1]);
+        if keyword_folds && at_boundary {
             let mut cursor = index + 5;
-            while cursor < bytes.len() && ascii_space(bytes[cursor]) {
+            while cursor < letters.len() && pytext::py_isspace(letters[cursor]) {
                 cursor += 1;
             }
-            while cursor < bytes.len() && bytes[cursor] == b'*' {
+            while cursor < letters.len() && letters[cursor] == '*' {
                 cursor += 1;
             }
-            while cursor < bytes.len() && ascii_space(bytes[cursor]) {
+            while cursor < letters.len() && pytext::py_isspace(letters[cursor]) {
                 cursor += 1;
             }
             for word in ["low", "medium", "high"] {
                 let end = cursor + word.len();
-                if end <= bytes.len()
-                    && bytes[cursor..end].eq_ignore_ascii_case(word.as_bytes())
-                    && (end == bytes.len() || !is_word(bytes[end]))
-                {
+                let word_folds = end <= letters.len()
+                    && letters[cursor..end]
+                        .iter()
+                        .map(|letter| pytext::ignore_case(*letter))
+                        .eq(word.chars());
+                let ends_at_boundary = end == letters.len()
+                    || (end < letters.len() && !pytext::is_word_char(letters[end]));
+                if word_folds && ends_at_boundary {
+                    if letters[cursor..end]
+                        .iter()
+                        .any(|letter| matches!(*letter, '\u{130}' | '\u{131}'))
+                    {
+                        let spelled: String = letters[cursor..end].iter().collect();
+                        return Err(format!(
+                            "the tier {spelled} in {path} does not lowercase to a ranked tier"
+                        ));
+                    }
                     found.push(word.to_string());
                     break;
                 }
@@ -214,12 +228,17 @@ fn tier_lines(path: &str) -> Vec<String> {
         }
         index += 1;
     }
-    found
+    Ok(found)
 }
 
 fn tiers_command(plan: &str, recheck: &str) -> u8 {
-    let plans = tier_lines(plan);
-    let checks = tier_lines(recheck);
+    let (plans, checks) = match (tier_lines(plan), tier_lines(recheck)) {
+        (Ok(plans), Ok(checks)) => (plans, checks),
+        (Err(problem), _) | (_, Err(problem)) => {
+            eprintln!("premerge_lib.py: tiers: {problem}");
+            return 1;
+        }
+    };
     let highest = |values: &[String]| -> Option<String> {
         let mut best: Option<(u8, String)> = None;
         for value in values {
@@ -940,14 +959,18 @@ impl Evidence {
                         "CARRY {gate} {} -> {key}",
                         field_text(source.get("key"))
                     ));
-                    log_carry(
+                    if let Err(problem) = log_carry(
                         &self.evid,
                         gate,
                         &tier,
                         &key,
                         &tid,
                         &field_text(source.get("key")),
-                    );
+                    ) {
+                        // CPython raises out of the audit here, so nothing is
+                        // printed and the command exits 1.
+                        self.record_fatal(problem);
+                    }
                     res.insert(gate.to_string(), (self.ep(&source), source));
                 }
                 None => fail(
@@ -1241,7 +1264,14 @@ fn trigger_tag_ok(gate: &str, tag: &str) -> bool {
 
 /// One `carry` row: the Python helper's key order, with `effort_triggers`
 /// before the extra `provider` and `task_id`.
-fn log_carry(evid: &Path, gate: &str, tier: &str, key: &str, tid: &str, from: &str) {
+fn log_carry(
+    evid: &Path,
+    gate: &str,
+    tier: &str,
+    key: &str,
+    tid: &str,
+    from: &str,
+) -> Result<(), String> {
     let mut row = Map::new();
     row.insert("ts".into(), Value::String(pytext::now()));
     for field in FIELDS.iter().skip(1) {
@@ -1264,14 +1294,16 @@ fn log_carry(evid: &Path, gate: &str, tier: &str, key: &str, tid: &str, from: &s
         Value::String(format!("carried from {from}")),
     );
     let rendered = pyjson::dumps(&Value::Object(row), &DumpOpts::default());
-    if let Ok(mut file) = fs::OpenOptions::new()
+    let log = evid.join("gates.log");
+    let mut file = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(evid.join("gates.log"))
-    {
-        use std::io::Write;
-        let _ = file.write_all(format!("{rendered}\n").as_bytes());
-    }
+        .open(&log)
+        .map_err(|error| format!("cannot append to {}: {error}", log.display()))?;
+    use std::io::Write;
+    file.write_all(format!("{rendered}\n").as_bytes())
+        .map_err(|error| format!("cannot append to {}: {error}", log.display()))?;
+    Ok(())
 }
 
 fn evidence_command(setup: &Setup, argv: &[String]) -> u8 {

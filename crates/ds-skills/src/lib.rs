@@ -8,7 +8,11 @@
 #![forbid(unsafe_code)]
 
 /// Version of the CLI contract announced by `ds-skills --contract`.
-pub const CONTRACT: u32 = 1;
+///
+/// Bumped to 2 with the `gate`, `implement` and `premerge` subcommands and the
+/// fail-closed reaper: `scripts/ds-skills.sh` refuses anything older, because a
+/// contract-1 binary has no such subcommand and its reaper fails open.
+pub const CONTRACT: u32 = 2;
 
 pub mod depup;
 pub mod evals;

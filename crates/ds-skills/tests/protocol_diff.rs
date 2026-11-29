@@ -292,6 +292,20 @@ impl Sandbox {
         stdin: Option<&str>,
         node: bool,
     ) -> Outcome {
+        self.run_env(script, command, args, stdin, node, &[])
+    }
+
+    /// [`run`] with extra environment entries, for the guards whose behaviour
+    /// depends on what `PATH` can reach (the `ps`/`lsof` reaper).
+    fn run_env(
+        &self,
+        script: Option<&str>,
+        command: Option<&str>,
+        args: &[String],
+        stdin: Option<&str>,
+        node: bool,
+        envs: &[(&str, String)],
+    ) -> Outcome {
         let mut process = match (script, command) {
             (Some(script), _) => {
                 let mut process = Command::new("python3");
@@ -324,6 +338,9 @@ impl Sandbox {
             } else {
                 Stdio::null()
             });
+        for (key, value) in envs {
+            process.env(key, value);
+        }
         process.env(
             "T3_ACP_MCP_NODE",
             if node {
@@ -491,6 +508,51 @@ fn compare(
     sandbox.reset();
     let rust = sandbox.run(None, Some(command), args, None, node);
     if python != rust {
+        failures.push(describe(label, &python, &rust));
+    }
+    python
+}
+
+/// [`compare`] with extra environment entries.
+fn compare_env(
+    sandbox: &Sandbox,
+    label: &str,
+    script: &str,
+    command: &str,
+    args: &[String],
+    envs: &[(&str, String)],
+    failures: &mut Vec<String>,
+) -> Outcome {
+    sandbox.reset();
+    let python = sandbox.run_env(Some(script), None, args, None, false, envs);
+    sandbox.reset();
+    let rust = sandbox.run_env(None, Some(command), args, None, false, envs);
+    if python != rust {
+        failures.push(describe(label, &python, &rust));
+    }
+    python
+}
+
+/// Compare one command where CPython's own failure mode is a traceback.
+///
+/// The exit code, the stdout and every file are compared; stderr is not, because
+/// CPython reports a raised exception as a traceback whose text cannot be
+/// byte-identical to the port's message. What the shell consumes is the failure
+/// and the empty stdout, and both are under test here.
+fn compare_partial(
+    sandbox: &Sandbox,
+    label: &str,
+    script: &str,
+    command: &str,
+    args: &[String],
+    envs: &[(&str, String)],
+    failures: &mut Vec<String>,
+) -> Outcome {
+    sandbox.reset();
+    let python = sandbox.run_env(Some(script), None, args, None, false, envs);
+    sandbox.reset();
+    let rust = sandbox.run_env(None, Some(command), args, None, false, envs);
+    if python.code != rust.code || python.stdout != rust.stdout || python.files != rust.files {
         failures.push(describe(label, &python, &rust));
     }
     python
@@ -997,6 +1059,30 @@ fn gate_refusals_match_the_python_helper() {
             case.label
         );
     }
+
+    // A gates.log that cannot be appended fails the gate with no verdict, like
+    // Python's raise: a refusal that cannot be logged is never silently dropped.
+    let sandbox = new_sandbox("gate-logdir");
+    fs::create_dir_all(sandbox.pristine().join("evid/gates.log")).expect("dir as log");
+    let built = gate_args(
+        &sandbox,
+        "review",
+        "medium",
+        "k",
+        &[
+            ("--log-invalid", String::new()),
+            ("--reason", "probe".into()),
+        ],
+    );
+    compare_partial(
+        &sandbox,
+        "gates.log as a directory",
+        "gate_lib.py",
+        "gate",
+        &built,
+        &[],
+        &mut failures,
+    );
 
     failures.sort();
     assert!(
@@ -1987,6 +2073,80 @@ fn implement_helpers_match_the_python_helper() {
         );
     }
 
+    // A `ps` that cannot report the parent chain is a hard error, exactly like a
+    // failing `lsof`: an empty ancestor set would let the reaper signal its own
+    // caller. The fake `ps` exits 1 and leaves the rest of `PATH` alone.
+    let sandbox = new_sandbox("implement-ps-fails");
+    let fake = sandbox.pristine().join("psbin");
+    fs::create_dir_all(&fake).expect("fake bin");
+    fs::write(fake.join("ps"), "#!/bin/sh\nexit 1\n").expect("fake ps");
+    set_executable(&fake.join("ps"));
+    fs::create_dir_all(sandbox.pristine().join("empty")).expect("empty dir");
+    let path = format!(
+        "{}:{}",
+        fake.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    for command in ["pids", "reap"] {
+        compare_env(
+            &sandbox,
+            &format!("{command} without a usable ps"),
+            "implement_lib.py",
+            "implement",
+            &args(&[
+                command,
+                &sandbox.work().join("empty").display().to_string(),
+                "1",
+            ]),
+            &[("PATH", path.clone())],
+            &mut failures,
+        );
+    }
+
+    // An `impl.log` that cannot be appended fails `row` like Python's raise.
+    let sandbox = new_sandbox("implement-logdir");
+    fs::create_dir_all(sandbox.pristine().join("evid/impl.log")).expect("dir as log");
+    let evid = sandbox.work().join("evid").display().to_string();
+    compare_partial(
+        &sandbox,
+        "row with impl.log as a directory",
+        "implement_lib.py",
+        "implement",
+        &args(&[
+            "row", &evid, "main", "1", "ps", "medium", "route", "model", "effort", "done", "why",
+            "sid", "4", "5", "0",
+        ]),
+        &[],
+        &mut failures,
+    );
+
+    // A deep events line is refused instead of skipped: CPython reads it, so this
+    // is a documented stricter refusal that keeps a hidden step or delimiter from
+    // passing the guard.
+    let sandbox = new_sandbox("implement-deep-events");
+    let deep_event = format!(
+        "{{\"type\": \"text\", \"part\": {{\"text\": \"x\", \"deep\": {}{}}}}}\n",
+        "[".repeat(600),
+        "]".repeat(600)
+    );
+    fs::write(sandbox.pristine().join("evid/events.jsonl"), deep_event).expect("events");
+    let lens = args(&[
+        "leak",
+        &sandbox
+            .work()
+            .join("evid/events.jsonl")
+            .display()
+            .to_string(),
+    ]);
+    sandbox.reset();
+    let python = sandbox.run(Some("implement_lib.py"), None, &lens, None, false);
+    sandbox.reset();
+    let rust = sandbox.run(None, Some("implement"), &lens, None, false);
+    assert_eq!(python.code, Some(0), "python: {python:?}");
+    assert_eq!(python.stdout, "-\n", "python: {python:?}");
+    assert_eq!(rust.code, Some(1), "rust: {rust:?}");
+    assert_eq!(rust.stdout, "", "rust: {rust:?}");
+
     failures.sort();
     assert!(
         failures.is_empty(),
@@ -2024,9 +2184,38 @@ fn write_final_plan(pristine: &Path, files: &[&str]) -> String {
         "acceptance_criteria": ["a"], "design": "d",
         "files": files, "tests": ["t"], "rollback": "r",
     }});
+    write_plan_document(pristine, &plan)
+}
+
+/// Write an arbitrary plan document and return its sha256.
+fn write_plan_document(pristine: &Path, document: &Value) -> String {
     let plan_path = pristine.join("evid/plan.json");
-    fs::write(&plan_path, serde_json::to_string(&plan).expect("plan")).expect("plan file");
+    fs::write(&plan_path, serde_json::to_string(document).expect("plan")).expect("plan file");
     sha(&plan_path)
+}
+
+/// A repo whose only change is `path`, committed as the base, with a `done`
+/// result file, ready for `final`.
+fn final_repo(pristine: &Path, seed: &[&str], path: &str) -> String {
+    let repo = pristine.join("repo");
+    fs::create_dir_all(repo.join("src")).expect("src");
+    for name in seed {
+        fs::create_dir_all(repo.join(name).parent().expect("parent")).expect("seed dir");
+        fs::write(repo.join(name), "a\n").expect("seed file");
+    }
+    fs::write(repo.join("bun.lock"), "lock\n").expect("lock");
+    git(&repo, &["add", "-A"], DATE);
+    git(&repo, &["commit", "-qm", "base"], DATE);
+    let base = git_stdout(&repo, &["rev-parse", "HEAD"]);
+    fs::create_dir_all(repo.join(path).parent().expect("parent")).expect("probe dir");
+    fs::write(repo.join(path), "x\n").expect("probe file");
+    fs::create_dir_all(repo.join(".impl")).expect(".impl");
+    fs::write(
+        repo.join(".impl/result.json"),
+        "{\"status\": \"done\", \"tests_run\": [], \"not_checked\": []}",
+    )
+    .expect("result");
+    base
 }
 
 #[test]
@@ -2155,6 +2344,268 @@ fn implement_final_matches_the_python_helper() {
             &mut failures,
         );
     }
+
+    // `test.todo(`, `xit(` and a marker that only looks like one (`mytest.todo`).
+    for (index, (label, marker)) in [
+        ("test.todo skip marker", "test.todo('y')"),
+        ("xit skip marker", "xit('y', () => {})"),
+        ("xdescribe skip marker", "xdescribe('y', () => {})"),
+        ("it.todo skip marker", "it.todo('y')"),
+        (
+            "a marker without a leading word boundary",
+            "mytest.todo('y')",
+        ),
+        (
+            "a marker with a Unicode word before it",
+            "\u{e9}test.todo('y')",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sandbox = new_sandbox(&format!("implement-final-skip-{index}"));
+        let pristine = sandbox.pristine();
+        let repo = pristine.join("repo");
+        fs::create_dir_all(repo.join("tests")).expect("tests");
+        fs::write(repo.join("tests/a.test.js"), "it('x', () => {})\n").expect("test");
+        git(&repo, &["add", "-A"], DATE);
+        git(&repo, &["commit", "-qm", "base"], DATE);
+        let base = git_stdout(&repo, &["rev-parse", "HEAD"]);
+        let mut text = fs::read_to_string(repo.join("tests/a.test.js")).expect("read test");
+        text.push_str(&format!("{marker}\n"));
+        fs::write(repo.join("tests/a.test.js"), text).expect("append marker");
+        fs::create_dir_all(repo.join(".impl")).expect(".impl");
+        fs::write(
+            repo.join(".impl/result.json"),
+            "{\"status\": \"done\", \"tests_run\": [], \"not_checked\": []}",
+        )
+        .expect("result");
+        let plan_sha = write_final_plan(&pristine, &["tests/"]);
+        let built = final_args(&sandbox, &plan_sha, &base, &contracts);
+        compare(
+            &sandbox,
+            label,
+            "implement_lib.py",
+            "implement",
+            &built,
+            false,
+            &mut failures,
+        );
+    }
+
+    // `fnmatch` classes: only `!` negates, `^` is a member, a leading `]` is a
+    // member, and a closed class never falls back to a literal bracket.
+    for (index, (label, pattern, path)) in [
+        (
+            "a caret class rejects an unlisted letter",
+            "src/[^a]*",
+            "src/b.txt",
+        ),
+        ("a caret matches itself", "src/[^a]*", "src/^x.txt"),
+        ("a bang negates", "src/[!a]*", "src/b.txt"),
+        ("a bang excludes its member", "src/[!a]*", "src/a.txt"),
+        ("a leading bracket is a member", "src/[]]x", "src/]x"),
+        ("a closed class is not a literal bracket", "[a]x", "[a]x"),
+        ("a range", "src/[a-c]*", "src/b.txt"),
+        ("an empty range never matches", "src/[z-a]*", "src/b.txt"),
+        (
+            "an unclosed class is a literal bracket",
+            "src/[ab",
+            "src/[ab",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sandbox = new_sandbox(&format!("implement-final-class-{index}"));
+        let pristine = sandbox.pristine();
+        let base = final_repo(&pristine, &["src/base.txt"], path);
+        let plan_sha = write_final_plan(&pristine, &[pattern, "bun.lock"]);
+        let built = final_args(&sandbox, &plan_sha, &base, &contracts);
+        compare(
+            &sandbox,
+            label,
+            "implement_lib.py",
+            "implement",
+            &built,
+            false,
+            &mut failures,
+        );
+    }
+
+    // Agent config is matched with `re.IGNORECASE`'s fold, so a long `s` (which
+    // APFS opens as `s`) is agent config and needs an exact plan entry.
+    for (index, (label, files, path)) in [
+        (
+            "a long s in AGENTS.md",
+            vec!["docs/"],
+            "docs/AGENT\u{17f}.md",
+        ),
+        (
+            "a long s does not match an exact entry",
+            vec!["docs/", "docs/AGENTS.md"],
+            "docs/AGENT\u{17f}.md",
+        ),
+        (
+            "an exact agent config entry still passes",
+            vec!["docs/", "docs/AGENTS.md"],
+            "docs/AGENTS.md",
+        ),
+        (
+            "a trailing newline still ends the name",
+            vec!["docs/"],
+            "docs/AGENTS.md\n",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sandbox = new_sandbox(&format!("implement-final-config-{index}"));
+        let pristine = sandbox.pristine();
+        let base = final_repo(&pristine, &["src/base.txt"], path);
+        let plan_sha = write_final_plan(&pristine, files);
+        let built = final_args(&sandbox, &plan_sha, &base, &contracts);
+        compare(
+            &sandbox,
+            label,
+            "implement_lib.py",
+            "implement",
+            &built,
+            false,
+            &mut failures,
+        );
+    }
+
+    // `plan()` replaces the document with `structured_output` whenever the key is
+    // present, so a `null` (or a list) is an empty plan and never the outer object.
+    for (index, (label, document)) in [
+        (
+            "structured_output is null",
+            json!({"structured_output": null, "files": ["src/a.txt"]}),
+        ),
+        (
+            "structured_output is a list",
+            json!({"structured_output": [], "files": ["src/a.txt"]}),
+        ),
+        (
+            "a document without structured_output",
+            json!({"files": ["src/a.txt"]}),
+        ),
+        (
+            "structured_output is an object",
+            json!({"structured_output": {"files": ["src/a.txt"]}}),
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sandbox = new_sandbox(&format!("implement-final-plan-shape-{index}"));
+        let pristine = sandbox.pristine();
+        let base = final_repo(&pristine, &["src/base.txt"], "src/a.txt");
+        let plan_sha = write_plan_document(&pristine, document);
+        let built = final_args(&sandbox, &plan_sha, &base, &contracts);
+        compare(
+            &sandbox,
+            label,
+            "implement_lib.py",
+            "implement",
+            &built,
+            false,
+            &mut failures,
+        );
+    }
+
+    // A package.json the helper cannot parse fails the round instead of finding
+    // no dependencies; a document past the port's own nesting cap does the same
+    // (CPython reads deeper, so that case is a documented stricter refusal).
+    for (index, label) in [
+        "a package.json that is not JSON",
+        "a package.json with a deep tail",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sandbox = new_sandbox(&format!("implement-final-package-{index}"));
+        let pristine = sandbox.pristine();
+        let repo = pristine.join("repo");
+        fs::create_dir_all(repo.join("src")).expect("src");
+        fs::write(repo.join("src/base.txt"), "a\n").expect("base");
+        fs::write(repo.join("package.json"), "{\"devDependencies\": {}}\n").expect("package.json");
+        git(&repo, &["add", "-A"], DATE);
+        git(&repo, &["commit", "-qm", "base"], DATE);
+        let base = git_stdout(&repo, &["rev-parse", "HEAD"]);
+        let text = if index == 0 {
+            "{\"devDependencies\": ".to_string()
+        } else {
+            format!(
+                "{{\"devDependencies\": {{}}, \"dependencies\": {{\"evil-pkg\": \"1\"}}, \"x\": {}{}}}",
+                "[".repeat(600),
+                "]".repeat(600)
+            )
+        };
+        fs::write(repo.join("package.json"), text).expect("package.json");
+        fs::create_dir_all(repo.join(".impl")).expect(".impl");
+        fs::write(
+            repo.join(".impl/result.json"),
+            "{\"status\": \"done\", \"tests_run\": [], \"not_checked\": []}",
+        )
+        .expect("result");
+        let plan_sha = write_final_plan(&pristine, &["package.json"]);
+        let built = final_args(&sandbox, &plan_sha, &base, &contracts);
+        if index == 0 {
+            compare(
+                &sandbox,
+                label,
+                "implement_lib.py",
+                "implement",
+                &built,
+                false,
+                &mut failures,
+            );
+            continue;
+        }
+        sandbox.reset();
+        let python = sandbox.run(Some("implement_lib.py"), None, &built, None, false);
+        sandbox.reset();
+        let rust = sandbox.run(None, Some("implement"), &built, None, false);
+        assert_eq!(python.code, Some(0), "python: {python:?}");
+        assert!(
+            python
+                .stdout
+                .starts_with("failed\tnew dependency: evil-pkg"),
+            "python: {}",
+            python.stdout
+        );
+        // Documented deviation: the port refuses any document deeper than 500
+        // levels, so it cannot name the dependency CPython would find. It fails
+        // the same round for the same reason (an unparsable package.json) instead
+        // of reporting the worktree clean.
+        assert_eq!(rust.code, Some(0), "rust: {rust:?}");
+        assert!(
+            rust.stdout
+                .starts_with("failed\tpackage.json is not parseable"),
+            "rust: {}",
+            rust.stdout
+        );
+    }
+
+    // An `impl.log` that cannot be appended fails the round with no verdict,
+    // exactly like Python's raise, instead of reporting `done`.
+    let sandbox = new_sandbox("implement-final-logdir");
+    let pristine = sandbox.pristine();
+    let base = final_repo(&pristine, &["src/base.txt"], "src/a.txt");
+    fs::create_dir_all(pristine.join("evid/impl.log")).expect("dir as log");
+    let plan_sha = write_final_plan(&pristine, &["src/a.txt"]);
+    let built = final_args(&sandbox, &plan_sha, &base, &contracts);
+    compare_partial(
+        &sandbox,
+        "impl.log as a directory",
+        "implement_lib.py",
+        "implement",
+        &built,
+        &[],
+        &mut failures,
+    );
 
     failures.sort();
     assert!(
@@ -2627,6 +3078,48 @@ fn premerge_evidence_matches_the_python_helper() {
             "Tier: **High**\n",
             "Tier: high\n",
         ),
+        // `\s` is `str.isspace` and `re.I` folds these four characters, so all of
+        // these are tier lines to Python.
+        (
+            "a non-breaking space before the tier",
+            "Tier:\u{a0}high\n",
+            "Tier: medium\n",
+        ),
+        (
+            "an ideographic space before the stars",
+            "Tier:\u{3000}**high**\n",
+            "Tier: medium\n",
+        ),
+        (
+            "a group separator before the tier",
+            "Tier:\u{1c}high\n",
+            "Tier: medium\n",
+        ),
+        (
+            "a dotless i in the keyword",
+            "T\u{131}er: high\n",
+            "Tier: medium\n",
+        ),
+        (
+            "a dotted capital i in the keyword",
+            "T\u{130}er: high\n",
+            "Tier: medium\n",
+        ),
+        (
+            "a word character before the keyword",
+            "\u{e9}Tier: low\n",
+            "Tier: medium\n",
+        ),
+        (
+            "the highest of several plan tiers",
+            "Tier: medium\nTier: high\n",
+            "Tier: low\n",
+        ),
+        (
+            "a high plan and a medium re-check",
+            "Tier: high\n",
+            "Tier: medium\n",
+        ),
     ]
     .iter()
     .enumerate()
@@ -2646,6 +3139,40 @@ fn premerge_evidence_matches_the_python_helper() {
                 &sandbox.work().join("evid/recheck.md").display().to_string(),
             ]),
             false,
+            &mut failures,
+        );
+    }
+
+    // A tier value spelled with a dotted or dotless `i` matches under `re.I`, but
+    // `str.lower()` then yields a string `RANK` does not hold, so CPython raises.
+    // The port refuses the same way: exit 1 and nothing on stdout.
+    for (index, label) in [
+        "a dotless i in the tier value",
+        "a dotted i in the tier value",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sandbox = new_sandbox(&format!("premerge-tiers-unrankable-{index}"));
+        let evid = sandbox.pristine().join("evid");
+        let value = if index == 0 {
+            "h\u{131}gh"
+        } else {
+            "h\u{130}gh"
+        };
+        fs::write(evid.join("PLAN.md"), format!("Tier: {value}\n")).expect("PLAN.md");
+        fs::write(evid.join("recheck.md"), "Tier: medium\n").expect("recheck");
+        compare_partial(
+            &sandbox,
+            label,
+            "premerge_lib.py",
+            "premerge",
+            &args(&[
+                "tiers",
+                &sandbox.work().join("evid/PLAN.md").display().to_string(),
+                &sandbox.work().join("evid/recheck.md").display().to_string(),
+            ]),
+            &[],
             &mut failures,
         );
     }

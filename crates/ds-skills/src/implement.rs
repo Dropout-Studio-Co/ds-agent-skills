@@ -188,11 +188,15 @@ impl Truthy for Value {
 
 /// `plan(path)`: the plan's `structured_output` object, `{}` on a shape
 /// mismatch.
+///
+/// `o.get("structured_output", o)` in Python replaces the whole document with
+/// whatever that key holds, so a `null` (or list, or string) `structured_output`
+/// is `{}` and never falls back to the outer object.
 fn plan_document(path: &Path) -> Option<Value> {
     let document = pytext::loads(&pytext::read_text(path)?)?;
     let inner = match document.get("structured_output") {
-        Some(value) if value.is_object() => value.clone(),
-        _ => document,
+        Some(value) => value.clone(),
+        None => document,
     };
     Some(if inner.is_object() {
         inner
@@ -249,19 +253,22 @@ impl RowFields {
 ///
 /// `round`, `input_tokens` and `output_tokens` go through `int(num(...))` like
 /// the Python helper, so a value `int()` cannot take (`inf`, `nan`) fails the
-/// command instead of being logged as a number it never was.
+/// command instead of being logged as a number it never was. A row that cannot
+/// be appended fails the command too: Python's `open(...).write(...)` raises, and
+/// a round whose audit row was silently dropped must not report `done`.
 fn log_row(
     evid: &Path,
     fields: &RowFields,
     implementer: &routing::Implementer,
-) -> Result<(), &'static str> {
-    let round = integer(num_value(Some(&Value::String(fields.round.clone())))).ok_or("round")?;
+) -> Result<(), String> {
+    let round = integer(num_value(Some(&Value::String(fields.round.clone()))))
+        .ok_or("round is not a whole number")?;
     let input = integer(num_value(Some(&Value::String(fields.input_tokens.clone()))))
-        .ok_or("input_tokens")?;
+        .ok_or("input_tokens is not a whole number")?;
     let output = integer(num_value(Some(&Value::String(
         fields.output_tokens.clone(),
     ))))
-    .ok_or("output_tokens")?;
+    .ok_or("output_tokens is not a whole number")?;
     let cost = num_value(Some(&Value::String(fields.cost_usd.clone())));
     let mut row = Map::new();
     row.insert("ts".into(), Value::String(pytext::now()));
@@ -298,14 +305,15 @@ fn log_row(
         Value::String(implementer.driver_kind.clone()),
     );
     let rendered = pyjson::dumps(&Value::Object(row), &DumpOpts::default());
-    if let Ok(mut file) = fs::OpenOptions::new()
+    let log = evid.join("impl.log");
+    let mut file = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(evid.join("impl.log"))
-    {
-        use std::io::Write;
-        let _ = file.write_all(format!("{rendered}\n").as_bytes());
-    }
+        .open(&log)
+        .map_err(|error| format!("cannot append to {}: {error}", log.display()))?;
+    use std::io::Write;
+    file.write_all(format!("{rendered}\n").as_bytes())
+        .map_err(|error| format!("cannot append to {}: {error}", log.display()))?;
     Ok(())
 }
 
@@ -609,8 +617,13 @@ fn dsclass(setup: &Setup, argv: &[String]) -> u8 {
     let events = pytext::read_text(Path::new(events_path)).unwrap_or_default();
     let mut steps: Vec<f64> = Vec::new();
     for line in pytext::universal_lines(&events) {
-        let Some(Value::Object(event)) = pytext::loads(line) else {
-            continue;
+        let event = match parsed_event(line, "dsclass") {
+            Ok(Some(event)) => event,
+            Ok(None) => continue,
+            Err(problem) => {
+                eprintln!("implement_lib.py: dsclass: {problem}");
+                return 1;
+            }
         };
         if event.get("type").and_then(Value::as_str) == Some("step_finish")
             && let Some(Value::Object(part)) = event.get("part")
@@ -677,6 +690,24 @@ fn dsclass(setup: &Setup, argv: &[String]) -> u8 {
     0
 }
 
+/// One events-file line: `Ok(None)` for a line the helper skips, `Err` when the
+/// port's nesting cap is what refused it.
+///
+/// Python's `except Exception: continue` means "this line is not JSON", and a
+/// document past CPython's own `RecursionError` limit raises out of the helper
+/// (exit 1). Here the cap is a port limit, so a refused line that the cap caused
+/// must stop the command: silently skipping it would hide a `step_finish` cost
+/// from [`dsclass`] or a delimiter from [`leak`].
+fn parsed_event(line: &str, command: &str) -> Result<Option<Value>, String> {
+    match pytext::loads(line) {
+        Some(value) => Ok(Some(value)),
+        None if pytext::too_deep(line) => Err(format!(
+            "an events line nests deeper than the helper reads, so {command} cannot trust the rest of the file"
+        )),
+        None => Ok(None),
+    }
+}
+
 fn leak(argv: &[String]) -> u8 {
     let Some(events) = argv.first() else {
         return 2;
@@ -684,8 +715,13 @@ fn leak(argv: &[String]) -> u8 {
     let text = pytext::read_text(Path::new(events)).unwrap_or_default();
     let mut hit = false;
     for line in pytext::universal_lines(&text) {
-        let Some(Value::Object(event)) = pytext::loads(line) else {
-            continue;
+        let event = match parsed_event(line, "leak") {
+            Ok(Some(event)) => event,
+            Ok(None) => continue,
+            Err(problem) => {
+                eprintln!("implement_lib.py: leak: {problem}");
+                return 1;
+            }
         };
         if event.get("type").and_then(Value::as_str) != Some("text") {
             continue;
@@ -731,18 +767,33 @@ fn uid() -> Result<String, String> {
 }
 
 /// The parent chain of `me`, so the reaper never signals its own ancestors.
-fn ancestors(me: &str) -> BTreeSet<String> {
+///
+/// A `ps` that cannot run or reports a failure is a hard error: Python's
+/// `subprocess.run(["ps", ...])` raises `FileNotFoundError` there, and an empty
+/// or truncated chain would let the reaper signal the shells that called it.
+fn ancestors(me: &str) -> Result<BTreeSet<String>, String> {
     let mut keep: BTreeSet<String> = BTreeSet::new();
     let mut current = me.to_string();
     while !current.is_empty() && current != "0" && !keep.contains(&current) {
         keep.insert(current.clone());
-        current = Command::new("ps")
+        let output = Command::new("ps")
             .args(["-o", "ppid=", "-p", &current])
             .output()
-            .map(|output| pytext::py_strip(&String::from_utf8_lossy(&output.stdout)).to_string())
-            .unwrap_or_default();
+            .map_err(|error| {
+                format!(
+                    "cannot run ps ({}): the worktree cannot be confirmed clear",
+                    pytext::os_error(&error, Path::new("ps"))
+                )
+            })?;
+        if !output.status.success() {
+            return Err(format!(
+                "ps cannot report the parent chain (exit {}): the worktree cannot be confirmed clear",
+                return_code(&output.status)
+            ));
+        }
+        current = pytext::py_strip(&String::from_utf8_lossy(&output.stdout)).to_string();
     }
-    keep
+    Ok(keep)
 }
 
 /// PIDs whose working directory is `wt` or under it, minus the excluded set.
@@ -803,6 +854,30 @@ fn signal(pids: &BTreeSet<String>, name: &str) {
     }
 }
 
+/// `ps -o pid=,stat= -p <pids>` for the reap loop: the raw text, `""` when the
+/// process list was already empty.
+///
+/// A `ps` that cannot run is a hard error (Python raises `FileNotFoundError`). A
+/// non-zero exit is not: on this platform it only means every listed pid had
+/// already exited, which the next `lsof` listing settles — the same empty text
+/// Python reads, and the loop then treats them as unstopped until they vanish.
+fn stopped_stats(pids: &BTreeSet<String>) -> Result<String, String> {
+    if pids.is_empty() {
+        return Ok(String::new());
+    }
+    let output = Command::new("ps")
+        .args(["-o", "pid=,stat=", "-p"])
+        .arg(pids.iter().cloned().collect::<Vec<_>>().join(","))
+        .output()
+        .map_err(|error| {
+            format!(
+                "cannot run ps ({}): the worktree cannot be confirmed clear",
+                pytext::os_error(&error, Path::new("ps"))
+            )
+        })?;
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 /// `os.path.realpath` of the worktree, as the text the `lsof` cwd paths use.
 ///
 /// Python's `os.path.realpath` never fails: a path that does not exist is
@@ -819,7 +894,13 @@ fn pids_or_reap(command: &str, argv: &[String]) -> u8 {
         return 2;
     };
     let wt = realpath(worktree);
-    let keep = ancestors(me);
+    let keep = match ancestors(me) {
+        Ok(keep) => keep,
+        Err(problem) => {
+            eprintln!("implement_lib.py: {command}: {problem}");
+            return 1;
+        }
+    };
     let found = match targets(&wt, &keep) {
         Ok(found) => found,
         Err(problem) => {
@@ -845,12 +926,13 @@ fn pids_or_reap(command: &str, argv: &[String]) -> u8 {
                 return 1;
             }
         };
-        let stats = Command::new("ps")
-            .args(["-o", "pid=,stat=", "-p"])
-            .arg(remaining.iter().cloned().collect::<Vec<_>>().join(","))
-            .output()
-            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-            .unwrap_or_default();
+        let stats = match stopped_stats(&remaining) {
+            Ok(stats) => stats,
+            Err(problem) => {
+                eprintln!("implement_lib.py: {command}: {problem}");
+                return 1;
+            }
+        };
         let stopped: Vec<&str> = stats
             .lines()
             .filter_map(|line| {
@@ -905,21 +987,31 @@ fn pids_or_reap(command: &str, argv: &[String]) -> u8 {
 // Outcome checks
 // ---------------------------------------------------------------------------
 
-fn is_word(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
+/// `\b` before `index`, in Python's Unicode sense (`str.isalnum()` or `_`).
 fn boundary_before(text: &str, index: usize) -> bool {
-    index == 0 || !is_word(text.as_bytes()[index - 1])
+    text[..index]
+        .chars()
+        .next_back()
+        .is_none_or(|letter| !pytext::is_word_char(letter))
 }
 
+/// `\b` at `index`, in Python's Unicode sense (`str.isalnum()` or `_`).
 fn boundary_after(text: &str, index: usize) -> bool {
-    index >= text.len() || !is_word(text.as_bytes()[index])
+    text[index..]
+        .chars()
+        .next()
+        .is_none_or(|letter| !pytext::is_word_char(letter))
 }
 
 /// `(^|/)(opencode\.jsonc?$|\.opencode/|\.claude/|\.agents/|AGENTS\.md$|CLAUDE\.md$)`, case-insensitive.
+///
+/// The case folding is CPython's `re.IGNORECASE` fold ([`pytext::ignore_case`]),
+/// not `str::to_lowercase`: on a case-insensitive filesystem `docs/AGENTſ.md`
+/// opens as `docs/AGENTS.md`, so it must be treated as agent config. Python's `$`
+/// also matches just before one trailing newline, so a name ending in `\n` is
+/// agent config there too.
 fn is_agent_config(path: &str) -> bool {
-    let lower = path.to_lowercase();
+    let lower: String = path.chars().map(pytext::ignore_case).collect();
     let bytes = lower.as_bytes();
     for index in 0..bytes.len() {
         if index > 0 && bytes[index - 1] != b'/' {
@@ -929,10 +1021,9 @@ fn is_agent_config(path: &str) -> bool {
         if rest.starts_with(b".opencode/")
             || rest.starts_with(b".claude/")
             || rest.starts_with(b".agents/")
-            || rest == b"opencode.json"
-            || rest == b"opencode.jsonc"
-            || rest == b"agents.md"
-            || rest == b"claude.md"
+            || ["opencode.json", "opencode.jsonc", "agents.md", "claude.md"]
+                .iter()
+                .any(|name| rest == name.as_bytes() || rest == [name.as_bytes(), b"\n"].concat())
         {
             return true;
         }
@@ -965,6 +1056,9 @@ fn is_test_path(path: &str) -> bool {
 }
 
 /// `\.skip\(|\bxit\(|\bxdescribe\(|\bit\.todo\b|\btest\.todo\b|@pytest\.mark\.skip|@Disabled\b|\bt\.Skip\(`.
+///
+/// Each `\b…\b` alternative needs its own trailing offset: `it.todo` is seven
+/// characters and `test.todo` is nine.
 fn has_skip_marker(text: &str) -> bool {
     for (index, _) in text.char_indices() {
         let rest = &text[index..];
@@ -978,11 +1072,13 @@ fn has_skip_marker(text: &str) -> bool {
         {
             return true;
         }
-        if (rest.starts_with("it.todo") || rest.starts_with("test.todo"))
-            && boundary_before(text, index)
-            && boundary_after(text, index + 7)
-        {
-            return true;
+        for marker in ["it.todo", "test.todo"] {
+            if rest.starts_with(marker)
+                && boundary_before(text, index)
+                && boundary_after(text, index + marker.len())
+            {
+                return true;
+            }
         }
         if rest.starts_with("@Disabled") && boundary_after(text, index + "@Disabled".len()) {
             return true;
@@ -1011,25 +1107,30 @@ fn fnmatch_case(name: &str, pattern: &str) -> bool {
                     p += 1;
                     continue;
                 }
-                '[' => {
-                    if let Some((matched, next)) = match_class(&name[n], &pattern, p) {
-                        if matched {
+                '[' => match match_class(&name[n], &pattern, p) {
+                    Some((true, next)) => {
+                        n += 1;
+                        p = next;
+                        continue;
+                    }
+                    // A closed class that does not match this character is final
+                    // for it; only an unclosed `[` is a literal bracket.
+                    Some((false, _)) => {}
+                    None => {
+                        if name[n] == '[' {
                             n += 1;
-                            p = next;
+                            p += 1;
                             continue;
                         }
-                    } else if name[n] == '[' {
+                    }
+                },
+                literal => {
+                    if literal == name[n] {
                         n += 1;
                         p += 1;
                         continue;
                     }
                 }
-                literal if literal == name[n] => {
-                    n += 1;
-                    p += 1;
-                    continue;
-                }
-                _ => {}
             }
         }
         match star {
@@ -1048,34 +1149,137 @@ fn fnmatch_case(name: &str, pattern: &str) -> bool {
 }
 
 /// Match one `[...]` class at `pattern[start]` against `letter`.
+///
+/// This mirrors `fnmatch._translate`'s bracket branch: only `!` negates (`^` is a
+/// literal), a `]` straight after `[` or `[!` is a literal member, an unclosed
+/// class is a literal `[`, and ranges come from the same chunk splitting, so an
+/// empty range (`[z-a]`) never matches. `None` means "not a class": the caller
+/// then treats `[` as a literal.
 fn match_class(letter: &char, pattern: &[char], start: usize) -> Option<(bool, usize)> {
-    let mut index = start + 1;
-    let mut negated = false;
-    if index < pattern.len() && (pattern[index] == '!' || pattern[index] == '^') {
-        negated = true;
-        index += 1;
+    let length = pattern.len();
+    let mut close = start + 1;
+    if close < length && pattern[close] == '!' {
+        close += 1;
     }
-    let mut matched = false;
-    let mut first = true;
-    while index < pattern.len() {
-        let current = pattern[index];
-        if current == ']' && !first {
-            return Some((matched != negated, index + 1));
+    if close < length && pattern[close] == ']' {
+        close += 1;
+    }
+    while close < length && pattern[close] != ']' {
+        close += 1;
+    }
+    if close >= length {
+        return None;
+    }
+    let matched = class_match(letter, &pattern[start + 1..close]);
+    Some((matched, close + 1))
+}
+
+/// Membership of one translated class body (`stuff` in `fnmatch._translate`).
+fn class_match(letter: &char, stuff: &[char]) -> bool {
+    let atoms = class_atoms(stuff);
+    if atoms.is_empty() {
+        // `(?!)`: an empty class body never matches.
+        return false;
+    }
+    let (first, escaped) = atoms[0];
+    if !escaped && first == '!' {
+        if atoms.len() == 1 {
+            // `stuff == '!'`: `.`, a negated empty class, matches any character.
+            return true;
         }
-        first = false;
-        if index + 2 < pattern.len() && pattern[index + 1] == '-' && pattern[index + 2] != ']' {
-            if *letter >= current && *letter <= pattern[index + 2] {
+        return !class_contains(letter, &atoms[1..]);
+    }
+    class_contains(letter, &atoms)
+}
+
+/// The body of a translated class as `(character, escaped)` atoms.
+///
+/// Python splits the body at `-` (never before the second character, never at the
+/// closing bracket), escapes `\` and then `-` inside each chunk, drops empty
+/// ranges, and joins the chunks with a raw `-`. The regex class reads an
+/// unescaped `-` between two atoms as a range and an escaped one as a member,
+/// and a leading `^` or `[` as an escaped member.
+fn class_atoms(stuff: &[char]) -> Vec<(char, bool)> {
+    let escape = |letter: char| (letter, letter == '\\' || letter == '-');
+    if !stuff.contains(&'-') {
+        return stuff.iter().copied().map(escape).collect();
+    }
+    let length = stuff.len();
+    let mut chunks: Vec<Vec<char>> = Vec::new();
+    let mut start = 0usize;
+    let mut search = if stuff[0] == '!' { 2 } else { 1 };
+    while search < length {
+        match (search..length).find(|index| stuff[*index] == '-') {
+            Some(at) => {
+                chunks.push(stuff[start..at].to_vec());
+                start = at + 1;
+                search = at + 3;
+            }
+            None => break,
+        }
+    }
+    let tail = &stuff[start.min(length)..];
+    if !tail.is_empty() {
+        chunks.push(tail.to_vec());
+    } else if let Some(last) = chunks.last_mut() {
+        // A trailing dash is a member, not a range separator.
+        last.push('-');
+    }
+    // Remove empty ranges: `[z-a]` never matches, and `[a--z]` collapses to `z`.
+    let mut index = chunks.len();
+    while index > 1 {
+        index -= 1;
+        let (left, right) = (chunks[index - 1].clone(), chunks[index].clone());
+        let (Some(low), Some(high)) = (left.last(), right.first()) else {
+            continue;
+        };
+        if low > high {
+            let mut merged: Vec<char> = left[..left.len() - 1].to_vec();
+            merged.extend(right.iter().skip(1));
+            chunks[index - 1] = merged;
+            chunks.remove(index);
+        }
+    }
+    let mut atoms: Vec<(char, bool)> = Vec::new();
+    for (position, chunk) in chunks.iter().enumerate() {
+        if position > 0 {
+            atoms.push(('-', false));
+        }
+        atoms.extend(chunk.iter().copied().map(escape));
+    }
+    // A leading `^` or `[` is escaped by Python, so it is a member and never a
+    // regex negation or a nested class.
+    if let Some((first, false)) = atoms.first().copied()
+        && (first == '^' || first == '[')
+    {
+        atoms[0] = (first, true);
+    }
+    atoms
+}
+
+/// One regex class body against `letter`: ranges and literal members.
+fn class_contains(letter: &char, atoms: &[(char, bool)]) -> bool {
+    let mut matched = false;
+    let mut index = 0usize;
+    while index < atoms.len() {
+        let (start, escaped) = atoms[index];
+        index += 1;
+        if !escaped && index + 1 < atoms.len() && atoms[index] == ('-', false) {
+            let (end, _) = atoms[index + 1];
+            // A reversed range is a regex error in Python, which fails the round
+            // there; here it matches nothing, which fails the same round with
+            // "outside the plan's files".
+            if *letter >= start && *letter <= end {
                 matched = true;
             }
-            index += 3;
+            index += 2;
             continue;
         }
-        if current == *letter {
+        if start == *letter {
             matched = true;
         }
-        index += 1;
     }
-    None
+    matched
 }
 
 /// `[f[2:] if f.startswith("./") else f for f in (str(x) for x in plan["files"] or [])]`.
@@ -1129,9 +1333,21 @@ fn utf8_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-fn deps(text: &str) -> BTreeSet<(String, String)> {
-    let Some(Value::Object(document)) = pytext::loads(text) else {
-        return BTreeSet::new();
+/// The `(section, name)` pairs a `package.json` declares, `None` when the text is
+/// not JSON at all.
+///
+/// Python's `deps()` used to fold a parse failure into an empty set, so a document
+/// an attacker made unparsable (for example by nesting it past the reader's depth
+/// cap) hid every new dependency. A parse failure is now a refusal: the caller
+/// fails the round instead of finding nothing.
+fn deps(text: &str) -> Option<BTreeSet<(String, String)>> {
+    if text.is_empty() {
+        // `git show HEAD:<path>` for a path that does not exist at HEAD.
+        return Some(BTreeSet::new());
+    }
+    let document = match pytext::loads(text)? {
+        Value::Object(document) => document,
+        _ => return Some(BTreeSet::new()),
     };
     let mut found = BTreeSet::new();
     for section in DEP_SECTIONS {
@@ -1141,7 +1357,7 @@ fn deps(text: &str) -> BTreeSet<(String, String)> {
             }
         }
     }
-    found
+    Some(found)
 }
 
 fn added(
@@ -1344,7 +1560,8 @@ fn final_command(setup: &Setup, argv: &[String]) -> u8 {
                 why = format!("package.json is not a regular file: {path}");
                 break;
             }
-            let current = deps(&pytext::read_text(&full).unwrap_or_default());
+            let read = |path: &Path| pytext::read_text(path).unwrap_or_default();
+            let current = deps(&read(&full));
             let previous = if status != "??" {
                 let mut spec = std::ffi::OsString::from("HEAD:");
                 spec.push(path);
@@ -1353,7 +1570,11 @@ fn final_command(setup: &Setup, argv: &[String]) -> u8 {
                     &[std::ffi::OsStr::new("show"), &spec],
                 )))
             } else {
-                BTreeSet::new()
+                Some(BTreeSet::new())
+            };
+            let (Some(current), Some(previous)) = (current, previous) else {
+                why = format!("package.json is not parseable: {path}");
+                break;
             };
             let mut added: Vec<String> = current
                 .difference(&previous)
@@ -1415,11 +1636,22 @@ fn final_command(setup: &Setup, argv: &[String]) -> u8 {
     } else {
         "failed".to_string()
     };
-    if regular(&result_path) == Some(true) {
-        let _ = fs::copy(&result_path, &result_copy);
-    }
-    if regular(&escalation_path) == Some(true) {
-        let _ = fs::copy(&escalation_path, &escalation_copy);
+    // A failed copy or write loses evidence, which Python treats as a hard
+    // failure; the round must not report `done` with an empty audit trail.
+    for (source, destination) in [
+        (&result_path, &result_copy),
+        (&escalation_path, &escalation_copy),
+    ] {
+        if regular(source) == Some(true)
+            && let Err(error) = fs::copy(source, destination)
+        {
+            eprintln!(
+                "implement_lib.py: final: cannot copy {} to {}: {error}",
+                source.display(),
+                destination.display()
+            );
+            return 1;
+        }
     }
     let mut files: Vec<String> = changes.iter().map(|(_, path)| path.clone()).collect();
     files.sort();
@@ -1480,7 +1712,14 @@ fn final_command(setup: &Setup, argv: &[String]) -> u8 {
             ..DumpOpts::default()
         },
     );
-    let _ = fs::write(evid.join(format!("impl-{tag}.json")), rendered);
+    let report = evid.join(format!("impl-{tag}.json"));
+    if let Err(error) = fs::write(&report, rendered) {
+        eprintln!(
+            "implement_lib.py: final: cannot write {}: {error}",
+            report.display()
+        );
+        return 1;
+    }
 
     let fields = RowFields {
         step: step.clone(),
@@ -1498,8 +1737,8 @@ fn final_command(setup: &Setup, argv: &[String]) -> u8 {
         output_tokens: tout.clone(),
         cost_usd: cost.clone(),
     };
-    if let Err(field) = log_row(&evid, &fields, implementer) {
-        eprintln!("implement_lib.py: final: {field} is not a whole number");
+    if let Err(problem) = log_row(&evid, &fields, implementer) {
+        eprintln!("implement_lib.py: final: {problem}");
         return 1;
     }
 
@@ -1570,8 +1809,8 @@ pub fn cli(skill_dir: &Path, args: &[String]) -> u8 {
             setup_row(&mut fields, rest.get(1..).unwrap_or_default());
             match log_row(Path::new(evid), &fields, &setup.implementer) {
                 Ok(()) => 0,
-                Err(field) => {
-                    eprintln!("implement_lib.py: row: {field} is not a whole number");
+                Err(problem) => {
+                    eprintln!("implement_lib.py: row: {problem}");
                     1
                 }
             }
@@ -1588,6 +1827,87 @@ pub fn cli(skill_dir: &Path, args: &[String]) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classes_follow_fnmatch_translate() {
+        // `^` is a member, only `!` negates.
+        assert!(!fnmatch_case("src/b", "src/[^a]*"));
+        assert!(fnmatch_case("src/^x", "src/[^a]*"));
+        assert!(fnmatch_case("src/a", "src/[^a]*"));
+        assert!(!fnmatch_case("src/a", "src/[!a]*"));
+        assert!(fnmatch_case("src/b", "src/[!a]*"));
+        // A leading `]` after `[` or `[!` is a member.
+        assert!(fnmatch_case("src/]x", "src/[]]x"));
+        assert!(fnmatch_case("a", "[!]]"));
+        assert!(!fnmatch_case("]", "[!]]"));
+        // Only an unclosed class is a literal bracket.
+        assert!(fnmatch_case("src/[ab", "src/[ab"));
+        assert!(!fnmatch_case("[a]x", "[a]x"));
+        assert!(fnmatch_case("[!]", "[!]"));
+        // Ranges, and the empty range that matches nothing.
+        assert!(fnmatch_case("src/b", "src/[a-c]*"));
+        assert!(!fnmatch_case("src/A", "src/[a-c]*"));
+        assert!(!fnmatch_case("src/b", "src/[z-a]*"));
+        assert!(fnmatch_case("src/-", "src/[a-]"));
+        assert!(fnmatch_case("src/-", "src/[-a]"));
+        // `[a--z]` collapses to the single member `z`.
+        assert!(fnmatch_case("z", "[a--z]"));
+        assert!(!fnmatch_case("a", "[a--z]"));
+    }
+
+    #[test]
+    fn skip_markers_use_each_marker_length() {
+        assert!(has_skip_marker("test.todo('x')"));
+        assert!(has_skip_marker("it.todo('x')"));
+        assert!(has_skip_marker("xit('x', () => {})"));
+        assert!(has_skip_marker("  xdescribe('x')"));
+        assert!(has_skip_marker("it.skip('x')"));
+        assert!(has_skip_marker("@pytest.mark.skip"));
+        assert!(has_skip_marker("@Disabled"));
+        assert!(has_skip_marker("t.Skip("));
+        // `\b` on both sides, in Python's Unicode sense.
+        assert!(!has_skip_marker("mytest.todo('x')"));
+        assert!(!has_skip_marker("test.todoes"));
+        assert!(!has_skip_marker("mit.todo('x')"));
+        assert!(!has_skip_marker("\u{e9}test.todo('x')"));
+        assert!(has_skip_marker("\u{e9} test.todo('x')"));
+        assert!(!has_skip_marker("@Disabledx"));
+        assert!(!has_skip_marker("xitx"));
+    }
+
+    #[test]
+    fn agent_config_folds_like_re_ignorecase() {
+        assert!(is_agent_config("AGENTS.md"));
+        assert!(is_agent_config("docs/agents.md"));
+        assert!(is_agent_config("docs/AGENT\u{17f}.md"));
+        // Python's `$` also matches before one trailing newline.
+        assert!(is_agent_config("docs/AGENTS.md\n"));
+        assert!(!is_agent_config("docs/AGENTS.md\n\n"));
+        assert!(is_agent_config("opencode.jsonc"));
+        assert!(is_agent_config(".claude/x"));
+        assert!(!is_agent_config("docs/myAGENTS.md"));
+        assert!(!is_agent_config("docs/AGENTS.md.bak"));
+        assert!(!is_agent_config("CLAUDE.md/x"));
+    }
+
+    #[test]
+    fn a_plan_document_never_falls_back_from_a_null_output() {
+        // `o.get("structured_output", o)`: a present-but-null key replaces the
+        // whole document, so `null` is an empty plan and never the outer object.
+        let dir = std::env::temp_dir().join(format!("ds-plan-doc-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("plan.json");
+        fs::write(&path, r#"{"structured_output": null, "files": ["src/"]}"#).expect("plan");
+        let plan = plan_document(&path).expect("the document parses");
+        assert!(plan.get("files").is_none(), "{plan}");
+        fs::write(&path, r#"{"files": ["src/"]}"#).expect("plan");
+        let plan = plan_document(&path).expect("the document parses");
+        assert_eq!(
+            plan.get("files"),
+            Some(&Value::Array(vec![Value::String("src/".into())]))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn float_text_matches_python_float() {

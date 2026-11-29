@@ -665,11 +665,8 @@ pub fn within(root: &Path, path: &Path) -> bool {
 /// This is CPython's non-strict `posixpath.realpath` (3.9+): resolved symlinks are
 /// remembered, so a path that revisits one reuses the cached target instead of
 /// being treated as a loop. Components past the first missing one are kept
-/// literally.
+/// literally, and the empty path resolves to the current directory like CPython's.
 pub fn realpath(path: &Path) -> PathBuf {
-    if path.as_os_str().is_empty() {
-        return path.to_path_buf();
-    }
     let mut resolved = if path.is_absolute() {
         PathBuf::from("/")
     } else {
@@ -3182,6 +3179,15 @@ fn option_string(value: &Option<String>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn realpath_of_the_empty_path_is_the_working_directory() {
+        // `os.path.realpath("")` is `os.getcwd()`; an empty ancestor set would
+        // otherwise let a worktree scan start from nowhere.
+        let cwd = std::env::current_dir().expect("cwd");
+        assert_eq!(realpath(Path::new("")), realpath(&cwd));
+        assert_eq!(realpath(Path::new(".")), realpath(&cwd));
+    }
 
     #[test]
     fn isoformat_matches_python() {

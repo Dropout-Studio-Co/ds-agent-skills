@@ -29,10 +29,15 @@ pub use crate::routing::{py_repr, py_repr_str, py_str};
 
 /// Nesting cap for [`loads`].
 ///
-/// CPython's `json.loads` raises `RecursionError` past roughly 1000 frames; the
-/// hand-written scanner in [`crate::pyjson::loads_cpython`] is recursive too, so
+/// The hand-written scanner in [`crate::pyjson::loads_cpython`] is recursive, so
 /// a hostile document is rejected here instead of overflowing the stack. Every
 /// real gate payload, log row and T3 envelope is far shallower.
+///
+/// CPython's own `json.loads` happens to survive far deeper documents (it raises
+/// `RecursionError` only past roughly 200 000 levels), so this cap is stricter
+/// than the reference. That is only safe where a refusal is a refusal: callers
+/// must never read a refused document as "nothing found" (use [`too_deep`] to
+/// tell the cap apart from a syntax error).
 const MAX_DEPTH: usize = 500;
 
 // ---------------------------------------------------------------------------
@@ -223,6 +228,34 @@ pub fn py_split(text: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Python's `\w` as the `\b` assertion uses it: `str.isalnum()` or `_`.
+///
+/// CPython's `_sre` tests `Py_UNICODE_ISALNUM(ch) || ch == '_'`, and
+/// [`char::is_alphanumeric`] is the same predicate over the same Unicode
+/// properties (`Alphabetic` together with `Numeric`).
+pub fn is_word_char(letter: char) -> bool {
+    letter.is_alphanumeric() || letter == '_'
+}
+
+/// CPython's `re.IGNORECASE` fold for one character.
+///
+/// `_sre` compares a literal case-insensitively by folding both sides through
+/// `Py_UNICODE_TOLOWER` plus a small extra-cases table. Probing every code point
+/// with `re.fullmatch(letter, char, re.I)` under CPython 3.15.2 shows exactly
+/// four non-ASCII characters folding onto an ASCII letter: U+0130 and U+0131
+/// onto `i`, U+017F onto `s`, and U+212A onto `k`. This is neither `str.lower()`
+/// (which expands U+0130 to `i` plus a combining dot) nor `str.casefold()`, so
+/// the four cases are spelled out.
+pub fn ignore_case(letter: char) -> char {
+    match letter {
+        'A'..='Z' => letter.to_ascii_lowercase(),
+        '\u{130}' | '\u{131}' => 'i',
+        '\u{17f}' => 's',
+        '\u{212a}' => 'k',
+        other => other,
+    }
+}
+
 /// Python's `str.splitlines()`: every line boundary a `str` knows.
 pub fn splitlines(text: &str) -> Vec<&str> {
     split_on(text, LineBreak::Any)
@@ -395,11 +428,19 @@ pub fn loads(text: &str) -> Option<Value> {
 /// The reader is [`crate::pyjson::loads_cpython`], so a malformed document
 /// reports exactly what `json.loads` reports.
 pub fn loads_message(text: &str) -> Result<Value, String> {
-    if max_depth(text) > MAX_DEPTH {
+    if too_deep(text) {
         // CPython's parser is recursive too and raises `RecursionError` here.
         return Err("maximum recursion depth exceeded".to_string());
     }
     crate::pyjson::loads_cpython(text)
+}
+
+/// True when the nesting cap, not the JSON syntax, is what [`loads`] refused.
+///
+/// A caller that treats an unparsable document as "nothing found" must check
+/// this first and fail closed: CPython would have read the document.
+pub fn too_deep(text: &str) -> bool {
+    max_depth(text) > MAX_DEPTH
 }
 
 /// Deepest `[`/`{` nesting outside strings.
@@ -572,5 +613,33 @@ mod tests {
         let deep = format!("{}{}", "[".repeat(MAX_DEPTH + 1), "]".repeat(MAX_DEPTH + 1));
         assert!(loads(&deep).is_none());
         assert!(loads("[1, 2]").is_some());
+        // A refusal by depth is distinguishable from a syntax error, so a guard
+        // that cannot read a document can fail closed instead of finding nothing.
+        assert!(too_deep(&deep));
+        assert!(!too_deep("[1, 2]"));
+        assert!(!too_deep("{not json"));
+    }
+
+    #[test]
+    fn ignore_case_folds_like_re_ignorecase() {
+        // Every non-ASCII case `re.I` folds onto an ASCII letter, probed over
+        // the whole code-point range under CPython 3.15.2.
+        assert_eq!(ignore_case('A'), 'a');
+        assert_eq!(ignore_case('Z'), 'z');
+        assert_eq!(ignore_case('\u{130}'), 'i');
+        assert_eq!(ignore_case('\u{131}'), 'i');
+        assert_eq!(ignore_case('\u{17f}'), 's');
+        assert_eq!(ignore_case('\u{212a}'), 'k');
+        assert_eq!(ignore_case('i'), 'i');
+        assert_eq!(ignore_case('\u{130}'.to_lowercase().next().unwrap()), 'i');
+        // `str.lower()` is not the fold: U+0130 keeps its combining dot.
+        assert_eq!('\u{130}'.to_lowercase().collect::<String>(), "i\u{307}");
+        assert_eq!(ignore_case('é'), 'é');
+        // `\b` word characters are Unicode alphanumerics plus `_`.
+        assert!(is_word_char('é'));
+        assert!(is_word_char('_'));
+        assert!(is_word_char('7'));
+        assert!(!is_word_char('-'));
+        assert!(!is_word_char('\u{a0}'));
     }
 }

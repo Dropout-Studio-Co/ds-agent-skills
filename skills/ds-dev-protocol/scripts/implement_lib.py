@@ -31,8 +31,7 @@ def logrow(ev, **d):
 def plan(pf):
     o = json.load(open(pf)); o = o.get("structured_output", o) if isinstance(o, dict) else {}
     return o if isinstance(o, dict) else {}
-if cmd == "check":
-    # Only the DeepSeek implementer route exists: model, effort high and cost 0 on every row; empty-route start/discarded rows are bookkeeping.
+if cmd == "check":  # Only the DeepSeek implementer route exists: model, effort high and cost 0 on every row; empty-route start/discarded rows are bookkeeping.
     bad = []
     for i, d in enumerate(rows(os.path.join(a[1], "impl.log"))):
         if not isinstance(d, dict): bad.append("impl.log line %d: not JSON" % (i + 1)); continue
@@ -46,8 +45,7 @@ if cmd == "check":
 if cmd == "laststart":
     r = [d for d in rows(os.path.join(a[1], "impl.log"))]
     sys.exit(0 if r and isinstance(r[-1], dict) and r[-1].get("status") == "start" else 1)
-if cmd == "plan":
-    # Only a T3-verified plan counts: route, model, effort, ui flag, provenance and engine are checked before the file hash.
+if cmd == "plan":  # Only a T3-verified plan counts: route, model, effort, ui flag, provenance and engine are checked before the file hash.
     ev, step = a[1:3]; pl = [d for d in rows(os.path.join(ev, "gates.log")) if isinstance(d, dict) and d.get("gate") == "plan" and d.get("status") == "ok"]
     if not pl: sys.exit(1)
     p = pl[-1]; ui = p.get("ui", False); acct = p.get("account")
@@ -81,8 +79,7 @@ if cmd == "sid":
         except Exception: s = None
         if isinstance(s, str) and re.fullmatch(r"[A-Za-z0-9_-]+", s): print(s); break
     sys.exit()
-if cmd == "dsclass":
-    # dsclass EXPORT EVENTS SID: ok, or unavailable with the reason (AC11). Prints kind, reason, input, output, cost.
+if cmd == "dsclass":  # dsclass EXPORT EVENTS SID: ok, or unavailable with the reason (AC11). Prints kind, reason, input, output, cost.
     ex, evf, sid = a[1:4]
     try: d = json.load(open(ex))
     except Exception: d = {}
@@ -94,6 +91,7 @@ if cmd == "dsclass":
     steps = []
     for l in (open(evf, errors="replace") if os.path.exists(evf) else []):
         try: e = json.loads(l)
+        except RecursionError: raise
         except Exception: continue
         if isinstance(e, dict) and e.get("type") == "step_finish" and isinstance(e.get("part"), dict): steps.append(num(e["part"].get("cost")))
     tk = info.get("tokens") if isinstance(info.get("tokens"), dict) else {}; cost = max([num(info.get("cost"))] + steps)
@@ -103,13 +101,13 @@ if cmd == "dsclass":
            else "cost: %s" % cost if cost > IMP["max_cost_usd"] or cost < 0 else "")
     print("\t".join(["unavailable" if why else "ok", one(why) or "-", str(int(num(tk.get("input")))), str(int(num(tk.get("output")))), str(cost)])); sys.exit()
 if cmd == "leak":
-    # leak EVENTS: the `<|tool_calls_cbegin|>` prompt-parser delimiter in THIS turn's assistant text means the model leaked
-    # a tool-call start token and the turn terminated early instead of working (Table 5.2). Only the current turn's events
-    # are read, and only their assistant text parts: the cumulative session export still holds an earlier turn's leak on a
-    # resume, and a tool output or a file the run read can quote the literal string. Prints "leak" or "-".
+    # leak EVENTS: the `<|tool_calls_cbegin|>` delimiter in THIS turn's assistant text means the model leaked a tool-call start
+    # token and the turn terminated early (Table 5.2). Only this turn's events and only their text parts count: the cumulative
+    # export keeps an earlier turn's leak on a resume, and a tool output or a file the run read can quote the literal string.
     hit = False
     for l in (open(a[1], errors="replace") if os.path.exists(a[1]) else []):
         try: e = json.loads(l)
+        except RecursionError: raise
         except Exception: continue
         if not isinstance(e, dict) or e.get("type") != "text": continue
         p = e.get("part") if isinstance(e.get("part"), dict) else {}
@@ -118,12 +116,13 @@ if cmd == "leak":
 if cmd == "row":
     ev = a[1]; logrow(ev, **dict(zip([f for f in FIELDS if f != "files"], a[2:]))); sys.exit()
 if cmd in ("pids", "reap"):
-    # pids WT PID: this user's processes whose cwd is WT or under it, minus PID and its ancestors.
-    # reap WT PID: TERM the targets, wait 3 s, SIGSTOP until no unstopped target is left (a stopped process cannot fork; at most
-    # 20 passes), SIGKILL, rescan. Exit 1 with the survivors' PIDs, or a stderr reason when lsof cannot list them; either way tainted.
+    # pids WT PID: this user's processes whose cwd is WT or under it, minus PID and its ancestors. reap: TERM the targets, wait 3 s,
+    # SIGSTOP until no unstopped target is left (at most 20 passes), SIGKILL, rescan. Exit 1 with the survivors' PIDs, or a stderr
+    # reason when lsof/ps cannot list them; either way tainted.
     import signal; wt, me = os.path.realpath(a[1]), a[2]; keep = set(); p = me
     while p and p not in keep and p != "0":
         keep.add(p); r = subprocess.run(["ps", "-o", "ppid=", "-p", p], capture_output=True, text=True); p = r.stdout.strip()
+        if r.returncode: sys.stderr.write("implement_lib.py: %s: ps cannot report the parent chain (exit %s): the worktree cannot be confirmed clear\n" % (cmd, r.returncode)); sys.exit(1)
     def targets():
         try: r = subprocess.run(["lsof", "-a", "-u", str(os.getuid()), "-d", "cwd", "-Fpn"], capture_output=True, text=True, errors="replace")
         except OSError as problem: sys.stderr.write("implement_lib.py: %s: cannot run lsof (%s): the worktree cannot be confirmed clear\n" % (cmd, problem)); sys.exit(1)
@@ -159,8 +158,9 @@ if cmd == "final":
         return any(p == f or (f.endswith("/") and p.startswith(f)) or fnmatch.fnmatchcase(p, f) for f in allow)
     ch = [(e[:2], e[3:]) for e in git("status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all").split("\0") if len(e) > 3 and not e[3:].startswith(".impl/")]
     def deps(t):
+        if not t: return set()
         try: j = json.loads(t)
-        except Exception: return set()
+        except Exception: return None
         return set((s, k) for s in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies") for k in (j.get(s) or {}) if isinstance(j.get(s), dict)) if isinstance(j, dict) else set()
     def added(x, p):
         if x == "??": return open(os.path.join(wt, p), errors="replace").read() if reg(os.path.join(wt, p)) else ""
@@ -180,7 +180,9 @@ if cmd == "final":
     for x, p in ([] if why else ch):
         if os.path.basename(p) == "package.json" and "D" not in x:
             if not reg(os.path.join(wt, p)): why = "package.json is not a regular file: " + p; break
-            new = sorted(k for s, k in deps(open(os.path.join(wt, p), errors="replace").read()) - (deps(git("show", "HEAD:" + p)) if x != "??" else set()))
+            cur = deps(open(os.path.join(wt, p), errors="replace").read()); old = deps(git("show", "HEAD:" + p)) if x != "??" else set()
+            if cur is None or old is None: why = "package.json is not parseable: " + p; break
+            new = sorted(k for s, k in cur - old)
             if new: why = "new dependency: " + ",".join(new); break
     if not why and [p for x, p in ch if "D" in x and TEST.search(p)]: why = "deleted test: " + ",".join(p for x, p in ch if "D" in x and TEST.search(p))
     if not why and [p for x, p in ch if "D" not in x and TEST.search(p) and SKIP.search(added(x, p))]: why = "skip marker added in a test file"
@@ -189,8 +191,7 @@ if cmd == "final":
     nc = res.get("not_checked", []) if isinstance(res, dict) else []
     if not why and not isinstance(nc, list): why = "not_checked in .impl/result.json is not a list"
     st = "failed" if why else res["status"]; rd, ed = os.path.join(ev, "impl-%s-result.json" % tag), os.path.join(ev, "escalation-%s.md" % tag)
-    if reg(rp): shutil.copyfile(rp, rd)
-    if reg(ep): shutil.copyfile(ep, ed)
+    for f, d in ((rp, rd), (ep, ed)): reg(f) and shutil.copyfile(f, d)
     files = sorted(p for x, p in ch); tests = res.get("tests_run", []) if isinstance(res, dict) else []
     rec = dict(zip(FIELDS, (step, rnd, ps, tier, route, model, effort, st, why, sid, files, tin, tout, cost)))
     json.dump(dict(rec, **PROV, tests_run=tests, not_checked=nc if isinstance(nc, list) else [], escalation=ed if os.path.isfile(ed) else ""),
