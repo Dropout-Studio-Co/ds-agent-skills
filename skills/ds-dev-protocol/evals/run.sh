@@ -27,7 +27,7 @@ EOF
 }
 die() { printf 'run.sh: %s\n' "$*" >&2; exit 2; }
 idcheck() { case $1 in ""|*[!A-Za-z0-9._-]*) die "bad --variant/--fixture name (allowed: A-Za-z0-9._-): $1" ;; esac; }
-needds() { DS=${DS_SKILLS_BIN:-$(command -v ds-skills || echo "$HOME/.cargo/bin/ds-skills")}; [ -x "$DS" ] || die "ds-skills is not installed; run: cargo install --locked --path crates/ds-skills"; }
+needds() { DS=${DS_SKILLS_BIN:-$(command -v ds-skills || echo "$HOME/.cargo/bin/ds-skills")}; [ -x "$DS" ] || die "ds-skills is not installed: run cargo install --locked --path crates/ds-skills from the ds-agent-skills checkout"; }
 abs() { d=$(dirname -- "$1"); [ -d "$d" ] || { printf '%s/%s\n' "$PWD" "$1"; return; }
   printf '%s/%s\n' "$(cd "$d" && pwd -P)" "$(basename -- "$1")"; }
 hashes() { (cd "$HERE" && shasum -a 256 -c inputs.sha256 >/dev/null); }
