@@ -1,11 +1,13 @@
 //! Command-line entry point for `ds-skills`.
 
 use std::io::{self, Read, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
 
 use ds_skills::CONTRACT;
+use ds_skills::evals;
 use ds_skills::pyjson::{self, DumpOpts};
 
 #[derive(Debug, Parser)]
@@ -24,6 +26,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Behaviour eval set of the ds-dev-protocol review and plan gates.
+    Evals(EvalsArgs),
     /// Development-only helpers; not part of the supported surface.
     #[command(hide = true)]
     Dev {
@@ -32,10 +36,54 @@ enum Commands {
     },
 }
 
+#[derive(Debug, Args)]
+struct EvalsArgs {
+    /// Directory holding rubric.json, keys.txt and fixtures/.
+    #[arg(long, value_name = "DIR")]
+    evals_dir: PathBuf,
+    #[command(subcommand)]
+    command: EvalsCommands,
+}
+
+#[derive(Debug, Subcommand)]
+enum EvalsCommands {
+    /// Validate and score recorded gate output (port of score.py).
+    #[command(disable_help_flag = true)]
+    Score(EvalsScoreArgs),
+    /// Regenerate or check every derived fixture file (port of build_fixtures.py).
+    BuildFixtures {
+        /// Recompute in memory and refuse on drift; write nothing.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Print `kind tier key` for one fixture, as run.sh needs them.
+    Meta {
+        /// Fixture id, for example `F1` or `plan-root-cause`.
+        id: String,
+    },
+}
+
+#[derive(Debug, Args)]
+struct EvalsScoreArgs {
+    /// score.py flags, parsed exactly like its argparse setup.
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        num_args = 0..,
+        value_name = "ARGS"
+    )]
+    args: Vec<String>,
+}
+
 #[derive(Debug, Subcommand)]
 enum DevCommands {
     /// Read one JSON document on stdin and print Python `json.dumps` output.
     JsonDumps(JsonDumpsArgs),
+    /// Print Python's `os.path.realpath` of PATH.
+    Realpath {
+        /// Path to resolve; need not exist.
+        path: String,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -57,6 +105,32 @@ struct JsonDumpsArgs {
     key_sep: Option<String>,
 }
 
+/// Recover the raw `score` arguments from argv.
+///
+/// clap consumes a bare `--`, but argparse reports it as an unrecognized
+/// argument, so the port reads its own tail after the `score` token.
+fn score_argv(parsed: &[String]) -> Vec<String> {
+    let raw: Vec<String> = std::env::args_os()
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .collect();
+    let mut index = 0;
+    while index < raw.len() {
+        if raw[index] == "evals" {
+            let mut cursor = index + 1;
+            if cursor < raw.len() && raw[cursor].starts_with("--evals-dir=") {
+                cursor += 1;
+            } else if cursor + 1 < raw.len() && raw[cursor] == "--evals-dir" {
+                cursor += 2;
+            }
+            if cursor < raw.len() && raw[cursor] == "score" {
+                return raw[cursor + 1..].to_vec();
+            }
+        }
+        index += 1;
+    }
+    parsed.to_vec()
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if cli.contract {
@@ -64,8 +138,21 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     match cli.command {
+        Some(Commands::Evals(args)) => match args.command {
+            EvalsCommands::Score(score) => {
+                let argv = score_argv(&score.args);
+                ExitCode::from(evals::evals_score(&args.evals_dir, &argv) as u8)
+            }
+            EvalsCommands::BuildFixtures { check } => {
+                ExitCode::from(evals::evals_build_fixtures(&args.evals_dir, check) as u8)
+            }
+            EvalsCommands::Meta { id } => {
+                ExitCode::from(evals::evals_meta(&args.evals_dir, &id) as u8)
+            }
+        },
         Some(Commands::Dev { command }) => match command {
             DevCommands::JsonDumps(args) => json_dumps(&args),
+            DevCommands::Realpath { path } => ExitCode::from(evals::realpath_command(&path) as u8),
         },
         None => {
             let mut command = Cli::command();

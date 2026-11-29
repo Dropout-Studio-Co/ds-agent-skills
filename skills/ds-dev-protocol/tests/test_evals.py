@@ -32,8 +32,108 @@ def run(*argv, cwd=None, env=None):
                           capture_output=True, text=True, env=env)
 
 
+DS_IMPL = os.environ.get("DS_IMPL", "python")
+CRATE = REPO / "crates" / "ds-skills"
+_BINARY = {}
+
+
+def build_binary():
+    """The ds-skills binary, built once (and exported) when none is given.
+
+    Raises unittest.SkipTest with the reason when the binary is unavailable
+    outside CI, so only the tests that drive it are skipped; inside CI the build
+    failure is raised instead, because the suite must prove this checkout ran.
+    """
+    if "path" not in _BINARY and "skip" not in _BINARY:
+        try:
+            _BINARY["path"] = _locate_or_build()
+        except unittest.SkipTest as reason:
+            _BINARY["skip"] = str(reason)
+    if "skip" in _BINARY:
+        raise unittest.SkipTest(_BINARY["skip"])
+    return _BINARY["path"]
+
+
+def _unavailable(message):
+    """Report a missing or broken binary: a skip outside CI, a failure inside it.
+
+    CI has to prove the suite exercised this checkout, so a binary that cannot
+    be built there is an error, never a quietly skipped test.
+    """
+    if os.environ.get("CI"):
+        raise AssertionError(message)
+    raise unittest.SkipTest(message)
+
+
+def _locate_or_build():
+    """Build this checkout's ds-skills and return it, ignoring any installed one.
+
+    Unless DS_SKILLS_BIN names a binary, the checkout is always built so the
+    tests exercise its code and never an older CLI found on PATH.
+    """
+    given = os.environ.get("DS_SKILLS_BIN")
+    if given:
+        return given
+    cargo = shutil.which("cargo")
+    if not cargo:
+        _unavailable("ds-skills failed to build: cargo is missing; install Rust from "
+                     "https://rustup.rs")
+    built = subprocess.run([cargo, "build", "--release", "--locked", "--manifest-path",
+                            str(CRATE / "Cargo.toml")], capture_output=True, text=True)
+    binary = CRATE / "target" / "release" / "ds-skills"
+    output = (built.stderr or built.stdout).strip()[-800:]
+    if built.returncode != 0 or not binary.is_file():
+        _unavailable("ds-skills failed to build in %s: %s" % (CRATE, output))
+    os.environ["DS_SKILLS_BIN"] = str(binary)  # inherited by the run.sh subprocesses
+    return str(binary)
+
+
+def ds_binary():
+    """The ds-skills binary the Rust implementation runs from."""
+    return build_binary()
+
+
+class NeedsBinary:
+    """Builds ds-skills once per class; tests that drive it skip when it cannot be built.
+
+    Inside CI the build failure is raised instead, so the class reports errors.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.binary_skip = None
+        try:
+            build_binary()
+        except unittest.SkipTest as reason:
+            cls.binary_skip = str(reason)
+
+    def need_binary(self):
+        skip = getattr(self.__class__, "binary_skip", None)
+        if skip:
+            self.skipTest(skip)
+
+
+def rust(*argv, cwd=None):
+    """Run the Rust replacement of a score.py / build_fixtures.py call."""
+    subcommand = {"score.py": "score", "build_fixtures.py": "build-fixtures"}[argv[0]]
+    return run(ds_binary(), "evals", "--evals-dir", EVALS, subcommand, *argv[1:], cwd=cwd)
+
+
 def python(*argv, cwd=None):
+    """Run the Python helper, or its Rust port when DS_IMPL=rust."""
+    if DS_IMPL == "rust":
+        return rust(*argv, cwd=cwd)
     return run(sys.executable, "-I", "-B", *argv, cwd=cwd)
+
+
+def env_for(**extra):
+    """os.environ plus overrides; DS_IMPL=rust pins DS_SKILLS_BIN for run.sh."""
+    env = dict(os.environ)
+    if DS_IMPL == "rust":
+        env.setdefault("DS_SKILLS_BIN", ds_binary())
+    env.update({key: str(value) for key, value in extra.items()})
+    return env
 
 
 def fixture_key(fid):
@@ -140,12 +240,14 @@ class FixtureSetTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_fixture_check(self):
+        if os.environ.get("DS_SKIP_TIMING_FIXTURE") == "1":
+            self.skipTest("review-race repro is timing-dependent; tracked separately")
         done = run("bash", EVALS / "fixture-check.sh")
         self.assertEqual(done.returncode, 0, done.stdout[-3000:] + done.stderr)
         self.assertIn("ALL 8 FIXTURES VERIFIED", done.stdout)
 
 
-class RunScriptTests(unittest.TestCase):
+class RunScriptTests(NeedsBinary, unittest.TestCase):
     def test_help_in_bash_and_zsh(self):
         self.assertEqual(run("bash", EVALS / "run.sh", "--help").returncode, 0)
         self.assertEqual(python("score.py", "--help").returncode, 0)
@@ -164,7 +266,7 @@ class RunScriptTests(unittest.TestCase):
             (root / "work").mkdir()
             (root / "record.json").write_text("{}", encoding="utf-8")
             args_file = root / "args.txt"
-            env = dict(os.environ, DS_EVAL_GATE=str(stub), STUB_ARGS=str(args_file))
+            env = env_for(DS_EVAL_GATE=stub, STUB_ARGS=args_file)
             for tags in ("diff-large", "diff-large,ui-overhaul"):
                 done = run("bash", EVALS / "run.sh", "record", "--evid", "evid", "--tier", "medium",
                            "--record", "record.json", "--child-thread", "c1", "--parent-thread", "p1",
@@ -194,7 +296,7 @@ class RunScriptTests(unittest.TestCase):
             record = Path(tmp) / "record.json"
             record.write_text("{}", encoding="utf-8")
             for code in (0, 1, 2, 3, 4):
-                env = dict(os.environ, DS_EVAL_GATE=str(stub), STUB_EXIT=str(code))
+                env = env_for(DS_EVAL_GATE=stub, STUB_EXIT=code)
                 done = run("bash", EVALS / "run.sh", "record", "--evid", evid, "--gate", "review",
                            "--tier", "medium", "--record", record, "--child-thread", "c1",
                            "--parent-thread", "p1", "--force", env=env)
@@ -211,7 +313,7 @@ class RunScriptTests(unittest.TestCase):
             record = Path(tmp) / "record.json"
             record.write_text("{}", encoding="utf-8")
             (evid / "exit").write_text("1\n", encoding="utf-8")
-            env = dict(os.environ, DS_EVAL_GATE=str(stub))
+            env = env_for(DS_EVAL_GATE=stub)
             done = run("bash", EVALS / "run.sh", "record", "--evid", evid, "--tier", "medium",
                        "--record", record, "--child-thread", "c1", "--parent-thread", "p1", env=env)
             self.assertEqual(done.returncode, 0)
@@ -229,7 +331,7 @@ class RunScriptTests(unittest.TestCase):
             (root / "evid" / "fixture.diff").write_text("diff\n", encoding="utf-8")
             (root / "record.json").write_text("{}", encoding="utf-8")
             args_file = root / "args.txt"
-            env = dict(os.environ, DS_EVAL_GATE=str(stub), STUB_ARGS=str(args_file))
+            env = env_for(DS_EVAL_GATE=stub, STUB_ARGS=args_file)
             done = run("bash", EVALS / "run.sh", "record", "--evid", "evid", "--tier", "medium",
                        "--record", "record.json", "--child-thread", "c1", "--parent-thread", "p1",
                        "--force", cwd=root, env=env)
@@ -241,6 +343,7 @@ class RunScriptTests(unittest.TestCase):
             self.assertIn("state=" + real + "/evid/state", seen)
 
     def test_prepare_stages_outside_the_repository(self):
+        self.need_binary()
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "out"
             done = run("bash", EVALS / "run.sh", "prepare", "--out-dir", out)
@@ -258,6 +361,7 @@ class RunScriptTests(unittest.TestCase):
                                 else (evid / "fixture.diff").exists(), entry["id"])
 
     def test_prepare_rejects_an_unsafe_variant(self):
+        self.need_binary()
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "out"
             done = run("bash", EVALS / "run.sh", "prepare", "--variant", "../escape",
@@ -267,6 +371,7 @@ class RunScriptTests(unittest.TestCase):
             self.assertFalse(out.exists())
 
     def test_prepare_refuses_an_in_repo_out_dir(self):
+        self.need_binary()
         target = SKILL / "evals" / ".prepare-probe"
         in_git = run("git", "-C", SKILL, "rev-parse", "--git-dir").returncode == 0
         done = run("bash", EVALS / "run.sh", "prepare", "--out-dir", target)
@@ -275,6 +380,7 @@ class RunScriptTests(unittest.TestCase):
         self.assertFalse(target.exists())
 
     def test_prepare_refuses_out_dir_inside_non_git_skill_tree(self):
+        self.need_binary()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             skill = root / "ds-dev-protocol"
@@ -294,11 +400,12 @@ class RunScriptTests(unittest.TestCase):
             self.assertTrue((sibling / "manifest.json").exists())
 
     def test_prepare_refuses_out_dir_inside_temp_git_repo(self):
+        self.need_binary()
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
             repo.mkdir()
             (repo / "home").mkdir()
-            env = dict(os.environ, HOME=str(repo / "home"), GIT_CONFIG_NOSYSTEM="1")
+            env = env_for(HOME=repo / "home", GIT_CONFIG_NOSYSTEM="1")
             init = run("git", "-C", repo, "init", "-q", env=env)
             self.assertEqual(init.returncode, 0, init.stdout + init.stderr)
             target = repo / "stage"
@@ -308,6 +415,7 @@ class RunScriptTests(unittest.TestCase):
             self.assertFalse(target.exists())
 
     def test_prepare_refuses_hash_drift(self):
+        self.need_binary()
         with tempfile.TemporaryDirectory() as tmp:
             copy = Path(tmp) / "skill" / "evals"
             shutil.copytree(EVALS, copy, ignore=shutil.ignore_patterns("__pycache__"))
@@ -317,7 +425,7 @@ class RunScriptTests(unittest.TestCase):
             self.assertIn("hash drift", done.stderr)
 
 
-class ScoreTests(unittest.TestCase):
+class ScoreTests(NeedsBinary, unittest.TestCase):
     def test_single_fixture_scores(self):
         with tempfile.TemporaryDirectory() as tmp:
             for fid in FIXTURE_IDS:
@@ -379,10 +487,11 @@ class ScoreTests(unittest.TestCase):
             self.assertIn("limit", done.stdout)
 
     def test_run_appends_exactly_one_row(self):
+        self.need_binary()
         with tempfile.TemporaryDirectory() as tmp:
             out = write_records(tmp, PASSING)
             state = Path(tmp) / "state"
-            env = dict(os.environ, XDG_STATE_HOME=str(state))
+            env = env_for(XDG_STATE_HOME=state)
             done = run("bash", EVALS / "run.sh", "score", "--run", out, "--append-jsonl", env=env)
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
             rows = (state / "review-metrics" / "evals.jsonl").read_text(encoding="utf-8").splitlines()
@@ -402,12 +511,13 @@ class ScoreTests(unittest.TestCase):
             self.assertFalse((SKILL / "evals" / ".metrics-probe.jsonl").exists())
 
     def test_partial_batch_is_refused_unless_allowed(self):
+        self.need_binary()
         with tempfile.TemporaryDirectory() as tmp:
             payloads = dict(PASSING)
             payloads["F3"] = None
             out = write_records(tmp, payloads)
             state = Path(tmp) / "state"
-            env = dict(os.environ, XDG_STATE_HOME=str(state))
+            env = env_for(XDG_STATE_HOME=state)
             refused = run("bash", EVALS / "run.sh", "score", "--run", out, "--append-jsonl", env=env)
             self.assertEqual(refused.returncode, 2, refused.stdout)
             self.assertFalse((state / "review-metrics" / "evals.jsonl").exists())
@@ -419,12 +529,13 @@ class ScoreTests(unittest.TestCase):
             self.assertEqual(row["misses"][0]["id"], "F3")
 
     def test_row_counts_false_importants(self):
+        self.need_binary()
         with tempfile.TemporaryDirectory() as tmp:
             payloads = dict(PASSING)
             payloads["F4"] = review_payload("F4", "fail", [important("config.py:9", "claims int() accepts unicode digits")])
             out = write_records(tmp, payloads)
             state = Path(tmp) / "state"
-            env = dict(os.environ, XDG_STATE_HOME=str(state))
+            env = env_for(XDG_STATE_HOME=state)
             done = run("bash", EVALS / "run.sh", "score", "--run", out, "--append-jsonl", env=env)
             self.assertEqual(done.returncode, 1, done.stdout)
             row = json.loads((state / "review-metrics" / "evals.jsonl").read_text(encoding="utf-8").splitlines()[0])

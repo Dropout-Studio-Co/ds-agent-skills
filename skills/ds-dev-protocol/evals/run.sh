@@ -20,13 +20,14 @@ usage: evals/run.sh <command> [options]
                             its exit 0|1|2|3|4; one at 0 or 1 is skipped unless --force; --diff
                             defaults to evid/fixture.diff when omitted
   score [--run DIR] [--variant NAME] [--append-jsonl] [--allow-partial] [--fixture ID]
-        [--record FILE]     score via score.py; --run defaults to the newest prepared run
+        [--record FILE]     score via ds-skills evals; --run defaults to the newest prepared run
 --variant and --fixture names must match [A-Za-z0-9._-]+.
 DS_EVAL_GATE overrides the gate script for tests only; production is $SKILL/scripts/gate.sh.
 EOF
 }
 die() { printf 'run.sh: %s\n' "$*" >&2; exit 2; }
 idcheck() { case $1 in ""|*[!A-Za-z0-9._-]*) die "bad --variant/--fixture name (allowed: A-Za-z0-9._-): $1" ;; esac; }
+needds() { DS=${DS_SKILLS_BIN:-$(command -v ds-skills || echo "$HOME/.cargo/bin/ds-skills")}; [ -x "$DS" ] || die "ds-skills is not installed: run cargo install --locked --path crates/ds-skills from the ds-agent-skills checkout"; }
 abs() { d=$(dirname -- "$1"); [ -d "$d" ] || { printf '%s/%s\n' "$PWD" "$1"; return; }
   printf '%s/%s\n' "$(cd "$d" && pwd -P)" "$(basename -- "$1")"; }
 hashes() { (cd "$HERE" && shasum -a 256 -c inputs.sha256 >/dev/null); }
@@ -35,7 +36,7 @@ check() {
   bash "$HERE/fixture-check.sh"
 }
 prepare() {
-  out=$STATE/dev-evidence/evals/$(date -u +%Y%m%dT%H%M%SZ); variant=base; ids=""
+  out=$STATE/dev-evidence/evals/$(date -u +%Y%m%dT%H%M%SZ); variant=base; ids=""; needds
   while [ $# -gt 0 ]; do case $1 in
     --out-dir|--variant|--fixture)
       [ $# -ge 2 ] && [ -n "$2" ] || die "$1 needs a value"
@@ -43,7 +44,7 @@ prepare() {
       shift ;;
     *) die "unknown prepare argument: $1" ;;
   esac; shift; done
-  real=$(python3 -I -B -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$out") || die "cannot resolve $out"
+  real=$("$DS" dev realpath "$out") || die "cannot resolve $out"
   probe=$real; while [ ! -d "$probe" ]; do probe=$(dirname "$probe"); done
   root=$(git -C "$probe" rev-parse --show-toplevel 2>/dev/null || true)
   [ -z "$root" ] || die "--out-dir is inside the git repository $root; stage outside it"
@@ -55,8 +56,7 @@ prepare() {
   printf '{"variant": "%s", "created": "%s", "fixtures": [' "$variant" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$manifest"
   first=1
   for id in $(printf '%s\n' ${ids:-$(cd "$HERE/fixtures" && ls)}); do
-    meta=$(python3 -I -B -c 'import json, sys; m = json.load(open(sys.argv[1])); print(m["kind"], m["tier"], m["key"])' "$HERE/fixtures/$id/meta.json") \
-      || die "cannot read fixtures/$id/meta.json"
+    meta=$("$DS" evals --evals-dir "$HERE" meta "$id") || die "cannot read fixtures/$id/meta.json"
     kind=${meta%% *}; rest=${meta#* }; tier=${rest%% *}; key=${rest#* }
     dir=$out/$variant-$id; work=$dir/work; evid=$dir/evid
     rm -rf "$dir"; mkdir -p "$work" "$evid" || die "cannot stage $dir"
@@ -109,7 +109,7 @@ record() {
 }
 
 score() {
-  asked=0; prev=""
+  asked=0; prev=""; needds
   for arg in "$@"; do
     case $prev in --variant|--fixture) idcheck "$arg" ;; esac
     case $arg in --variant=*|--fixture=*) idcheck "${arg#*=}" ;; esac
@@ -119,9 +119,9 @@ score() {
   if [ "$asked" = 0 ]; then
     latest=$(ls -dt "$STATE"/dev-evidence/evals/*/ 2>/dev/null | head -1)
     [ -n "$latest" ] || die "no prepared run under $STATE/dev-evidence/evals/; pass --run DIR"
-    python3 -I -B "$HERE/score.py" --run "${latest%/}" "$@"
+    "$DS" evals --evals-dir "$HERE" score --run "${latest%/}" "$@"
   else
-    python3 -I -B "$HERE/score.py" "$@"
+    "$DS" evals --evals-dir "$HERE" score "$@"
   fi
 }
 
