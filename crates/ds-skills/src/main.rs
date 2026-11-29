@@ -199,6 +199,7 @@ fn json_dumps(args: &JsonDumpsArgs) -> ExitCode {
             (Some(item), Some(key)) => Some((item.clone(), key.clone())),
             _ => None,
         },
+        ..DumpOpts::default()
     };
     let rendered = pyjson::dumps(&value, &opts);
     let mut stdout = io::stdout().lock();

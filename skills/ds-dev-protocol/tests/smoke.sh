@@ -3,8 +3,8 @@
 # Fakes only: temp HOME/PATH, local bare origin, no model call, no network. Every check runs outside the skill tree.
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P); export ROOT
-export RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup} CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}; CRATE=$(cd "$ROOT/../.." && pwd -P)/crates/ds-skills; cargo build -q --release --locked --target-dir "$CRATE/target" --manifest-path "$CRATE/Cargo.toml" || { printf 'FAIL ds-skills build\n'; exit 1; }
-export DS_SKILLS_BIN=$CRATE/target/release/ds-skills; . "$ROOT/scripts/ds-skills.sh"; rt() { ds_skills routing --skill-dir "$ROOT" "$@"; }; export -f ds_skills
+export RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup} CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}; CRATE=$(cd "$ROOT/../.." && pwd -P)/crates/ds-skills; HOST=$(rustc -vV | sed -n 's/^host: //p'); cargo build -q --release --locked --target "$HOST" --target-dir "$CRATE/target" --manifest-path "$CRATE/Cargo.toml" || { printf 'FAIL ds-skills build\n'; exit 1; }
+export DS_SKILLS_BIN=$CRATE/target/$HOST/release/ds-skills; . "$ROOT/scripts/ds-skills.sh"; rt() { ds_skills routing --skill-dir "$ROOT" "$@"; }; export -f ds_skills
 T=$(mktemp -d "${TMPDIR:-/tmp}/ds-smoke.XXXXXX"); T=$(cd "$T" && pwd -P); export T HOME="$T/home"; mkdir -p "$HOME" "$T/py"
 FAILED=0; trap 'rm -rf "$T"' EXIT
 ok() { printf 'ok   %s\n' "$1"; }; bad() { printf 'FAIL %s\n' "$1"; FAILED=1; }
@@ -359,13 +359,13 @@ import json, sys
 p = sys.argv[1] + "/skills/ds-dev-protocol/routing.json"; d = json.load(open(p)); d["routes"]["opus"]["label"] = "Staged Reviewer"; open(p, "w").write(json.dumps(d, indent=1) + "\n")
 PY
 git -C "$D" add skills/ds-dev-protocol/routing.json; printf 'unstaged\n' >> "$D/skills/ds-dev-protocol/SKILL.md"; hrun "$D"; chk "pre-commit refuses unstaged edits in a watched file" test "$HRC" = 1
-D=$T/hook6; hookrepo "$D"; export CARGO_TARGET_DIR=$T/cargo-alt; python3 -I - "$D/skills/ds-dev-protocol/routing.json" <<'PY'
+D=$T/hook6; hookrepo "$D"; export CARGO_TARGET_DIR=$T/cargo-alt CARGO_BUILD_TARGET=not-a-real-triple; python3 -I - "$D/skills/ds-dev-protocol/routing.json" <<'PY'
 import json, sys
 p = sys.argv[1]; d = json.load(open(p)); d["routes"]["neon"]["label"] = "Hook Planner"; open(p, "w").write(json.dumps(d, indent=1) + "\n")
 PY
-git -C "$D" add skills/ds-dev-protocol/routing.json; hrun "$D"; ATC=0; [ -e "$T/cargo-alt/release/ds-skills" ] && ATC=1; chk "pre-commit builds into the crate target dir, never CARGO_TARGET_DIR" bash -c "[ '$HRC' = 0 ] && [ $ATC = 0 ]"
-printf '{' > "$D/skills/ds-dev-protocol/routing.json"; git -C "$D" add skills/ds-dev-protocol/routing.json; hrun "$D"; unset CARGO_TARGET_DIR; chk "pre-commit catches invalid routing.json with CARGO_TARGET_DIR set" test "$HRC" = 1
-chk "every build site pins the crate target dir" bash -c "for f in '$HOOK' '$TESTS/ds-skills-env.sh' '$TESTS/smoke.sh'; do grep -q -- '--target-dir' \"\$f\" || exit 1; done"
+git -C "$D" add skills/ds-dev-protocol/routing.json; hrun "$D"; ATC=0; [ -e "$T/cargo-alt/release/ds-skills" ] && ATC=1; chk "pre-commit builds into the crate target dir, never CARGO_TARGET_DIR or CARGO_BUILD_TARGET" bash -c "[ '$HRC' = 0 ] && [ $ATC = 0 ] && [ ! -e '$CRATE/target/not-a-real-triple' ]"
+printf '{' > "$D/skills/ds-dev-protocol/routing.json"; git -C "$D" add skills/ds-dev-protocol/routing.json; hrun "$D"; unset CARGO_TARGET_DIR CARGO_BUILD_TARGET; chk "pre-commit catches invalid routing.json with CARGO_TARGET_DIR and CARGO_BUILD_TARGET set" test "$HRC" = 1
+chk "every build site pins the crate target dir and host triple" bash -c "for f in '$HOOK' '$TESTS/ds-skills-env.sh' '$TESTS/smoke.sh' '$TESTS/test_evals.py'; do grep -q -- '--target-dir' \"\$f\" && grep -qE -- '--target[^-]' \"\$f\" || exit 1; done"
 # --- split suites ---
 printf '\n'; for s in gate-smoke.sh premerge-smoke.sh implement-smoke.sh ui-routing-smoke.sh; do
   if bash "$TESTS/$s"; then ok "$s passed"; else bad "$s failed"; fi

@@ -260,6 +260,7 @@ fn option_sets() -> Vec<DumpOpts> {
                     sort_keys,
                     ensure_ascii,
                     separators: None,
+                    escape_lone_surrogates: false,
                 });
             }
         }
@@ -277,6 +278,7 @@ fn option_sets() -> Vec<DumpOpts> {
         sort_keys: true,
         ensure_ascii: false,
         separators: Some((String::from(","), String::from(" : "))),
+        escape_lone_surrogates: false,
     });
     sets
 }
@@ -362,4 +364,82 @@ fn matches_cpython_json_dumps() {
         sets.len(),
         expected.len()
     );
+}
+
+/// Runs `ds-skills dev json-dumps` over `input` and returns its stdout.
+fn run_json_dumps(input: &str, args: &[&str]) -> Vec<u8> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ds-skills"))
+        .args(["dev", "json-dumps"])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the test binary runs");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin is piped")
+        .write_all(input.as_bytes())
+        .expect("input is written");
+    let output = child.wait_with_output().expect("the test binary finishes");
+    assert!(
+        output.status.success(),
+        "dev json-dumps failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+/// `dev json-dumps` must agree with CPython for real Plane 15/16 characters.
+///
+/// They live in the `U+F0000..=U+F07FF` range that `loads_cpython` uses for
+/// lone-surrogate placeholders, but a real character is not a placeholder: the
+/// command has to write the character CPython writes, never `\ud800`.
+#[test]
+fn dev_json_dumps_matches_cpython_for_plane_15_and_16() {
+    if python3_or_skip().is_none() {
+        return;
+    }
+    let raw = "\u{f0000}\u{f07ff}";
+    let documents = [
+        format!("[\"{raw}\"]"),
+        // The same characters written as their surrogate-pair escapes.
+        "[\"\\udb80\\udc00\\udb81\\udfff\"]".to_string(),
+    ];
+    let script = r#"
+import json, sys
+
+document = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+sys.stdout.write(json.dumps(document, ensure_ascii=sys.argv[1] == "1"))
+"#;
+    for document in &documents {
+        for (flag, ensure_ascii) in [("-", true), ("--no-ensure-ascii", false)] {
+            let args: &[&str] = if flag == "-" { &[] } else { &[flag] };
+            let mut child = Command::new("python3")
+                .args(["-I", "-c", script, if ensure_ascii { "1" } else { "0" }])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("python3 was already verified to run");
+            child
+                .stdin
+                .as_mut()
+                .expect("stdin is piped")
+                .write_all(document.as_bytes())
+                .expect("document is written");
+            let theirs = child.wait_with_output().expect("python3 runs");
+            assert!(
+                theirs.status.success(),
+                "python3 failed: {}",
+                String::from_utf8_lossy(&theirs.stderr)
+            );
+            assert_eq!(
+                run_json_dumps(document, args),
+                theirs.stdout,
+                "{document} with {flag}"
+            );
+        }
+    }
 }

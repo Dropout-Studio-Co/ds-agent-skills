@@ -1218,6 +1218,7 @@ pub fn render_opencode(text: &str, cfg: &Value) -> Result<String, String> {
         &updated,
         &DumpOpts {
             indent: Some(1),
+            escape_lone_surrogates: true,
             ..DumpOpts::default()
         },
     );

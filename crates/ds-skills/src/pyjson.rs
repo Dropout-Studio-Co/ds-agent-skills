@@ -19,6 +19,13 @@ pub struct DumpOpts {
     pub ensure_ascii: bool,
     /// Explicit `(item_separator, key_separator)` pair.
     pub separators: Option<(String, String)>,
+    /// Escape the [`loads_cpython`] placeholder characters in
+    /// `U+F0000..=U+F07FF` as the lone surrogate they stand for.
+    ///
+    /// Only set this for a value [`loads_cpython`] produced: it is the only
+    /// source of those placeholders, and a real Plane 15/16 character must stay
+    /// a real character (which is what CPython writes).
+    pub escape_lone_surrogates: bool,
 }
 
 impl Default for DumpOpts {
@@ -29,6 +36,7 @@ impl Default for DumpOpts {
             sort_keys: false,
             ensure_ascii: true,
             separators: None,
+            escape_lone_surrogates: false,
         }
     }
 }
@@ -646,7 +654,9 @@ fn write_value(
         Value::Bool(true) => out.push_str("true"),
         Value::Bool(false) => out.push_str("false"),
         Value::Number(number) => write_number(out, number),
-        Value::String(text) => write_string(out, text, opts.ensure_ascii),
+        Value::String(text) => {
+            write_string(out, text, opts.ensure_ascii, opts.escape_lone_surrogates)
+        }
         Value::Array(items) => write_array(out, items, opts, item_sep, key_sep, level),
         Value::Object(map) => write_object(out, map, opts, item_sep, key_sep, level),
     }
@@ -715,7 +725,7 @@ fn write_object(
                 out.push_str(item_sep);
                 out.push_str(&newline_indent);
             }
-            write_string(out, key, opts.ensure_ascii);
+            write_string(out, key, opts.ensure_ascii, opts.escape_lone_surrogates);
             out.push_str(key_sep);
             let value = map.get(key.as_str()).expect("key from the same map");
             write_value(out, value, opts, item_sep, key_sep, level + 1);
@@ -728,7 +738,7 @@ fn write_object(
             if index > 0 {
                 out.push_str(item_sep);
             }
-            write_string(out, key, opts.ensure_ascii);
+            write_string(out, key, opts.ensure_ascii, opts.escape_lone_surrogates);
             out.push_str(key_sep);
             let value = map.get(key.as_str()).expect("key from the same map");
             write_value(out, value, opts, item_sep, key_sep, level);
@@ -792,13 +802,13 @@ fn exact_integer(text: &str) -> Option<String> {
 
 const HEX_DIGITS: [u8; 16] = *b"0123456789abcdef";
 
-fn write_string(out: &mut String, text: &str, ensure_ascii: bool) {
+fn write_string(out: &mut String, text: &str, ensure_ascii: bool, escape_lone_surrogates: bool) {
     out.push('"');
     for letter in text.chars() {
-        if let Some(unit) = lone_surrogate(letter) {
-            // A lone surrogate keeps CPython's escape in both modes: Python
-            // returns the raw unit only with `ensure_ascii=False`, and cannot
-            // encode it when it writes.
+        if escape_lone_surrogates && let Some(unit) = lone_surrogate(letter) {
+            // A placeholder from `loads_cpython` keeps CPython's escape in
+            // both modes: Python returns the raw unit only with
+            // `ensure_ascii=False`, and cannot encode it when it writes.
             push_unicode_escape(out, unit);
             continue;
         }
@@ -1151,7 +1161,7 @@ mod tests {
 
     fn string(text: &str, ensure_ascii: bool) -> String {
         let mut out = String::new();
-        write_string(&mut out, text, ensure_ascii);
+        write_string(&mut out, text, ensure_ascii, false);
         out
     }
 
@@ -1303,6 +1313,29 @@ mod tests {
     }
 
     #[test]
+    fn plane_15_and_16_characters_are_not_surrogate_escapes() {
+        // U+F0000 is the first `loads_cpython` placeholder, but a real
+        // character must stay a character: CPython dumps it as the surrogate
+        // pair with `ensure_ascii`, and writes it raw otherwise.
+        let text = "\u{f0000}\u{f07ff}";
+        let value = Value::String(text.to_string());
+        assert_eq!(
+            dumps(&value, &DumpOpts::default()),
+            r#""\udb80\udc00\udb81\udfff""#
+        );
+        assert_eq!(
+            dumps(
+                &value,
+                &DumpOpts {
+                    ensure_ascii: false,
+                    ..DumpOpts::default()
+                }
+            ),
+            format!("\"{text}\"")
+        );
+    }
+
+    #[test]
     fn lone_surrogate_escapes_are_rejected() {
         // CPython keeps an unpaired surrogate in its `str`; a Rust `String`
         // cannot, so `loads` fails loudly instead of dropping it.
@@ -1325,7 +1358,13 @@ mod tests {
         // fails, exactly where CPython's own write fails.
         let value = loads_cpython(r#""ab\ud800cd""#).expect("CPython accepts it");
         assert_eq!(
-            dumps(&value, &DumpOpts::default()),
+            dumps(
+                &value,
+                &DumpOpts {
+                    escape_lone_surrogates: true,
+                    ..DumpOpts::default()
+                }
+            ),
             r#""ab\ud800cd""#,
             "dumps writes the escape back"
         );

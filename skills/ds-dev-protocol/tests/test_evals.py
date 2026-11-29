@@ -78,10 +78,19 @@ def _locate_or_build():
     if not cargo:
         _unavailable("ds-skills failed to build: cargo is missing; install Rust from "
                      "https://rustup.rs")
-    built = subprocess.run([cargo, "build", "--release", "--locked", "--target-dir",
-                            str(CRATE / "target"), "--manifest-path",
+    # An explicit --target keeps the binary at a known path even when the
+    # environment sets CARGO_BUILD_TARGET or a config sets build.target.
+    rustc = shutil.which("rustc") or "rustc"
+    probe = subprocess.run([rustc, "-vV"], capture_output=True, text=True)
+    host = next((line[len("host: "):].strip() for line in probe.stdout.splitlines()
+                 if line.startswith("host: ")), "")
+    if probe.returncode != 0 or not host:
+        _unavailable("ds-skills failed to build: rustc cannot report its host triple; "
+                     "install Rust from https://rustup.rs")
+    built = subprocess.run([cargo, "build", "--release", "--locked", "--target", host,
+                            "--target-dir", str(CRATE / "target"), "--manifest-path",
                             str(CRATE / "Cargo.toml")], capture_output=True, text=True)
-    binary = CRATE / "target" / "release" / "ds-skills"
+    binary = CRATE / "target" / host / "release" / "ds-skills"
     output = (built.stderr or built.stdout).strip()[-800:]
     if built.returncode != 0 or not binary.is_file():
         _unavailable("ds-skills failed to build in %s: %s" % (CRATE, output))
