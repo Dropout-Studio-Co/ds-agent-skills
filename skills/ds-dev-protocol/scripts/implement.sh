@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # implement.sh - run one ds-dev-protocol implementer round from the last logged plan. The route, provider, model,
-# effort, account and cost cap come from routing.json at runtime (scripts/routing_lib.py): it is the sole
+# effort, account and cost cap come from routing.json at runtime (scripts/ds-skills.sh -> `ds-skills routing`): it is the sole
 # implementer route, with no model fallback.
 # It runs through `opencode run --standalone`, the documented mechanical runner (no OS sandbox): the role limits in
 # opencode/opencode.json, the OPENCODE_DISABLE_* pins, process reaping, the cost check and one bounded delimiter-leak
@@ -66,10 +66,10 @@ discard() { reap || tainted; rm -rf "$WT/.impl"
 if [ "$mode" = discard ]; then discard; brc=$?; py row "$EVID" "$step" 0 "" "" "" "" "" discarded "--discard" "" 0 0 0
   printf 'implement.sh: worktree reset to HEAD\n'; exit $((brc ? 1 : 0)); fi
 # Routing comes from routing.json at runtime; invalid routing.json or opencode/opencode.json fails closed before any model call.
-RLIB=$SKILL/scripts/routing_lib.py
-routing_tsv=$(python3 -I "$RLIB" impl-tsv) || die "invalid routing.json: run python3 -I $RLIB check"
+. "$SKILL/scripts/ds-skills.sh"
+routing_tsv=$(ds_skills routing --skill-dir "$SKILL" impl-tsv) || die "invalid routing.json: run ds-skills routing --skill-dir $SKILL check"
 IFS=$'\t' read -r RT _ DSM DSID RE PINNED _ MAXCOST <<< "$routing_tsv"
-OCCFG=$(python3 -I "$RLIB" opencode-config) || die "invalid opencode/opencode.json"
+OCCFG=$(ds_skills routing --skill-dir "$SKILL" opencode-config) || die "invalid opencode/opencode.json"
 [ -z "$(git status --porcelain --untracked-files=all)" ] || die "worktree is not clean; commit or discard changes first"
 [ ! -e "$WT/.impl" ] && [ ! -L "$WT/.impl" ] || die "$WT/.impl exists; run implement.sh --discard first"
 if py laststart "$EVID"; then die "the last impl.log row is start: a run was killed; run implement.sh --discard --bootstrap <cmd|none> first"; fi

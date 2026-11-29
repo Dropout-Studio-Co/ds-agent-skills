@@ -3,7 +3,7 @@
 # Temp HOME/PATH, fake gh, local bare origin; no network.
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P); PM=$ROOT/scripts/premerge-and-merge.sh
-rt() { python3 -I "$ROOT/scripts/routing_lib.py" "$@"; }
+. "$(dirname "$0")/ds-skills-env.sh"; rt() { ds_skills routing --skill-dir "$ROOT" "$@"; }
 IFS=$'\t' read -r NP NR NM NO NDK <<< "$(rt gate-tsv plan)"; IFS=$'\t' read -r OP OR OM OO ODK <<< "$(rt gate-tsv review)"
 IFS=$'\t' read -r IR IP IM ID IE IPIN IDK ICM <<< "$(rt impl-tsv)"; NEON_ACCT=neon-a; OPUS_ACCT=neon-a
 export NR NM NEON_ACCT NDK OR OM OPUS_ACCT ODK IR IM IE

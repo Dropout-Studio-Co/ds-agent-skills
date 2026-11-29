@@ -13,7 +13,7 @@ MAX_BYTES=204800 BLAST_MAX=8192
 [ "${1:-}" = --help ] && { usage; exit 0; }
 [ -n "${EVID:-}" ] && [ -d "$EVID" ] || die "EVID must name an existing directory"
 [ $# -ge 2 ] || { usage >&2; exit 2; }
-SKILL=${SKILL:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
+SKILL=${SKILL:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}; . "$SKILL/scripts/ds-skills.sh"
 gate=$1 tier=$2; shift 2
 case $gate in plan|review|security|epoch) ;; *) die "bad gate: $gate" ;; esac
 case $tier in low|medium|high) ;; *) die "bad tier: $tier" ;; esac
@@ -29,7 +29,7 @@ esac; shift; done
 { [ "$gate" = security ] || [ "$gate" = epoch ]; } && [ "$tier" = low ] && die "low tier is not valid with $gate"
 case $gate in plan|epoch) [ -z "$diff$base" ] || die "$gate reads EVID/facts.md or EVID/epoch.md; no --diff or --base" ;; esac
 normalized=""
-if [ -n "$high_effort" ]; then normalized=$(python3 -I "$SKILL/scripts/routing_lib.py" check-triggers "$gate" "$high_effort") || die "invalid --high-effort tags: $high_effort"; fi
+if [ -n "$high_effort" ]; then normalized=$(ds_skills routing --skill-dir "$SKILL" check-triggers "$gate" "$high_effort") || die "invalid --high-effort tags: $high_effort"; fi
 repo=0; git rev-parse --git-dir >/dev/null 2>&1 && repo=1
 top=""; [ "$repo" = 0 ] || top=$(git rev-parse --show-toplevel)
 if [ "$repo" = 1 ] && { [ "$gate" = plan ] || [ "$gate" = epoch ] || [ -z "$diff" ]; }; then

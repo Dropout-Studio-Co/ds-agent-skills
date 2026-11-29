@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/ui-routing-smoke.sh - fakes-only UI gate, implementer and premerge routing tests; temp HOME, no model, no network.
 set -uo pipefail; ROOT=$(cd "$(dirname "$0")/.." && pwd -P); GATE=$ROOT/scripts/gate.sh
-rt() { python3 -I "$ROOT/scripts/routing_lib.py" "$@"; }
+. "$(dirname "$0")/ds-skills-env.sh"; rt() { ds_skills routing --skill-dir "$ROOT" "$@"; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/ui-smoke.XXXXXX"); T=$(cd "$T" && pwd -P); FAILED=0
 export T HOME="$T/home" PATH="$T/bin:$PATH"; mkdir -p "$HOME" "$T/bin"; trap 'rm -rf "$T"' EXIT
 ok() { printf 'ok   ui: %s\n' "$1"; }; bad() { printf 'FAIL ui: %s\n' "$1"; FAILED=1; }
@@ -120,14 +120,14 @@ setc "$P3MODEL" "${P3_ALL[1]}" "$P3OPT" "$(rt ui-effort plan medium '' "$P3ROUTE
 # --- 3-tier failover with a synthetic shared-driver mid route ---
 ALT=$T/alt; cp -R "$ROOT" "$ALT"
 python3 -I -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["routes"]["alt_mid"]={"label":"Alt Mid","provider":"alt-mid-provider","model":"alt-mid-model","option_key":"effort","driver_kind":"alt-shared"}; d["routes"]["neon"]["driver_kind"]="alt-shared"; d["ui_gates"]["plan"].insert(1,{"route":"alt_mid","efforts":{"low":"medium","medium":"medium","high":"medium"},"trigger_effort":"high"}); d["ui_gates"]["review"].insert(1,{"route":"alt_mid","efforts":{"low":"medium","medium":"medium","high":"medium"},"trigger_effort":"high"}); open(p,"w").write(json.dumps(d, indent=1)+"\n")' "$ALT/routing.json"
-python3 -I "$ALT/scripts/routing_lib.py" sync || bad "alt ui routing sync"
-A1=$(python3 -I "$ALT/scripts/routing_lib.py" ui-gate-tsv plan | sed -n 1p); A2=$(python3 -I "$ALT/scripts/routing_lib.py" ui-gate-tsv plan | sed -n 2p); A3=$(python3 -I "$ALT/scripts/routing_lib.py" ui-gate-tsv plan | sed -n 3p)
+ds_skills routing --skill-dir "$ALT" sync || bad "alt ui routing sync"
+A1=$(ds_skills routing --skill-dir "$ALT" ui-gate-tsv plan | sed -n 1p); A2=$(ds_skills routing --skill-dir "$ALT" ui-gate-tsv plan | sed -n 2p); A3=$(ds_skills routing --skill-dir "$ALT" ui-gate-tsv plan | sed -n 3p)
 IFS=$'\t' read -r A1P A1R A1M A1O A1DK <<< "$A1"; IFS=$'\t' read -r A2P A2R A2M A2O A2DK <<< "$A2"; IFS=$'\t' read -r A3P A3R A3M A3O A3DK <<< "$A3"
 A1L=(alt-opus-a alt-opus-b); A2L=(alt-mid-a alt-mid-b); A3L=(alt-neon-a alt-neon-b); chk "alt tiers are distinct models; the two shared-driver tiers share a driver kind" bash -c "[ '$A1M' != '$A2M' ] && [ '$A2M' != '$A3M' ] && [ '$A2DK' = '$A3DK' ] && [ '$A1DK' != '$A2DK' ]"
 mk_ev u-alt; printf 'facts\n' > "$E/facts.md"; K=$(shasum -a 256 "$E/facts.md" | awk '{print $1}'); pkt plan "$K"; rec_plan medium; export ERR='{"error":"usage_limit"}'
 export CAPS=$(caps "$A1M|$A1DK|${A1L[0]}" "$A1M|$A1DK|${A1L[1]}" "$A2M|$A2DK|${A2L[0]}" "$A2M|$A2DK|${A2L[1]}" "$A3M|$A3DK|${A3L[0]}" "$A3M|$A3DK|${A3L[1]}")
 runalt() { ( cd "$R" && EVID="$E" bash "$ALT/scripts/gate.sh" "$@" >"$T/out" 2>&1 ); RC=$?; }
-AE1=$(python3 -I "$ALT/scripts/routing_lib.py" ui-effort plan medium '' "$A1R"); AE2=$(python3 -I "$ALT/scripts/routing_lib.py" ui-effort plan medium '' "$A2R"); AE3=$(python3 -I "$ALT/scripts/routing_lib.py" ui-effort plan medium '' "$A3R")
+AE1=$(ds_skills routing --skill-dir "$ALT" ui-effort plan medium '' "$A1R"); AE2=$(ds_skills routing --skill-dir "$ALT" ui-effort plan medium '' "$A2R"); AE3=$(ds_skills routing --skill-dir "$ALT" ui-effort plan medium '' "$A3R")
 AM=("$A1M" "$A1M" "$A2M" "$A2M" "$A3M" "$A3M"); AA=("${A1L[0]}" "${A1L[1]}" "${A2L[0]}" "${A2L[1]}" "${A3L[0]}" "${A3L[1]}")
 AO=("$A1O" "$A1O" "$A2O" "$A2O" "$A3O" "$A3O"); AE=("$AE1" "$AE1" "$AE2" "$AE2" "$AE3" "$AE3")
 for i in 0 1 2 3 4 5; do setc "${AM[$i]}" "${AA[$i]}" "${AO[$i]}" "${AE[$i]}"; runalt plan medium --ui --record "$E/rec.json" --child-thread "a$i" --parent-thread p1
@@ -187,7 +187,7 @@ pmc() { local n=$1 w=$2 s=$3; shift 3; pm_ev "$n" "$@"; pmrun "$n" "$s"; if [ "$
 PM=$ROOT/scripts/premerge-and-merge.sh; APM=$ALT/scripts/premerge-and-merge.sh; OP_EFF=$(rt ui-effort plan medium '' "$P1ROUTE"); PH=$(rt ui-effort plan high '' "$P1ROUTE"); RV_M=$(rt ui-effort review medium '' "$R1ROUTE"); RV_H=$(rt ui-effort review low '' "$R1ROUTE"); NEON_M=$(rt ui-effort plan medium '' "$P3ROUTE")
 pmc "premerge accepts ui=true Opus plan/review" 0 "$PM" medium "$ROOT/routing.json" "$P1ROUTE" true "$OP_EFF" medium "$P1ROUTE" true "$RV_M" -
 pmc "premerge accepts ui=true Neon medium plan/review" 0 "$PM" medium "$ROOT/routing.json" "$P3ROUTE" true "$NEON_M" medium "$R3ROUTE" true "$RV_M" -
-pmc "premerge accepts active alt_mid" 0 "$APM" medium "$ALT/routing.json" "$A2R" true "$AE2" medium "$A2R" true "$(python3 -I "$ALT/scripts/routing_lib.py" ui-effort review medium '' "$A2R")" -
+pmc "premerge accepts active alt_mid" 0 "$APM" medium "$ALT/routing.json" "$A2R" true "$AE2" medium "$A2R" true "$(ds_skills routing --skill-dir "$ALT" ui-effort review medium '' "$A2R")" -
 pmc "premerge rejects ui=true Neon medium plan low" 1 "$PM" medium "$ROOT/routing.json" "$P3ROUTE" true low medium "$R3ROUTE" true "$RV_M" -
 pmc "premerge rejects ui=true Opus medium review low" 1 "$PM" medium "$ROOT/routing.json" "$P1ROUTE" true "$OP_EFF" medium "$P1ROUTE" true low -
 pmc "premerge rejects ui=true Opus high-tier plan low" 1 "$PM" high "$ROOT/routing.json" "$P1ROUTE" true low high "$P1ROUTE" true "$RV_H" security

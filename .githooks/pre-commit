@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# pre-commit - keep the ds-dev-protocol routing source of truth and its two derived files in step (zero dependencies).
+# pre-commit - keep the ds-dev-protocol routing source of truth and its two derived files in step (zero runtime dependencies).
 # Install once per clone: git config core.hooksPath .githooks
 set -uo pipefail
 ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 D=skills/ds-dev-protocol
-W=("$D/routing.json" "$D/opencode/opencode.json" "$D/SKILL.md" "$D/scripts/routing_lib.py")
+W=("$D/routing.json" "$D/opencode/opencode.json" "$D/SKILL.md" "crates/ds-skills/src/routing.rs")
 staged=$(git -C "$ROOT" diff --cached --name-only -- "${W[@]}")
 [ -n "$staged" ] || exit 0
 for f in "${W[@]}"; do
@@ -13,14 +13,22 @@ for f in "${W[@]}"; do
     exit 1
   fi
 done
-LIB=$ROOT/$D/scripts/routing_lib.py
+if ! command -v cargo >/dev/null 2>&1; then
+  printf 'pre-commit: cargo is missing; install the Rust toolchain to build crates/ds-skills and check ds-dev-protocol routing\n' >&2
+  exit 1
+fi
+if ! cargo build -q --release --locked --manifest-path "$ROOT/crates/ds-skills/Cargo.toml"; then
+  printf 'pre-commit: cannot build crates/ds-skills; run cargo build --release --locked --manifest-path crates/ds-skills/Cargo.toml\n' >&2
+  exit 1
+fi
+BIN=$ROOT/crates/ds-skills/target/release/ds-skills
 rc=0
-python3 -I "$LIB" check >/dev/null 2>&1 || rc=$?
+"$BIN" routing --skill-dir "$ROOT/$D" check >/dev/null 2>&1 || rc=$?
 [ "$rc" = 0 ] && exit 0
 if [ "$rc" = 1 ] && printf '%s\n' "$staged" | grep -qx "$D/routing.json"; then
-  if python3 -I "$LIB" sync && git -C "$ROOT" add -- "$D/opencode/opencode.json" "$D/SKILL.md" && python3 -I "$LIB" check; then
+  if "$BIN" routing --skill-dir "$ROOT/$D" sync && git -C "$ROOT" add -- "$D/opencode/opencode.json" "$D/SKILL.md" && "$BIN" routing --skill-dir "$ROOT/$D" check; then
     exit 0
   fi
 fi
-printf 'pre-commit: ds-dev-protocol routing is not in sync; edit %s/routing.json, run python3 -I %s/scripts/routing_lib.py sync and stage the result\n' "$D" "$D" >&2
+printf 'pre-commit: ds-dev-protocol routing is not in sync; edit %s/routing.json, run ds-skills routing --skill-dir %s sync and stage the result\n' "$D" "$D" >&2
 exit 1

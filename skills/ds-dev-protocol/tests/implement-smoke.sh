@@ -6,9 +6,9 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/impl-smoke.XXXXXX"); T=$(cd "$T" && pwd -P); FAIL
 trap '[ "$OUTSIDE" = 0 ] || kill "$OUTSIDE" 2>/dev/null; rm -rf "$T"' EXIT
 ok() { printf 'ok   impl: %s\n' "$1"; }; bad() { printf 'FAIL impl: %s\n' "$1"; FAILED=1; }
 chk() { local d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
+. "$(dirname "$0")/ds-skills-env.sh"; rt() { ds_skills routing --skill-dir "$ROOT" "$@"; }; IFS=$'\t' read -r IR IP IMDL ID IE IPIN IDK ICM <<< "$(rt impl-tsv)"; IFS=$'\t' read -r PN PR PM PO PDK <<< "$(rt gate-tsv plan)"
 export T HOME=$T/home; EVR=$HOME/.local/state/dev-evidence; E=$EVR/task
-IFS=$'\t' read -r IR IP IMDL ID IE IPIN IDK ICM <<< "$(python3 -I "$ROOT/scripts/routing_lib.py" impl-tsv)"; IFS=$'\t' read -r PN PR PM PO PDK <<< "$(python3 -I "$ROOT/scripts/routing_lib.py" gate-tsv plan)"
-PLANEFF=$(python3 -I "$ROOT/scripts/routing_lib.py" effort plan medium); PA0=neon-a; PMODEL=$PM
+PLANEFF=$(rt effort plan medium); PA0=neon-a; PMODEL=$PM
 export DEF_PROVIDER="$IP" DEF_ID="$ID" DEF_VARIANT="$IE" PM PR PA0 PDK PLANEFF
 mkdir -p "$E" "$T/bin" "$T/oc" "$T/sys"; ln -s "$(command -v python3)" "$T/sys/python3"
 cat > "$T/oc/opencode" <<'FAKE'

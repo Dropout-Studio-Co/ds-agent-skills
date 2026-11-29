@@ -74,3 +74,6 @@ jobs:
         env:
           DS_IMPL: rust
           DS_SKIP_TIMING_FIXTURE: "1"
+
+      - name: ds-dev-protocol smoke tests
+        run: bash skills/ds-dev-protocol/tests/smoke.sh

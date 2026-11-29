@@ -22,8 +22,8 @@ cargo clippy --manifest-path crates/ds-skills/Cargo.toml --all-targets -- -D war
 cargo fmt --manifest-path crates/ds-skills/Cargo.toml --check  # ds-skills formatting gate
 cargo install --locked --path crates/ds-skills  # install the ds-skills CLI from this checkout
 bash skills/ds-dev-protocol/tests/smoke.sh  # ds-dev-protocol smoke tests (fake CLIs)
-python3 -I skills/ds-dev-protocol/scripts/routing_lib.py check  # routing.json vs its derived files: 0 in sync, 1 drifted
-python3 -I skills/ds-dev-protocol/scripts/routing_lib.py sync   # rewrite opencode/opencode.json + the SKILL.md routing block
+ds-skills routing --skill-dir skills/ds-dev-protocol check  # routing.json vs its derived files: 0 in sync, 1 drifted
+ds-skills routing --skill-dir skills/ds-dev-protocol sync   # rewrite opencode/opencode.json + the SKILL.md routing block
 git config core.hooksPath .githooks  # once per clone: the pre-commit hook keeps routing.json and its derived files staged
 diff -rq -x __pycache__ -x graft skills/<name> ~/.agents/skills/<name>  # drift check: must print nothing
 rsync -a --exclude '__pycache__/' --exclude 'graft/.cache/' skills/<name>/ ~/.agents/skills/<name>/  # sync one skill
@@ -83,12 +83,13 @@ skills/ds-consolidate/    SKILL.md, task-profile.json (plan/review prompt profil
 skills/ds-deps-upgrade/           SKILL.md, README.md, scripts/, references/, tests/
 skills/ds-dev-protocol/       SKILL.md, routing.json, reference.md, review-gate-brief.md, plan-gate-brief.md,
                           implementer-brief.md, plan-schema.json, review-schema.json, opencode/,
-                          scripts/ (gate.sh, gate_lib.py, implement.sh, implement_lib.py, routing_lib.py,
-                          build-packet.sh, premerge-and-merge.sh, premerge_lib.py),
+                          scripts/ (gate.sh, gate_lib.py, implement.sh, implement_lib.py, ds-skills.sh,
+                          routing_lib.py (reference, removed later), build-packet.sh, premerge-and-merge.sh,
+                          premerge_lib.py),
                           evals/ (fixtures/, build_fixtures.py, fixture-check.sh, run.sh, score.py,
                           rubric.json, answer-key.md, keys.txt, inputs.sha256, README.md),
                           tests/ (smoke.sh, gate-smoke.sh, implement-smoke.sh, premerge-smoke.sh,
-                          ui-routing-smoke.sh, test_evals.py)
+                          ui-routing-smoke.sh, ds-skills-env.sh, test_evals.py)
 skills/ds-responsive/     SKILL.md, references/ (platforms.md)
 skills/ds-handoff/         SKILL.md
 skills/ds-agent-docs/           SKILL.md, references/ (audit-rubric.md, agent-surfaces.md),
@@ -101,11 +102,12 @@ crates/ds-agent-docs/             Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs,
                           git.rs, redact.rs, repo.rs)
 crates/ds-skills/                Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, pyjson.rs, routing.rs,
                           task_protocol.rs, review_task.rs, depup.rs, gate.rs, implement.rs,
-                          premerge.rs, evals.rs), tests/ (pyjson_tests.rs, fixtures/)
+                          premerge.rs, evals.rs), tests/ (pyjson_tests.rs, routing_diff.rs, fixtures/)
 ```
 
-`.githooks/pre-commit` (executable 0755) keeps `routing.json` and its derived `opencode/opencode.json` and `SKILL.md`
-regions staged together; enable it once per clone with `git config core.hooksPath .githooks`.
+`.githooks/pre-commit` (executable 0755) builds `crates/ds-skills` and keeps `routing.json`, its derived
+`opencode/opencode.json` and `SKILL.md` regions, and the routing port staged together; enable it once per clone with
+`git config core.hooksPath .githooks`.
 
 ## Invariants
 
@@ -121,17 +123,20 @@ regions staged together; enable it once per clone with `git config core.hooksPat
   sync never carries build output.
 - `skills/ds-dev-protocol/routing.json` (`schema_version` 1) is the only place a model route, provider, option
   key, driver kind, cost cap, tier/trigger effort or UI gate chain is defined; live instances come only from
-  T3 Code's `orchestrator_capabilities`. `scripts/routing_lib.py` validates it, fails closed,
-  and renders the `model` field of `opencode/opencode.json` plus the frontmatter `description` and the single
-  `<!-- routing:start -->..<!-- routing:end -->` block of `SKILL.md`. Never hand-edit those derived regions or
-  hardcode a model, instance or driver kind in a runtime script: change `routing.json`, then run `routing_lib.py sync`.
+  T3 Code's `orchestrator_capabilities`. `ds-skills routing` (`crates/ds-skills/src/routing.rs`, a 1:1 port of
+  `scripts/routing_lib.py`) validates it, fails closed, and renders the `model` field of `opencode/opencode.json`
+  plus the frontmatter `description` and the single `<!-- routing:start -->..<!-- routing:end -->` block of
+  `SKILL.md`. `scripts/ds-skills.sh` resolves the binary for the shell runners; `scripts/routing_lib.py` stays only
+  as the reference implementation until its deletion step. Never hand-edit those derived regions or hardcode a
+  model, instance or driver kind in a runtime script: change `routing.json`, then run
+  `ds-skills routing --skill-dir skills/ds-dev-protocol sync`.
   `.githooks/pre-commit` (0755) enforces the same sync and is enabled with `git config core.hooksPath .githooks`.
 - Scripts keep their executable bit (`scripts/depup.py`, `scripts/review_task.py`,
   `scripts/collect_sessions.py`, `scripts/check_instructions.py`, `ds-dev-protocol`
   `scripts/gate.sh`, `scripts/build-packet.sh`, `scripts/premerge-and-merge.sh`, `scripts/implement.sh`, `evals/run.sh`,
   `evals/fixture-check.sh`, `evals/score.py`, `tests/smoke.sh`, `tests/gate-smoke.sh`,
-  `tests/implement-smoke.sh`, `tests/premerge-smoke.sh` and `tests/ui-routing-smoke.sh`); the `*_lib.py` helpers stay
-  non-executable and are run by their shell script.
+  `tests/implement-smoke.sh`, `tests/premerge-smoke.sh` and `tests/ui-routing-smoke.sh`); the `*_lib.py` helpers and
+  the sourced `scripts/ds-skills.sh` resolver stay non-executable, and `tests/ds-skills-env.sh` is sourced too.
 
 ## Always
 
