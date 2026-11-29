@@ -116,7 +116,7 @@ fn append(path: &Path, text: &str) {
 /// when git cannot run at all.
 fn git(argv: &[&str]) -> Option<String> {
     let output = Command::new("git").args(argv).output().ok()?;
-    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Some(pytext::py_strip(&String::from_utf8_lossy(&output.stdout)).to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -305,16 +305,21 @@ impl Log {
 // ---------------------------------------------------------------------------
 
 /// `t3(tool, payload)`: one `acp-mcp-call` through the configured T3 node.
+///
+/// The 120 s budget is Python's `subprocess.run(timeout=120)` and it covers the
+/// pipes as well as the child: a grandchild that inherits stdout can hold the
+/// read end open long after the child exits, and waiting for that EOF unbounded
+/// would hang `gate.sh` instead of reporting the verification as unavailable.
+/// At the deadline the child is killed and both readers are abandoned, so the
+/// call fails closed.
 fn t3(tool: &str, payload: &Value) -> Option<Value> {
     let node = std::env::var("T3_ACP_MCP_NODE").unwrap_or_default();
-    let node = node.trim().to_string();
+    let node = pytext::py_strip(&node).to_string();
     if node.is_empty() {
         return None;
     }
-    let entry = std::env::var("T3_ACP_MCP_ENTRYPOINT")
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    let entry =
+        pytext::py_strip(&std::env::var("T3_ACP_MCP_ENTRYPOINT").unwrap_or_default()).to_string();
     let mut command = Command::new(&node);
     if !entry.is_empty() {
         command.arg(entry);
@@ -330,15 +335,17 @@ fn t3(tool: &str, payload: &Value) -> Option<Value> {
     let mut child = command.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     let mut stderr = child.stderr.take()?;
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
         let mut buffer = Vec::new();
         let _ = stdout.read_to_end(&mut buffer);
-        buffer
+        let _ = out_tx.send(buffer);
     });
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
     let drain = std::thread::spawn(move || {
         let mut buffer = Vec::new();
         let _ = stderr.read_to_end(&mut buffer);
-        buffer
+        let _ = err_tx.send(buffer);
     });
     let deadline = Instant::now() + Duration::from_secs(120);
     let status = loop {
@@ -359,8 +366,15 @@ fn t3(tool: &str, payload: &Value) -> Option<Value> {
             }
         }
     };
-    let stdout = reader.join().unwrap_or_default();
-    let _ = drain.join();
+    // Both readers get what is left of the budget; a reader that outlives it is
+    // left blocked on a pipe no one reads and this call reports unavailable.
+    let stdout = out_rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()?;
+    let _ = err_rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    // The handles are deliberately not joined: joining is the wait the deadline
+    // above exists to bound.
+    drop((reader, drain));
     if !status.success() {
         return None;
     }
@@ -434,7 +448,7 @@ fn items_of(read: &Value) -> Vec<&Value> {
 
 /// `parse_json(text)`: the last top-level object an assistant message carries.
 fn parse_json(text: Option<&str>) -> Option<Value> {
-    let mut body = text.unwrap_or("").trim().to_string();
+    let mut body = pytext::py_strip(text.unwrap_or("")).to_string();
     if body.starts_with("```") && body.ends_with("```") {
         body = match body.find('\n') {
             Some(index) => {
@@ -455,7 +469,7 @@ fn parse_json(text: Option<&str>) -> Option<Value> {
     }
     if let Some(value) = pytext::loads(&body[start..=end])
         && value.is_object()
-        && body[end + 1..].trim().is_empty()
+        && pytext::py_strip(&body[end + 1..]).is_empty()
     {
         return Some(value);
     }
@@ -468,7 +482,7 @@ fn parse_json(text: Option<&str>) -> Option<Value> {
             last = Some(found);
         }
         while let Some(letter) = body[position..].chars().next() {
-            if !letter.is_whitespace() {
+            if !pytext::py_isspace(letter) {
                 break;
             }
             position += letter.len_utf8();
@@ -969,7 +983,10 @@ fn log_metrics(evid: &Path, args: &Args, payload: &Value, model: &str, round_no:
         .flatten()
         .filter(|finding| finding.is_object())
     {
-        let severity = finding.get("severity").cloned().unwrap_or(Value::Null);
+        let severity = finding
+            .get("severity")
+            .cloned()
+            .unwrap_or_else(|| Value::String(String::new()));
         let severity = severity
             .as_str()
             .and_then(|text| {
@@ -1031,7 +1048,7 @@ fn packet_check(argv: &[String]) -> u8 {
         return 1;
     };
     let body = pytext::read_text(Path::new(source))
-        .map(|text| text.trim().to_string())
+        .map(|text| pytext::py_strip(&text).to_string())
         .unwrap_or_default();
     let mut ok = !body.is_empty()
         && text.contains(key.as_str())
@@ -1052,6 +1069,11 @@ fn packet_check(argv: &[String]) -> u8 {
 
 /// `gate.sh` binary-as-text guard: refuse when a file git calls binary is
 /// actually text, because `.gitattributes` can hide it from the diff.
+///
+/// `--numstat -z` reports raw path bytes; they are kept as bytes all the way into
+/// `git cat-file`, because decoding them lossily makes the lookup miss and the
+/// guard pass. When neither side can be read the guard refuses rather than
+/// skipping the entry.
 fn binary_check(argv: &[String]) -> u8 {
     let Some(base) = argv.first() else {
         eprintln!("gate binary-check BASE");
@@ -1067,15 +1089,20 @@ fn binary_check(argv: &[String]) -> u8 {
         return 1;
     }
     for entry in output.stdout.split(|byte| *byte == 0) {
-        let Some(rest) = entry.strip_prefix(b"-\t-\t") else {
+        let Some(raw_path) = entry.strip_prefix(b"-\t-\t") else {
             continue;
         };
-        let path = String::from_utf8_lossy(rest).into_owned();
+        let Some(path) = raw_os_str(raw_path) else {
+            return 1;
+        };
         let mut sides: Vec<Vec<u8>> = Vec::new();
         for revision in [base.as_str(), "HEAD"] {
+            let mut spec = std::ffi::OsString::from(revision);
+            spec.push(":");
+            spec.push(&path);
             let blob = Command::new("git")
                 .args(["cat-file", "blob"])
-                .arg(format!("{revision}:{path}"))
+                .arg(&spec)
                 .output();
             if let Ok(blob) = blob
                 && blob.status.success()
@@ -1083,11 +1110,28 @@ fn binary_check(argv: &[String]) -> u8 {
                 sides.push(blob.stdout.into_iter().take(8000).collect());
             }
         }
-        if !sides.is_empty() && sides.iter().all(|side| !side.contains(&0)) {
+        if sides.is_empty() {
+            return 1;
+        }
+        if sides.iter().all(|side| !side.contains(&0)) {
             return 1;
         }
     }
     0
+}
+
+/// A git path as an `OsStr`, byte for byte.
+#[cfg(unix)]
+fn raw_os_str(bytes: &[u8]) -> Option<std::ffi::OsString> {
+    use std::os::unix::ffi::OsStrExt;
+    Some(std::ffi::OsStr::from_bytes(bytes).to_os_string())
+}
+
+#[cfg(not(unix))]
+fn raw_os_str(bytes: &[u8]) -> Option<std::ffi::OsString> {
+    String::from_utf8(bytes.to_vec())
+        .ok()
+        .map(std::ffi::OsString::from)
 }
 
 // ---------------------------------------------------------------------------
@@ -1115,12 +1159,13 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
     let evid = PathBuf::from(&args.evid);
     let gate = args.gate.clone();
     let tier = args.tier.clone();
-    let trigger = !matches!(args.trigger.trim(), "" | "0");
-    let ui = !matches!(args.ui.trim(), "" | "0");
+    let trigger = !matches!(pytext::py_strip(&args.trigger), "" | "0");
+    let ui = !matches!(pytext::py_strip(&args.ui), "" | "0");
 
     let rows: Vec<Value> = pytext::read_text(&evid.join("gates.log"))
         .map(|text| {
-            text.lines()
+            pytext::splitlines(&text)
+                .into_iter()
                 .filter_map(pytext::loads)
                 .filter(Value::is_object)
                 .collect()
@@ -1465,7 +1510,7 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
         String::new()
     } else {
         match pytext::read_text(Path::new(&log.args.source)) {
-            Some(text) => text.trim().to_string(),
+            Some(text) => pytext::py_strip(&text).to_string(),
             None => {
                 stop!(
                     2,
@@ -1500,7 +1545,7 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
         .filter(|line| line.starts_with("Effort:"))
         .map(|line| {
             line.split_once(':')
-                .map(|(_, rest)| rest.trim().to_string())
+                .map(|(_, rest)| pytext::py_strip(rest).to_string())
                 .unwrap_or_default()
         })
         .collect();
@@ -1514,7 +1559,7 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
     let tags: Vec<String> = if header.starts_with("high (") && header.ends_with(')') {
         header[6..header.len() - 1]
             .split(',')
-            .map(str::trim)
+            .map(pytext::py_strip)
             .filter(|tag| !tag.is_empty())
             .map(str::to_string)
             .collect()
@@ -1994,15 +2039,13 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
 
     let count = |names: &[&str]| -> Value {
         for name in names {
-            if let Some(value @ Value::Number(_)) = info.usage.get(*name)
-                && truthy(value)
-            {
+            if let Some(value @ Value::Number(_)) = info.usage.get(*name) {
                 return value.clone();
             }
         }
         Value::from(0)
     };
-    let mut fields: Vec<(&'static str, Value)> = vec![
+    let fields: Vec<(&'static str, Value)> = vec![
         ("status", "ok".into()),
         ("verdict", verdict.clone()),
         ("file", Value::String(name.clone())),
@@ -2018,7 +2061,8 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
         ("driver_kind", Value::String(driver_kind)),
         ("account", info.instance.clone()),
     ];
-    fields.extend(obs.iter().map(|(key, value)| (*key, value.clone())));
+    // The row records the routed model, effort and driver kind; the observed
+    // values were checked against them above, and Python does not log them.
     log.emit(&triggers, fields);
     log_metrics(&evid, &log.args, &payload, &model, round_no);
 

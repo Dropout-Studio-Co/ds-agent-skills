@@ -153,12 +153,30 @@ fn copy_dir(from: &Path, to: &Path) {
         if name == "__pycache__" {
             continue;
         }
+        // Git writes a lock file beside the state it protects and removes it
+        // again; a background `git maintenance run --auto` after a fixture commit
+        // can create one while this copy walks `.git`. Those files are not
+        // fixture content, and a copy that races one is not a failure.
+        let transient =
+            name.to_string_lossy().ends_with(".lock") || name.to_string_lossy().starts_with("tmp_");
+        if transient {
+            continue;
+        }
         let target = to.join(&name);
         let kind = entry.file_type().expect("file type");
         if kind.is_dir() {
             copy_dir(&entry.path(), &target);
         } else if kind.is_file() {
-            fs::copy(entry.path(), &target).expect("copy file");
+            match fs::copy(entry.path(), &target) {
+                Ok(_) => {}
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound && !entry.path().exists() => {}
+                Err(error) => panic!(
+                    "copy {} -> {}: {error}",
+                    entry.path().display(),
+                    target.display()
+                ),
+            }
         }
     }
 }
@@ -499,6 +517,26 @@ fn compare_code(
     python
 }
 
+/// Compare one hidden **gate** helper: the inline snippet against
+/// `ds-skills gate …`, both run inside the scenario's repo.
+fn compare_gate_code(
+    sandbox: &Sandbox,
+    label: &str,
+    code: &str,
+    python_args: &[String],
+    rust_args: &[String],
+    failures: &mut Vec<String>,
+) -> Outcome {
+    sandbox.reset();
+    let python = sandbox.run_code(code, python_args, None);
+    sandbox.reset();
+    let rust = sandbox.run(None, Some("gate"), rust_args, None, false);
+    if python != rust {
+        failures.push(describe(label, &python, &rust));
+    }
+    python
+}
+
 /// `python3 -I -c 'import json,sys ...'` from premerge-and-merge.sh verbatim.
 const PY_PR_FIELDS: &str = "import json,sys
 try: d = json.load(sys.stdin)
@@ -521,6 +559,32 @@ open(dst, \"w\").write(body)";
 const PY_BODY_HAS_KEY: &str = "import re,sys
 m = re.search(r\"<!-- premerge:start -->(.*?)<!-- premerge:end -->\", sys.stdin.read(), re.S)
 sys.exit(0 if m and sys.argv[1] in m.group(1) else 1)";
+
+/// `gate.sh` packet binding, verbatim from the script this port replaced.
+const PY_PACKET_CHECK: &str = "import sys
+path, gate, key, source, base, tier, head, ui = sys.argv[1:9]
+text = open(path, encoding=\"utf-8\", errors=\"replace\").read()
+body = open(source, encoding=\"utf-8\", errors=\"replace\").read().strip()
+ok = bool(body) and key in text and \"Gate: \" + gate in text and \"Tier: \" + tier in text and body in text
+if ui == \"1\":
+    ok = ok and \"Scope: ui\" in text
+if gate in (\"review\", \"security\") and base:
+    ok = ok and base in text
+if gate in (\"plan\", \"epoch\") and len(head) == 40:
+    ok = ok and head in text
+sys.exit(0 if ok else 1)";
+
+/// `gate.sh` binary-as-text guard, verbatim from the script this port replaced.
+const PY_BINARY_CHECK: &str = "import subprocess, sys
+def blob(rev, path):
+    out = subprocess.run([\"git\", \"cat-file\", \"blob\", rev + \":\" + path], capture_output=True)
+    return out.stdout[:8000] if out.returncode == 0 else None
+for entry in subprocess.run([\"git\", \"diff\", \"--no-renames\", \"--numstat\", \"-z\", sys.argv[1], \"HEAD\"], capture_output=True, check=True).stdout.split(b\"\\0\"):
+    if entry.startswith(b\"-\\t-\\t\"):
+        path = entry[4:].decode(\"utf-8\", \"surrogateescape\")
+        sides = [side for side in (blob(sys.argv[1], path), blob(\"HEAD\", path)) if side is not None]
+        if sides and all(b\"\\0\" not in side for side in sides):
+            sys.exit(1)";
 
 fn require_python() -> bool {
     if std::env::var("DS_SKILLS_SKIP_PYTHON_DIFF").as_deref() == Ok("1") {
@@ -1344,6 +1408,157 @@ fn gate_record_matches_the_python_helper() {
 }
 
 // ---------------------------------------------------------------------------
+// gate hidden helpers
+// ---------------------------------------------------------------------------
+
+/// One commit whose tree carries a path that is not UTF-8, which macOS cannot
+/// create as a file but git stores and `--numstat -z` reports byte for byte.
+#[cfg(unix)]
+fn write_non_utf8_entry(repo: &Path) {
+    fs::write(repo.join(".gitattributes"), "*.txt -diff\n").expect("gitattributes");
+    fs::write(repo.join("cafe.txt"), "text\n").expect("cafe.txt");
+    git(repo, &["add", "-A"], DATE);
+    git(repo, &["commit", "-qm", "base"], DATE);
+    let scratch = repo.join("blob.txt");
+    fs::write(&scratch, "more text\n").expect("blob source");
+    let hashed = Command::new("git")
+        .args(["hash-object", "-w", "--"])
+        .arg(&scratch)
+        .current_dir(repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("hash-object");
+    assert!(hashed.status.success(), "hash-object");
+    let digest = String::from_utf8_lossy(&hashed.stdout).trim().to_string();
+    fs::remove_file(&scratch).expect("remove blob source");
+    use std::os::unix::ffi::OsStrExt;
+    let mut name = std::ffi::OsString::from("caf");
+    name.push(std::ffi::OsStr::from_bytes(b"\xe9.txt"));
+    let cacheinfo = std::ffi::OsString::from(format!("100644,{digest},"));
+    let mut spec = cacheinfo;
+    spec.push(&name);
+    let added = Command::new("git")
+        .args(["update-index", "--add", "--cacheinfo"])
+        .arg(&spec)
+        .current_dir(repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("update-index");
+    assert!(added.status.success(), "update-index");
+    git(repo, &["commit", "-qm", "two"], DATE);
+}
+
+#[test]
+fn gate_hidden_helpers_match_the_python_helper() {
+    if !require_python() {
+        return;
+    }
+    let mut failures: Vec<String> = Vec::new();
+
+    // packet-check: the source is stripped with str.strip(), which also takes
+    // the ASCII separators PowerShell copy-paste leaves behind.
+    for (index, (label, source)) in [
+        ("packet binds the source", "gate body\n"),
+        (
+            "packet binds a source with trailing separators",
+            "gate body\n\x1c\x1d\n",
+        ),
+        (
+            "packet binds a source with a leading separator",
+            "\x1c gate body\n",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sandbox = new_sandbox(&format!("gate-packet-{index}"));
+        let evid = sandbox.pristine().join("evid");
+        let key = "b".repeat(64);
+        let head = "c".repeat(40);
+        fs::write(evid.join("source.md"), source).expect("source");
+        fs::write(
+            evid.join("packet-plan.md"),
+            format!(
+                "# packet\nkey {key}\nGate: plan\nTier: medium\nhead {head}\nbase origin/main\n\n{source}\n"
+            ),
+        )
+        .expect("packet");
+        let positional = args(&[
+            &sandbox
+                .work()
+                .join("evid/packet-plan.md")
+                .display()
+                .to_string(),
+            "plan",
+            &key,
+            &sandbox.work().join("evid/source.md").display().to_string(),
+            "origin/main",
+            "medium",
+            &head,
+            "0",
+        ]);
+        let mut rust_args = args(&["packet-check"]);
+        rust_args.extend(positional.iter().cloned());
+        compare_gate_code(
+            &sandbox,
+            label,
+            PY_PACKET_CHECK,
+            &positional,
+            &rust_args,
+            &mut failures,
+        );
+    }
+
+    // binary-check: a path holding a byte that is not UTF-8 must still find its
+    // blob, and a file git calls binary but that holds text must refuse.
+    #[cfg(unix)]
+    let binary_cases: &[(&str, bool)] = &[
+        ("binary guard sees a non-UTF-8 path", true),
+        ("binary guard on a clean repo", false),
+    ];
+    #[cfg(not(unix))]
+    let binary_cases: &[(&str, bool)] = &[("binary guard on a clean repo", false)];
+    for (index, (label, non_utf8)) in binary_cases.iter().enumerate() {
+        let sandbox = new_sandbox(&format!("gate-binary-{index}"));
+        let repo = sandbox.pristine().join("repo");
+        if *non_utf8 {
+            write_non_utf8_entry(&repo);
+        } else {
+            fs::write(repo.join("more.txt"), "more\n").expect("more.txt");
+            git(&repo, &["add", "-A"], DATE);
+            git(&repo, &["commit", "-qm", "two"], DATE);
+        }
+        let positional = args(&["HEAD~1"]);
+        let mut rust_args = args(&["binary-check"]);
+        rust_args.extend(positional.iter().cloned());
+        let outcome = compare_gate_code(
+            &sandbox,
+            label,
+            PY_BINARY_CHECK,
+            &positional,
+            &rust_args,
+            &mut failures,
+        );
+        if *non_utf8 {
+            assert_eq!(
+                outcome.code,
+                Some(1),
+                "the guard must refuse a text blob behind a non-UTF-8 path"
+            );
+        }
+    }
+
+    failures.sort();
+    assert!(
+        failures.is_empty(),
+        "differential mismatches:\n{}",
+        failures.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
 // implement
 // ---------------------------------------------------------------------------
 
@@ -1405,6 +1620,48 @@ fn implement_helpers_match_the_python_helper() {
             compare(
                 &sandbox,
                 &format!("{label} / {}", command[0]),
+                "implement_lib.py",
+                "implement",
+                &command,
+                false,
+                &mut failures,
+            );
+        }
+    }
+
+    // float()/int() conversions: underscores, signs, surrounding whitespace and
+    // the affinities float() accepts. A cost the port cannot read must not fall
+    // back to 0.0, which would slip under the cap.
+    for (index, cost) in [
+        "7_0", " 3 ", "+2", "1_0.5", "1e1", "inf", "INFINITY", "7__0", "_7", "-1", "0.0001",
+        "nonsense",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sandbox = new_sandbox(&format!("implement-number-{index}"));
+        write_rows(
+            &sandbox.pristine().join("evid"),
+            "impl.log",
+            &[json!({
+                "route": contracts.implementer.clone(),
+                "model": contracts.implementer_id.clone(),
+                "effort": contracts.implementer_effort.clone(),
+                "status": "done",
+                "cost_usd": cost,
+            })],
+        );
+        let evid = sandbox.work().join("evid").display().to_string();
+        for command in [
+            args(&["check", &evid]),
+            args(&[
+                "row", &evid, "main", "1_0", "ps", "medium", "route", "model", "effort", "done",
+                "why", "sid", " 4 ", "+5", cost,
+            ]),
+        ] {
+            compare(
+                &sandbox,
+                &format!("cost {cost:?} / {}", command[0]),
                 "implement_lib.py",
                 "implement",
                 &command,
@@ -2401,6 +2658,309 @@ fn premerge_evidence_matches_the_python_helper() {
     );
 }
 
+/// The files one evidence fixture wrote.
+struct EvidenceFiles {
+    facts_sha: String,
+    plan_file: String,
+    plan_sha: String,
+    review_file: String,
+    review_sha: String,
+}
+
+/// The plan and review rows every evidence fixture starts from.
+fn evidence_rows(
+    contracts: &Contracts,
+    key: &str,
+    files: &EvidenceFiles,
+    plan_ts: &str,
+    plan_tier: &str,
+) -> (Value, Value) {
+    let EvidenceFiles {
+        facts_sha,
+        plan_file,
+        plan_sha,
+        review_file,
+        review_sha,
+    } = files;
+    let plan = json!({
+        "ts": plan_ts,
+        "gate": "plan",
+        "tier": plan_tier,
+        "status": "ok",
+        "verdict": "pass",
+        "key": facts_sha,
+        "facts_sha256": facts_sha,
+        "file": plan_file,
+        "file_sha256": plan_sha,
+        "route": contracts.route.clone(),
+        "model": contracts.model.clone(),
+        "effort": contracts.effort.clone(),
+        "account": "neon-a",
+        "driver_kind": contracts.driver_kind.clone(),
+        "provenance_mode": "t3-verified",
+        "engine": "t3-delegate",
+        "session_id": "plan-child",
+        "parent_thread_id": "parent-1",
+    });
+    let review = json!({
+        "ts": "2026-11-30T00:00:00Z",
+        "gate": "review",
+        "tier": "medium",
+        "status": "ok",
+        "verdict": "pass",
+        "key": key,
+        "head_sha": key,
+        "file": review_file,
+        "file_sha256": review_sha,
+        "route": contracts.route.clone(),
+        "model": contracts.model.clone(),
+        "effort": contracts.effort.clone(),
+        "account": "neon-a",
+        "driver_kind": contracts.driver_kind.clone(),
+        "provenance_mode": "t3-verified",
+        "engine": "t3-delegate",
+        "session_id": "review-child",
+        "parent_thread_id": "parent-1",
+    });
+    (plan, review)
+}
+
+#[test]
+fn premerge_edge_rows_match_the_python_helper() {
+    if !require_python() {
+        return;
+    }
+    let contracts = Contracts::load();
+    let mut failures: Vec<String> = Vec::new();
+    let key = "a".repeat(40);
+
+    struct Edge {
+        label: &'static str,
+        plan_ts: &'static str,
+        plan_tier: &'static str,
+        /// Recorded in the row instead of the file the fixture really wrote.
+        review_file: Option<&'static str>,
+        extra: Vec<Value>,
+        log_suffix: &'static str,
+        expect: &'static [&'static str],
+        absent: &'static [&'static str],
+    }
+    let cases = [
+        Edge {
+            label: "one-digit timestamp fields",
+            plan_ts: "2026-11-5T0:0:0Z",
+            plan_tier: "medium",
+            review_file: None,
+            extra: Vec::new(),
+            log_suffix: "",
+            expect: &["PASS plan precedes code"],
+            absent: &["FAIL plan row has no parseable ts"],
+        },
+        Edge {
+            label: "a date that does not exist",
+            plan_ts: "2026-02-30T00:00:00Z",
+            plan_tier: "medium",
+            review_file: None,
+            extra: Vec::new(),
+            log_suffix: "",
+            expect: &["FAIL plan row has no parseable ts"],
+            absent: &[],
+        },
+        Edge {
+            label: "a leap second",
+            plan_ts: "2026-11-05T00:00:61Z",
+            plan_tier: "medium",
+            review_file: None,
+            extra: Vec::new(),
+            log_suffix: "",
+            expect: &["PASS plan precedes code"],
+            absent: &["FAIL plan row has no parseable ts"],
+        },
+        Edge {
+            label: "an empty plan tier falls back to the task tier",
+            plan_ts: "2026-11-11T00:00:00Z",
+            plan_tier: "",
+            review_file: None,
+            extra: Vec::new(),
+            log_suffix: "",
+            expect: &[
+                "PASS plan provenance ok (",
+                "FAIL plan tier '' is not medium",
+            ],
+            absent: &["FAIL plan provenance"],
+        },
+        Edge {
+            label: "a review file name with a trailing slash",
+            plan_ts: "2026-11-11T00:00:00Z",
+            plan_tier: "medium",
+            review_file: Some("review-file.json/"),
+            extra: Vec::new(),
+            log_suffix: "",
+            expect: &[
+                "FAIL review-",
+                " is missing, failing, or has an important finding",
+                "FAIL gate files not written by gate.sh: review-",
+            ],
+            absent: &["PASS gate review passes at"],
+        },
+        Edge {
+            label: "a blocked row whose gate is not a string",
+            plan_ts: "2026-11-11T00:00:00Z",
+            plan_tier: "medium",
+            review_file: None,
+            extra: vec![json!({
+                "ts": "2026-11-12T00:00:00Z",
+                "gate": null,
+                "status": "blocked",
+                "reason": "",
+            })],
+            log_suffix: "",
+            expect: &["FAIL a blocked gate is logged"],
+            absent: &["PASS no blocked gate logged"],
+        },
+        Edge {
+            label: "a row separator line in the log",
+            plan_ts: "2026-11-11T00:00:00Z",
+            plan_tier: "medium",
+            review_file: None,
+            extra: Vec::new(),
+            log_suffix: "\x1c\n\x1d \n",
+            expect: &["PASS no blocked gate logged"],
+            absent: &["is not JSON"],
+        },
+    ];
+
+    for (index, case) in cases.iter().enumerate() {
+        let sandbox = new_sandbox(&format!("premerge-edge-{index}"));
+        let evid = sandbox.pristine().join("evid");
+        let facts = evid.join("facts.md");
+        fs::write(&facts, "facts\n").expect("facts");
+        let facts_sha = sha(&facts);
+        let plan_file = format!("plan-{facts_sha}.json");
+        let plan_payload = json!({"gate": "plan", "tier": case.plan_tier, "acceptance_criteria": ["a"], "design": "d", "files": ["f"], "tests": ["t"], "risks": [], "rollback": "r"});
+        let plan_sha = write_gate_file(&evid, &plan_file, plan_payload);
+        let real_review = format!("review-{key}.json");
+        let review_payload = json!({"gate": "review", "head_sha": key, "verdict": "pass", "summary": "ok", "findings": []});
+        let review_sha = write_gate_file(&evid, &real_review, review_payload);
+        let files = EvidenceFiles {
+            facts_sha,
+            plan_file,
+            plan_sha,
+            review_file: case.review_file.unwrap_or(&real_review).to_string(),
+            review_sha,
+        };
+        let (plan, review) = evidence_rows(&contracts, &key, &files, case.plan_ts, case.plan_tier);
+        let mut rows = vec![plan, review];
+        rows.extend(case.extra.iter().cloned());
+        write_rows(&evid, "gates.log", &rows);
+        if !case.log_suffix.is_empty() {
+            let mut log = fs::read_to_string(evid.join("gates.log")).expect("log");
+            log.push_str(case.log_suffix);
+            fs::write(evid.join("gates.log"), log).expect("log suffix");
+        }
+        let evid_text = sandbox.work().join("evid").display().to_string();
+        let outcome = compare(
+            &sandbox,
+            case.label,
+            "premerge_lib.py",
+            "premerge",
+            &args(&["evidence", &evid_text, &key, "medium", "", "diff"]),
+            false,
+            &mut failures,
+        );
+        for wanted in case.expect {
+            assert!(
+                outcome.stdout.contains(wanted),
+                "{}: expected {wanted:?} in\n{}",
+                case.label,
+                outcome.stdout
+            );
+        }
+        for unwanted in case.absent {
+            assert!(
+                !outcome.stdout.contains(unwanted),
+                "{}: did not expect {unwanted:?} in\n{}",
+                case.label,
+                outcome.stdout
+            );
+        }
+    }
+
+    // An epoch row whose key is null: `str(d.get("key", ""))` is "None", so the
+    // epoch record cannot bind and the gate is not authorized.
+    {
+        let sandbox = new_sandbox("premerge-edge-epoch-null");
+        let evid = sandbox.pristine().join("evid");
+        let facts = evid.join("facts.md");
+        fs::write(&facts, "facts\n").expect("facts");
+        let facts_sha = sha(&facts);
+        let plan_file = format!("plan-{facts_sha}.json");
+        let plan_payload = json!({"gate": "plan", "tier": "medium", "acceptance_criteria": ["a"], "design": "d", "files": ["f"], "tests": ["t"], "risks": [], "rollback": "r"});
+        let plan_sha = write_gate_file(&evid, &plan_file, plan_payload);
+        let real_review = format!("review-{key}.json");
+        let review_payload = json!({"gate": "review", "head_sha": key, "verdict": "pass", "summary": "ok", "findings": []});
+        let review_sha = write_gate_file(&evid, &real_review, review_payload);
+        let files = EvidenceFiles {
+            facts_sha: facts_sha.clone(),
+            plan_file,
+            plan_sha,
+            review_file: real_review,
+            review_sha,
+        };
+        let (plan, review) =
+            evidence_rows(&contracts, &key, &files, "2026-11-11T00:00:00Z", "medium");
+        let epoch_file = "epoch-x.json";
+        let epoch_payload =
+            json!({"gate": "epoch", "verdict": "pass", "summary": "ok", "findings": []});
+        let epoch_sha = write_gate_file(&evid, epoch_file, epoch_payload);
+        let mut epoch = json!({
+            "ts": "2026-11-01T00:00:00Z",
+            "gate": "epoch",
+            "tier": "high",
+            "status": "ok",
+            "verdict": "pass",
+            "key": null,
+            "file": epoch_file,
+            "file_sha256": epoch_sha,
+            "route": contracts.route.clone(),
+            "model": contracts.model.clone(),
+            "effort": contracts.epoch_effort,
+            "account": "neon-a",
+            "driver_kind": contracts.driver_kind.clone(),
+            "provenance_mode": "t3-verified",
+            "engine": "t3-delegate",
+            "session_id": "epoch-child",
+            "parent_thread_id": "parent-1",
+        });
+        epoch["facts_sha256"] = json!(facts_sha);
+        write_rows(&evid, "gates.log", &[epoch, plan, review]);
+        let evid_text = sandbox.work().join("evid").display().to_string();
+        let outcome = compare(
+            &sandbox,
+            "an epoch row whose key is null",
+            "premerge_lib.py",
+            "premerge",
+            &args(&["evidence", &evid_text, &key, "medium", "", "diff"]),
+            false,
+            &mut failures,
+        );
+        assert!(
+            outcome
+                .stdout
+                .contains("FAIL epoch record is missing, failing, or has an important finding"),
+            "the epoch must not authorize: {}",
+            outcome.stdout
+        );
+    }
+
+    failures.sort();
+    assert!(
+        failures.is_empty(),
+        "differential mismatches:\n{}",
+        failures.join("\n")
+    );
+}
+
 #[test]
 fn premerge_carry_matches_the_python_helper() {
     if !require_python() {
@@ -2504,6 +3064,106 @@ fn premerge_carry_matches_the_python_helper() {
 }
 
 #[test]
+fn premerge_carry_refuses_an_empty_diff() {
+    if !require_python() {
+        return;
+    }
+    let contracts = Contracts::load();
+    let mut failures: Vec<String> = Vec::new();
+    let sandbox = new_sandbox("premerge-carry-empty");
+    let pristine = sandbox.pristine();
+    let _ = fs::remove_dir_all(pristine.join("repo"));
+    let (head, _) = build_premerge_repo(&pristine);
+    let repo = pristine.join("repo");
+    // Both heads sit behind origin/main, so `git diff merge-base head` is empty
+    // for each: Python's `hd` is "" and falsy, so nothing may be carried.
+    let earlier = git_stdout(&repo, &["rev-parse", "HEAD~1"]);
+    assert_ne!(earlier, head, "the fixture needs two heads");
+
+    let evid = pristine.join("evid");
+    let facts = evid.join("facts.md");
+    fs::write(&facts, "facts\n").expect("facts");
+    let facts_sha = sha(&facts);
+    let permissive = json!({"gate": "plan", "tier": "medium", "acceptance_criteria": ["a"], "design": "d", "files": ["pr.txt"], "tests": ["t"], "risks": [], "rollback": "r"});
+    let plan_file = format!("plan-{facts_sha}.json");
+    let plan_sha = write_gate_file(&evid, &plan_file, permissive);
+    let review_file = format!("review-{earlier}.json");
+    let review_payload = json!({"gate": "review", "head_sha": earlier, "verdict": "pass", "summary": "ok", "findings": []});
+    let review_sha = write_gate_file(&evid, &review_file, review_payload);
+    let plan_row = json!({
+        "ts": "2026-11-11T00:00:00Z",
+        "gate": "plan",
+        "tier": "medium",
+        "status": "ok",
+        "verdict": "pass",
+        "key": facts_sha,
+        "facts_sha256": facts_sha,
+        "file": plan_file,
+        "file_sha256": plan_sha,
+        "route": contracts.route.clone(),
+        "model": contracts.model.clone(),
+        "effort": contracts.effort.clone(),
+        "account": "neon-a",
+        "driver_kind": contracts.driver_kind.clone(),
+        "provenance_mode": "t3-verified",
+        "engine": "t3-delegate",
+        "session_id": "plan-child",
+        "parent_thread_id": "parent-1",
+    });
+    let review_row = json!({
+        "ts": "2026-11-30T00:00:00Z",
+        "gate": "review",
+        "tier": "medium",
+        "status": "ok",
+        "verdict": "pass",
+        "key": earlier,
+        "head_sha": earlier,
+        "file": review_file,
+        "file_sha256": review_sha,
+        "base_ref": "origin/main",
+        "base_sha": earlier,
+        "diff_sha256": ds_skills::pytext::sha256_bytes(b""),
+        "route": contracts.route.clone(),
+        "model": contracts.model.clone(),
+        "effort": contracts.effort.clone(),
+        "account": "neon-a",
+        "driver_kind": contracts.driver_kind.clone(),
+        "provenance_mode": "t3-verified",
+        "engine": "t3-delegate",
+        "session_id": "review-child",
+        "parent_thread_id": "parent-1",
+    });
+    write_rows(&evid, "gates.log", &[plan_row, review_row]);
+    let evid_text = sandbox.work().join("evid").display().to_string();
+    let outcome = compare(
+        &sandbox,
+        "an empty head diff never carries",
+        "premerge_lib.py",
+        "premerge",
+        &args(&["evidence", &evid_text, &head, "medium", "main", "repo"]),
+        false,
+        &mut failures,
+    );
+    assert!(
+        !outcome.stdout.contains("CARRY"),
+        "nothing may be carried on an empty diff: {}",
+        outcome.stdout
+    );
+    assert!(
+        outcome.stdout.contains("FAIL missing passing review-"),
+        "the review must fail instead: {}",
+        outcome.stdout
+    );
+
+    failures.sort();
+    assert!(
+        failures.is_empty(),
+        "differential mismatches:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
 fn premerge_body_helpers_match_the_python_helper() {
     if !require_python() {
         return;
@@ -2537,13 +3197,30 @@ fn premerge_body_helpers_match_the_python_helper() {
         );
     }
 
-    // body-block: append to an empty body, append to prose, replace a block.
-    for (index, (label, body)) in [
-        ("block appended to an empty body", ""),
-        ("block appended to a plain body", "intro paragraph\n"),
+    // body-block: append to an empty body, append to prose, replace a block, and
+    // splice a body whose end marker comes before its start marker.
+    for (index, (label, body, checks)) in [
+        ("block appended to an empty body", "", "PASS one\nPASS two\n"),
+        ("block appended to a plain body", "intro paragraph\n", "PASS one\n"),
         (
             "block replaces an earlier block",
             "intro\n\n<!-- premerge:start -->\n```\nold checks\n```\nhead: deadbeef\n<!-- premerge:end -->\ntail\n",
+            "PASS one\n",
+        ),
+        (
+            "block splices a body whose end marker comes first",
+            "X<!-- premerge:end -->Y<!-- premerge:start -->Z",
+            "PASS one\n",
+        ),
+        (
+            "block with an end marker but no start marker",
+            "intro<!-- premerge:end -->tail",
+            "PASS one\n",
+        ),
+        (
+            "block appends after trailing separators",
+            "intro\x1c\x1d",
+            "PASS one\n\x1c\x1d\n",
         ),
     ]
     .iter()
@@ -2552,7 +3229,7 @@ fn premerge_body_helpers_match_the_python_helper() {
         let sandbox = new_sandbox(&format!("premerge-block-{index}"));
         let evid = sandbox.pristine().join("evid");
         fs::write(evid.join("body.md"), body).expect("body");
-        fs::write(evid.join("checks.txt"), "PASS one\nPASS two\n").expect("checks");
+        fs::write(evid.join("checks.txt"), checks).expect("checks");
         let paths = args(&[
             &sandbox.work().join("evid/body.md").display().to_string(),
             &sandbox.work().join("evid/checks.txt").display().to_string(),
@@ -2585,6 +3262,18 @@ fn premerge_body_helpers_match_the_python_helper() {
             "<!-- premerge:start -->\n```\nhead: other\n```\n<!-- premerge:end -->\n",
         ),
         ("body has no block", "plain body\n"),
+        (
+            "a stray end marker precedes the block",
+            "<!-- premerge:end -->\n<!-- premerge:start -->\nhead: abc123\n<!-- premerge:end -->\n",
+        ),
+        (
+            "the first of two blocks does not name the key",
+            "<!-- premerge:start -->\nhead: other\n<!-- premerge:end -->\n<!-- premerge:start -->\nhead: abc123\n<!-- premerge:end -->\n",
+        ),
+        (
+            "a start marker without an end marker",
+            "plain\n<!-- premerge:start -->\nhead: abc123\n",
+        ),
     ]
     .iter()
     .enumerate()

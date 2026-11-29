@@ -89,12 +89,10 @@ fn or_str(value: Option<&Value>) -> String {
     }
 }
 
-/// `str(d.get("gate") or "")`-style key naming.
+/// `str(d.get("gate"))`-style rendering: Python's `str()`, so a missing key or a
+/// null renders as `None` and a number as its `repr`.
 fn field_text(value: Option<&Value>) -> String {
-    match value {
-        None | Some(Value::Null) => String::new(),
-        Some(value) => pytext::py_str(value),
-    }
+    pytext::py_str(value.unwrap_or(&Value::Null))
 }
 
 /// `os.path.basename(str(row.get("file") or "-"))`.
@@ -108,8 +106,9 @@ fn rows(path: &Path) -> Vec<Option<Value>> {
     let Some(text) = pytext::read_text(path) else {
         return Vec::new();
     };
-    text.lines()
-        .filter(|line| !line.trim().is_empty())
+    pytext::universal_lines(&text)
+        .into_iter()
+        .filter(|line| !pytext::py_strip(line).is_empty())
         .map(pytext::loads)
         .collect()
 }
@@ -274,6 +273,9 @@ struct Evidence {
     plan_ts: Option<i64>,
     plan_row: Option<Value>,
     task_rank: i64,
+    /// A routing lookup that CPython would have raised on: the audit cannot be
+    /// trusted, so nothing is printed and the command exits 1.
+    fatal: std::cell::RefCell<Option<String>>,
 }
 
 impl Evidence {
@@ -293,6 +295,46 @@ impl Evidence {
             plan_ts: None,
             plan_row: None,
             task_rank: rank(tier).map(i64::from).unwrap_or(-1),
+            fatal: std::cell::RefCell::new(None),
+        }
+    }
+
+    /// Record a routing failure: [`routing::allowed_efforts_for`] and
+    /// [`routing::effort_for`] raise `ValueError` in Python for a tier the gate
+    /// does not have, which ends the audit before it prints anything.
+    fn record_fatal(&self, problem: String) {
+        let mut slot = self.fatal.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(problem);
+        }
+    }
+
+    /// `routing.allowed_efforts_for(...)`, with a failure recorded as fatal.
+    fn allowed_efforts(&self, gate: &str, tier: &str, ui: bool, route: &str) -> BTreeSet<String> {
+        match routing::allowed_efforts_for(&self.cfg, gate, tier, ui, Some(route)) {
+            Ok(efforts) => efforts,
+            Err(problem) => {
+                self.record_fatal(problem);
+                BTreeSet::new()
+            }
+        }
+    }
+
+    /// `routing.effort_for(...)`, with a failure recorded as fatal.
+    fn routed_effort(
+        &self,
+        gate: &str,
+        tier: &str,
+        triggered: bool,
+        ui: bool,
+        route: Option<&str>,
+    ) -> Option<String> {
+        match routing::effort_for(&self.cfg, gate, tier, triggered, ui, route) {
+            Ok(effort) => Some(effort),
+            Err(problem) => {
+                self.record_fatal(problem);
+                None
+            }
         }
     }
 
@@ -394,10 +436,11 @@ impl Evidence {
         {
             return None;
         }
-        let head = document
-            .get("head_sha")
-            .map(|value| field_text(Some(value)))
-            .unwrap_or_default();
+        let head = pytext::py_str(
+            document
+                .get("head_sha")
+                .unwrap_or(&Value::String(String::new())),
+        );
         if head != key {
             return None;
         }
@@ -411,7 +454,12 @@ impl Evidence {
     }
 
     /// `gdiff(sha)`: the diff with every hunk header collapsed to `@@`.
-    fn gdiff(&self, sha: &str) -> Option<String> {
+    ///
+    /// Python decodes the bytes with `surrogateescape`, which is injective, so
+    /// comparing the rendered text is comparing the raw bytes. Keeping the bytes
+    /// keeps a path or a hunk body that is not UTF-8 comparable instead of
+    /// folding it to U+FFFD.
+    fn gdiff(&self, sha: &str) -> Option<Vec<u8>> {
         let (merge_base, _) = self.gmerge(&self.base, sha)?;
         let output = Command::new("git")
             .args([
@@ -424,18 +472,15 @@ impl Evidence {
             ])
             .output()
             .ok()?;
-        let text = String::from_utf8_lossy(&output.stdout).into_owned();
-        let rendered: Vec<String> = text
-            .split('\n')
-            .map(|line| {
-                if line.starts_with("@@ ") && line[3..].contains(" @@") {
-                    "@@".to_string()
-                } else {
-                    line.to_string()
-                }
-            })
-            .collect();
-        Some(rendered.join("\n"))
+        let mut rendered: Vec<Vec<u8>> = Vec::new();
+        for line in output.stdout.split(|byte| *byte == b'\n') {
+            if line.starts_with(b"@@ ") && line[3..].windows(3).any(|part| part == b" @@") {
+                rendered.push(b"@@".to_vec());
+            } else {
+                rendered.push(line.to_vec());
+            }
+        }
+        Some(rendered.join(&b'\n'))
     }
 
     fn is_reactive(&self, index: usize, gate: &str) -> bool {
@@ -466,8 +511,12 @@ impl Evidence {
 
     /// `prov(d, g, tr, reactive)`: `Some(reason)` when the row's provenance does
     /// not satisfy the gate contract.
+    ///
+    /// `tr = tr or tier`: a missing, null or empty row tier is falsy in Python, so
+    /// it falls back to the task tier instead of reaching the routing lookup as
+    /// `""`.
     fn prov(&self, row: &Value, gate: &str, tier: Option<&str>, reactive: bool) -> Option<String> {
-        let tier = tier.unwrap_or(&self.tier);
+        let tier = tier.filter(|value| !value.is_empty()).unwrap_or(&self.tier);
         let ui = row.get("ui").cloned().unwrap_or(Value::Bool(false));
         if !ui.is_boolean() || (ui == Value::Bool(true) && !matches!(gate, "plan" | "review")) {
             return Some(format!("{gate} ui flag is not valid for this gate"));
@@ -503,10 +552,10 @@ impl Evidence {
         };
         let account_ok = match row.get("account") {
             Some(Value::String(text)) => {
-                !text.trim().is_empty()
+                !pytext::py_strip(text).is_empty()
                     && !text
                         .chars()
-                        .any(|letter| letter.is_whitespace() || (letter as u32) < 32)
+                        .any(|letter| pytext::py_isspace(letter) || (letter as u32) < 32)
             }
             _ => false,
         };
@@ -531,9 +580,7 @@ impl Evidence {
             }
             let recorded = triggers.as_array().map(Vec::as_slice).unwrap_or_default();
             if !recorded.is_empty() && gate != "epoch" {
-                let wanted =
-                    routing::effort_for(&self.cfg, gate, tier, true, ui_flag, Some(&hit.route))
-                        .ok();
+                let wanted = self.routed_effort(gate, tier, true, ui_flag, Some(&hit.route));
                 if row.get("effort").and_then(Value::as_str) != wanted.as_deref() {
                     return Some(format!("{gate} effort_triggers require the trigger effort"));
                 }
@@ -546,7 +593,7 @@ impl Evidence {
             {
                 return Some("epoch tier is below the task tier".to_string());
             }
-            let wanted = routing::effort_for(&self.cfg, gate, epoch_tier, false, false, None).ok();
+            let wanted = self.routed_effort(gate, epoch_tier, false, false, None);
             return if row.get("effort").and_then(Value::as_str) == wanted.as_deref() {
                 None
             } else {
@@ -554,8 +601,7 @@ impl Evidence {
             };
         }
         if reactive {
-            let wanted =
-                routing::effort_for(&self.cfg, gate, tier, true, ui_flag, Some(&hit.route)).ok();
+            let wanted = self.routed_effort(gate, tier, true, ui_flag, Some(&hit.route));
             return if row.get("effort").and_then(Value::as_str) == wanted.as_deref() {
                 None
             } else {
@@ -566,9 +612,7 @@ impl Evidence {
                 ))
             };
         }
-        let allowed =
-            routing::allowed_efforts_for(&self.cfg, gate, tier, ui_flag, Some(&hit.route))
-                .unwrap_or_default();
+        let allowed = self.allowed_efforts(gate, tier, ui_flag, &hit.route);
         if row
             .get("effort")
             .and_then(Value::as_str)
@@ -614,7 +658,7 @@ impl Evidence {
     }
 
     /// The whole audit: one `PASS`/`FAIL`/`CARRY` line per check.
-    fn run(mut self) -> Vec<String> {
+    fn run(mut self) -> (Vec<String>, Option<String>) {
         let mut out: Vec<String> = Vec::new();
         let key = self.key.clone();
         let tier = self.tier.clone();
@@ -840,7 +884,11 @@ impl Evidence {
             if !candidates.is_empty() {
                 reason =
                     Some(reason.unwrap_or_else(|| format!("missing passing {gate}-{key}.json")));
-            } else if self.mode == "repo" && !base.is_empty() && hd.is_some() {
+            } else if self.mode == "repo"
+                && !base.is_empty()
+                && hd.as_deref().is_some_and(|diff| !diff.is_empty())
+            {
+                // `hd` is falsy for an empty diff, and Python never carries then.
                 let hedge = hd.clone().unwrap_or_default();
                 for (_, row) in &self.rows {
                     let other = row.get("key").and_then(Value::as_str).unwrap_or("");
@@ -849,7 +897,7 @@ impl Evidence {
                         && !other.is_empty()
                         && other != key
                         && row.get("verdict").and_then(Value::as_str) != Some("pass")
-                        && self.gdiff(other).as_deref() == Some(hedge.as_str())
+                        && self.gdiff(other) == Some(hedge.clone())
                     {
                         fails.insert(other.to_string());
                     }
@@ -872,7 +920,7 @@ impl Evidence {
                         || self.jsonok(row, gate, other).is_none()
                         || !self.bound(row, other)
                         || fails.contains(other)
-                        || self.gdiff(other).as_deref() != Some(hedge.as_str())
+                        || self.gdiff(other) != Some(hedge.clone())
                     {
                         continue;
                     }
@@ -1101,10 +1149,9 @@ impl Evidence {
             if status != "ok" && status != "blocked" {
                 continue;
             }
-            let Some(gate) = row.get("gate").and_then(Value::as_str) else {
-                continue;
-            };
-            last.insert(gate.to_string(), status.to_string());
+            // Python keys this map on the raw gate value, so a null or numeric
+            // gate still records its status; only the value is ever inspected.
+            last.insert(field_text(row.get("gate")), status.to_string());
         }
         if last.values().any(|status| status == "blocked") {
             fail(&mut out, "a blocked gate is logged");
@@ -1172,11 +1219,13 @@ impl Evidence {
                 format!("gate files not written by gate.sh: {}", stray.join(",")),
             );
         }
-        out
+        (out, self.fatal.into_inner())
     }
 }
 
-/// `(plan|review|security|epoch)-[^.]+\.json` full match.
+/// `isinstance(x, str) and (x in routing.TRIGGERS[g] | {"legacy-trigger"})`:
+/// every entry of a logged `effort_triggers` list names a trigger this gate
+/// accepts (`epoch` accepts none).
 fn trigger_tag_ok(gate: &str, tag: &str) -> bool {
     if gate == "epoch" {
         return false;
@@ -1235,7 +1284,12 @@ fn evidence_command(setup: &Setup, argv: &[String]) -> u8 {
         return 0;
     }
     let audit = Evidence::new(setup, evid, key, tier, base, mode);
-    let lines = audit.run();
+    let (lines, fatal) = audit.run();
+    if let Some(problem) = fatal {
+        // CPython raises out of the audit here, so nothing is printed.
+        eprintln!("premerge_lib.py: {problem}");
+        return 1;
+    }
     println!("{}", lines.join("\n"));
     0
 }
@@ -1292,10 +1346,13 @@ fn body_block(argv: &[String]) -> u8 {
     let checks = pytext::read_text(Path::new(checks)).unwrap_or_default();
     let block = format!(
         "{BLOCK_START}\n```\n{}\n```\nhead: {head}\n{BLOCK_END}",
-        checks.trim()
+        pytext::py_strip(&checks)
     );
+    // `body[:body.index(a)] + block + body[body.index(b) + len(b):]`: the two
+    // markers are located independently, so a body whose end marker comes first
+    // is spliced around both of them rather than appended to.
     let merged = match (body.find(BLOCK_START), body.find(BLOCK_END)) {
-        (Some(start), Some(end)) if end >= start => {
+        (Some(start), Some(end)) => {
             format!(
                 "{}{block}{}",
                 &body[..start],
@@ -1303,10 +1360,10 @@ fn body_block(argv: &[String]) -> u8 {
             )
         }
         _ => {
-            if body.trim().is_empty() {
+            if pytext::py_strip(&body).is_empty() {
                 format!("{block}\n")
             } else {
-                format!("{}\n\n{block}\n", body.trim_end())
+                format!("{}\n\n{block}\n", pytext::py_rstrip(&body))
             }
         }
     };
@@ -1318,17 +1375,24 @@ fn body_block(argv: &[String]) -> u8 {
 }
 
 /// Exit 0 when the PR body's block names `KEY`.
+///
+/// `re.search(r"<!-- premerge:start -->(.*?)<!-- premerge:end -->", body, re.S)`:
+/// the match starts at the first start marker that has an end marker after it, so
+/// a stray end marker before the block does not hide the block.
 fn body_has_key(argv: &[String]) -> u8 {
     let Some(key) = argv.first() else {
         return 2;
     };
     let body = read_stdin();
-    let found = match (body.find(BLOCK_START), body.find(BLOCK_END)) {
-        (Some(start), Some(end)) if end > start => {
-            body[start + BLOCK_START.len()..end].contains(key.as_str())
-        }
-        _ => false,
-    };
+    let found = body
+        .match_indices(BLOCK_START)
+        .find_map(|(start, marker)| {
+            let inner = start + marker.len();
+            body[inner..]
+                .find(BLOCK_END)
+                .map(|end| body[inner..inner + end].contains(key.as_str()))
+        })
+        .unwrap_or(false);
     if found { 0 } else { 1 }
 }
 

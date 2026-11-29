@@ -44,42 +44,122 @@ pub fn now() -> String {
 
 /// `time.strptime(text, "%Y-%m-%dT%H:%M:%SZ")` then `calendar.timegm`: the same
 /// instant in epoch seconds, or `None` when the text does not fit the format.
+///
+/// CPython compiles that format to
+/// `(?P<Y>\d\d\d\d)-(?P<m>1[0-2]|0[1-9]|[1-9])-(?P<d>3[0-1]|[1-2]\d|0[1-9]|[1-9]| [1-9])T`
+/// `(?P<H>2[0-3]|[0-1]\d|\d| \d):(?P<M>[0-5]\d|\d):(?P<S>6[0-1]|[0-5]\d|\d)Z` and
+/// matches it with `re.IGNORECASE`, so the year is four digits, the other fields
+/// are one or two digits (the day and the hour also accept a space pad), seconds
+/// go up to 61 for a leap second, `T`/`Z` accept lower case, and the date must
+/// exist (`_strptime` builds a `datetime.date` from it, so `2026-02-30` is
+/// rejected and `2024-02-29` is not).
 pub fn parse_timestamp(text: &str) -> Option<i64> {
-    let bytes = text.as_bytes();
-    if bytes.len() != 20
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || bytes[10] != b'T'
-        || bytes[13] != b':'
-        || bytes[16] != b':'
-        || bytes[19] != b'Z'
-    {
+    let mut cursor = Cursor::new(text);
+    let year = cursor.number(4, 4)?;
+    cursor.literal('-')?;
+    let month = cursor.number(1, 2)?;
+    cursor.literal('-')?;
+    let day = cursor.number(1, 2).or_else(|| cursor.padded(1))?;
+    cursor.literal('T')?;
+    let hour = cursor.number(1, 2).or_else(|| cursor.padded(1))?;
+    cursor.literal(':')?;
+    let minute = cursor.number(1, 2)?;
+    cursor.literal(':')?;
+    let second = cursor.number(1, 2)?;
+    cursor.literal('Z')?;
+    if !cursor.at_end() {
         return None;
     }
-    let digits = |start: usize, end: usize| -> Option<i64> {
-        let chunk = text.get(start..end)?;
-        if !chunk.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        chunk.parse().ok()
-    };
-    let year = digits(0, 4)?;
-    let month = digits(5, 7)?;
-    let day = digits(8, 10)?;
-    let hour = digits(11, 13)?;
-    let minute = digits(14, 16)?;
-    let second = digits(17, 19)?;
     if !(1..=12).contains(&month)
         || !(1..=31).contains(&day)
         || hour > 23
         || minute > 59
-        || second > 60
+        || second > 61
     {
         return None;
     }
-    Some(
-        civil_to_days(year, month as u32, day as u32) * 86_400 + hour * 3600 + minute * 60 + second,
-    )
+    // Four digits matched, but `datetime.date` (which `_strptime` builds) has
+    // MINYEAR 1, so 0000 is not a date.
+    if !(1..=9999).contains(&year) {
+        return None;
+    }
+    let month = u32::try_from(month).ok()?;
+    let day = u32::try_from(day).ok()?;
+    if day < 1 || day > days_in_month(year, month) {
+        return None;
+    }
+    Some(civil_to_days(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+/// One field of a `strptime` format, read positionally.
+struct Cursor<'a> {
+    text: &'a str,
+    at: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(text: &'a str) -> Self {
+        Self { text, at: 0 }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.text.as_bytes().get(self.at).copied()
+    }
+
+    fn at_end(&self) -> bool {
+        self.at >= self.text.len()
+    }
+
+    /// `\d{min,max}` as a number.
+    fn number(&mut self, min: usize, max: usize) -> Option<i64> {
+        let start = self.at;
+        while self.at - start < max && self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+            self.at += 1;
+        }
+        let width = self.at - start;
+        if width < min {
+            self.at = start;
+            return None;
+        }
+        self.text.get(start..self.at)?.parse().ok()
+    }
+
+    /// `" d"`, the space-padded form `%d` and `%H` also accept.
+    fn padded(&mut self, max: usize) -> Option<i64> {
+        let start = self.at;
+        if self.peek() != Some(b' ') {
+            return None;
+        }
+        self.at += 1;
+        match self.number(1, max) {
+            Some(value) => Some(value),
+            None => {
+                self.at = start;
+                None
+            }
+        }
+    }
+
+    /// One literal character of the format, case-insensitively (`re.IGNORECASE`).
+    fn literal(&mut self, wanted: char) -> Option<()> {
+        let byte = self.peek()?;
+        let wanted = u8::try_from(u32::from(wanted)).ok()?;
+        if !byte.eq_ignore_ascii_case(&wanted) {
+            return None;
+        }
+        self.at += 1;
+        Some(())
+    }
+}
+
+/// Days in `month` of `year`: `calendar.monthrange(y, m)[1]`.
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        _ => 28,
+    }
 }
 
 /// Civil date from a day count since 1970-01-01 (Howard Hinnant's algorithm).
@@ -113,6 +193,97 @@ fn civil_to_days(year: i64, month: u32, day: u32) -> i64 {
     let doy = (153 * mp + 2) / 5 + day as i64 - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
+}
+
+// ---------------------------------------------------------------------------
+// Whitespace
+// ---------------------------------------------------------------------------
+
+/// Python's `str.isspace` for one character.
+///
+/// Rust's [`char::is_whitespace`] implements Unicode's `White_Space` property,
+/// which is Python's set minus `\x1c`-`\x1f`: CPython counts those four as
+/// whitespace (they are the file/group/record/unit separators) and Unicode does
+/// not.
+pub fn py_isspace(letter: char) -> bool {
+    letter.is_whitespace() || ('\x1c'..='\x1f').contains(&letter)
+}
+
+/// Python's `str.strip()`.
+pub fn py_strip(text: &str) -> &str {
+    text.trim_matches(py_isspace)
+}
+
+/// Python's `str.rstrip()`.
+pub fn py_rstrip(text: &str) -> &str {
+    text.trim_end_matches(py_isspace)
+}
+
+/// Python's `str.lstrip()`.
+pub fn py_lstrip(text: &str) -> &str {
+    text.trim_start_matches(py_isspace)
+}
+
+/// Python's `str.split()` with no argument: runs of whitespace, no empty parts.
+pub fn py_split(text: &str) -> Vec<&str> {
+    text.split(py_isspace)
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// Python's `str.splitlines()`: every line boundary a `str` knows.
+pub fn splitlines(text: &str) -> Vec<&str> {
+    split_on(text, LineBreak::Any)
+}
+
+/// Reading a file object line by line: universal newlines only (`\n`, `\r`,
+/// `\r\n`). `for line in open(path)` is this, not [`splitlines`].
+pub fn universal_lines(text: &str) -> Vec<&str> {
+    split_on(text, LineBreak::Universal)
+}
+
+#[derive(Clone, Copy)]
+enum LineBreak {
+    Any,
+    Universal,
+}
+
+fn split_on(text: &str, which: LineBreak) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut out: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let width = match bytes[index] {
+            b'\r' => Some(if bytes.get(index + 1) == Some(&b'\n') {
+                2
+            } else {
+                1
+            }),
+            b'\n' => Some(1),
+            _ if matches!(which, LineBreak::Universal) => None,
+            0x0b | 0x0c | 0x1c | 0x1d | 0x1e => Some(1),
+            0xc2 if bytes.get(index + 1) == Some(&0x85) => Some(2),
+            0xe2 if bytes.get(index + 1) == Some(&0x80)
+                && matches!(bytes.get(index + 2), Some(0xa8) | Some(0xa9)) =>
+            {
+                Some(3)
+            }
+            _ => None,
+        };
+        match width {
+            Some(width) => {
+                out.push(&text[start..index]);
+                index += width;
+                start = index;
+            }
+            None => index += 1,
+        }
+    }
+    if start < text.len() {
+        out.push(&text[start..]);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -252,10 +423,56 @@ pub fn abspath(path: &Path) -> PathBuf {
 }
 
 /// `os.path.basename` for a path built by these helpers.
+///
+/// `posixpath.basename` is the text after the last `/`, so a path ending in `/`
+/// has no name (`"x.json/"` → `""`) and a path with no `/` is its own name.
+/// [`Path::file_name`] is not that function: it drops trailing slashes and
+/// returns `None` for `/`, `.` and `..`.
 pub fn basename(path: &Path) -> String {
-    path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default()
+    basename_bytes(os_bytes(path.as_os_str()))
+}
+
+/// `posixpath.dirname`: everything before the last `/`, with trailing slashes
+/// dropped (`"/a/b"` → `"/a"`, `"/a"` → `"/"`, `"a"` → `""`).
+pub fn dirname(path: &Path) -> String {
+    String::from_utf8_lossy(&dirname_bytes(os_bytes(path.as_os_str()))).into_owned()
+}
+
+fn basename_bytes(bytes: &[u8]) -> String {
+    let tail = match bytes.iter().rposition(|byte| *byte == b'/') {
+        Some(index) => &bytes[index + 1..],
+        None => bytes,
+    };
+    String::from_utf8_lossy(tail).into_owned()
+}
+
+fn dirname_bytes(bytes: &[u8]) -> Vec<u8> {
+    let head_end = match bytes.iter().rposition(|byte| *byte == b'/') {
+        Some(index) => index + 1,
+        None => 0,
+    };
+    let head = &bytes[..head_end];
+    if !head.is_empty() && head.iter().all(|byte| *byte == b'/') {
+        return head.to_vec();
+    }
+    let mut end = head.len();
+    while end > 0 && head[end - 1] == b'/' {
+        end -= 1;
+    }
+    head[..end].to_vec()
+}
+
+#[cfg(unix)]
+fn os_bytes(value: &std::ffi::OsStr) -> &[u8] {
+    use std::os::unix::ffi::OsStrExt;
+    value.as_bytes()
+}
+
+#[cfg(not(unix))]
+fn os_bytes(value: &std::ffi::OsStr) -> &[u8] {
+    // Windows paths are not the posixpath shape anyway; the lossy bytes keep the
+    // helper total instead of adding a second code path.
+    value.to_str().unwrap_or_default().as_bytes()
 }
 
 /// Python's `OSError` text: `[Errno 2] No such file or directory: '<path>'`.
@@ -390,6 +607,79 @@ mod tests {
         let stamp = now();
         assert_eq!(stamp.len(), 20);
         assert!(parse_timestamp(&stamp).is_some(), "{stamp}");
+    }
+
+    #[test]
+    fn timestamps_follow_strptime() {
+        // `%m`, `%d`, `%H`, `%M` and `%S` are `\d\d?`; day and hour also take a
+        // space pad. The separators are literals matched with `re.IGNORECASE`.
+        assert_eq!(
+            parse_timestamp("2026-11-5T0:0:0Z"),
+            Some(1_793_836_800),
+            "one-digit fields"
+        );
+        assert_eq!(
+            parse_timestamp("2026-2-29T00:00:00Z"),
+            None,
+            "2026 is not a leap year"
+        );
+        assert!(parse_timestamp("2024-02-29T00:00:00Z").is_some());
+        assert_eq!(parse_timestamp("2026-02-30T00:00:00Z"), None);
+        assert_eq!(parse_timestamp("2026-04-31T00:00:00Z"), None);
+        assert_eq!(
+            parse_timestamp("2026-11- 5T 5:00:00Z"),
+            Some(1_793_854_800),
+            "a space-padded day and hour"
+        );
+        assert!(parse_timestamp("2026-11-05t00:00:00z").is_some());
+        assert_eq!(
+            parse_timestamp("2026-11-05T00:00:61Z"),
+            Some(1_793_836_861),
+            "a leap second"
+        );
+        assert_eq!(parse_timestamp("2026-11-05T00:00:62Z"), None);
+        assert_eq!(parse_timestamp("2026-11-05T00:60:00Z"), None);
+        assert_eq!(parse_timestamp("2026-11-05T24:00:00Z"), None);
+        assert_eq!(parse_timestamp("2026-13-01T00:00:00Z"), None);
+        assert_eq!(parse_timestamp("0000-01-01T00:00:00Z"), None);
+        assert_eq!(parse_timestamp("026-11-05T00:00:00Z"), None);
+        assert_eq!(parse_timestamp("12026-11-05T00:00:00Z"), None);
+        assert_eq!(parse_timestamp("2026-11-05T00:00:00Z "), None);
+    }
+
+    #[test]
+    fn basename_and_dirname_follow_posixpath() {
+        let name = |text: &str| basename(Path::new(text));
+        assert_eq!(name("x.json/"), "");
+        assert_eq!(name("/a/b.json"), "b.json");
+        assert_eq!(name("a"), "a");
+        assert_eq!(name("/"), "");
+        assert_eq!(name(""), "");
+        let parent = |text: &str| dirname(Path::new(text));
+        assert_eq!(parent("/a/b"), "/a");
+        assert_eq!(parent("/a"), "/");
+        assert_eq!(parent("a"), "");
+        assert_eq!(parent("a/b/"), "a/b");
+        assert_eq!(parent("/"), "/");
+        assert_eq!(parent("//x"), "//");
+    }
+
+    #[test]
+    fn whitespace_and_lines_follow_python() {
+        // `str.isspace` also takes \x1c-\x1f, which Unicode does not.
+        assert!(py_isspace('\x1c'));
+        assert!(py_isspace('\u{85}'));
+        assert!(!py_isspace('\u{200b}'));
+        assert_eq!(py_strip("\x1c a b \x1d\n"), "a b");
+        assert_eq!(py_rstrip("a \x1c"), "a");
+        assert_eq!(py_split("\x1c a \u{a0}b  c \x1e"), vec!["a", "b", "c"]);
+        assert_eq!(splitlines("a\r\nb\rc\nd"), vec!["a", "b", "c", "d"]);
+        assert_eq!(splitlines("a\u{2028}b"), vec!["a", "b"]);
+        assert_eq!(splitlines("a"), vec!["a"]);
+        // File iteration splits on \n, \r and \r\n only.
+        assert_eq!(universal_lines("a\r\nb\rc\nd"), vec!["a", "b", "c", "d"]);
+        assert_eq!(universal_lines("a\x1cb"), vec!["a\x1cb"]);
+        assert_eq!(universal_lines("a"), vec!["a"]);
     }
 
     #[test]

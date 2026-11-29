@@ -57,15 +57,34 @@ const DEP_SECTIONS: [&str; 4] = [
     "optionalDependencies",
 ];
 
-/// Python's `float(x or 0)`, `0.0` on any failure.
-fn num_text(text: &str) -> f64 {
-    if text.is_empty() {
-        return 0.0;
+/// Python's `float(text)`, `None` where it would raise.
+///
+/// `float()` strips Unicode `White_Space` (which is [`char::is_whitespace`], not
+/// `str.isspace`: `\x1c`-`\x1f` are rejected), takes a sign, reads
+/// `inf`/`infinity`/`nan` in any case, and allows an underscore between two
+/// digits. A value it cannot read must stay a parse failure at the call site:
+/// folding it to `0.0` here would let a cost of `"7_0"` pass the cap.
+fn num_text(text: &str) -> Option<f64> {
+    let trimmed = text.trim();
+    let mut cleaned = String::with_capacity(trimmed.len());
+    let mut previous_digit = false;
+    let mut letters = trimmed.chars().peekable();
+    while let Some(letter) = letters.next() {
+        if letter == '_' {
+            if !previous_digit || !letters.peek().is_some_and(char::is_ascii_digit) {
+                return None;
+            }
+            previous_digit = false;
+            continue;
+        }
+        previous_digit = letter.is_ascii_digit();
+        cleaned.push(letter);
     }
-    text.trim().parse::<f64>().unwrap_or(0.0)
+    cleaned.parse::<f64>().ok()
 }
 
-/// Python's `float(x or 0)` for a JSON value.
+/// Python's `float(x or 0)`: [`num_text`] with `0.0` for anything it rejects,
+/// which is what the Python `num()` wrapper does.
 fn num_value(value: Option<&Value>) -> f64 {
     match value {
         None | Some(Value::Null) => 0.0,
@@ -79,9 +98,18 @@ fn num_value(value: Option<&Value>) -> f64 {
         Some(Value::Number(number)) => number
             .as_f64()
             .unwrap_or_else(|| number.as_str().parse().unwrap_or(0.0)),
-        Some(Value::String(text)) => num_text(text),
+        Some(Value::String(text)) => num_text(text).unwrap_or(0.0),
         Some(_) => 0.0,
     }
+}
+
+/// Python's `int()` for a computed float: truncation toward zero, `None` where
+/// CPython raises (`ValueError` for NaN, `OverflowError` for an infinity).
+fn integer(value: f64) -> Option<i64> {
+    if !value.is_finite() || value.abs() > 9.2e18 {
+        return None;
+    }
+    Some(value.trunc() as i64)
 }
 
 /// A JSON number that dumps exactly like a Python float, including `NaN` and
@@ -102,13 +130,7 @@ fn number_value(value: f64) -> Value {
 
 /// `" ".join(str(value).split())[:300]`.
 fn one(value: &str) -> String {
-    let mut collapsed = String::new();
-    for word in value.split_whitespace() {
-        if !collapsed.is_empty() {
-            collapsed.push(' ');
-        }
-        collapsed.push_str(word);
-    }
+    let collapsed = pytext::py_split(value).join(" ");
     collapsed.chars().take(300).collect()
 }
 
@@ -118,8 +140,9 @@ fn rows(path: &Path) -> Vec<Option<Value>> {
     let Some(text) = pytext::read_text(path) else {
         return Vec::new();
     };
-    text.lines()
-        .filter(|line| !line.trim().is_empty())
+    pytext::universal_lines(&text)
+        .into_iter()
+        .filter(|line| !pytext::py_strip(line).is_empty())
         .map(pytext::loads)
         .collect()
 }
@@ -223,11 +246,27 @@ impl RowFields {
 }
 
 /// Write one `impl.log` row with the Python helper's key order.
-fn log_row(evid: &Path, fields: &RowFields, implementer: &routing::Implementer) {
+///
+/// `round`, `input_tokens` and `output_tokens` go through `int(num(...))` like
+/// the Python helper, so a value `int()` cannot take (`inf`, `nan`) fails the
+/// command instead of being logged as a number it never was.
+fn log_row(
+    evid: &Path,
+    fields: &RowFields,
+    implementer: &routing::Implementer,
+) -> Result<(), &'static str> {
+    let round = integer(num_value(Some(&Value::String(fields.round.clone())))).ok_or("round")?;
+    let input = integer(num_value(Some(&Value::String(fields.input_tokens.clone()))))
+        .ok_or("input_tokens")?;
+    let output = integer(num_value(Some(&Value::String(
+        fields.output_tokens.clone(),
+    ))))
+    .ok_or("output_tokens")?;
+    let cost = num_value(Some(&Value::String(fields.cost_usd.clone())));
     let mut row = Map::new();
     row.insert("ts".into(), Value::String(pytext::now()));
     row.insert("step".into(), Value::String(fields.step.clone()));
-    row.insert("round".into(), Value::from(num_text(&fields.round) as i64));
+    row.insert("round".into(), Value::from(round));
     row.insert(
         "plan_sha256".into(),
         Value::String(fields.plan_sha256.clone()),
@@ -243,15 +282,9 @@ fn log_row(evid: &Path, fields: &RowFields, implementer: &routing::Implementer) 
         Value::String(fields.session_id.clone()),
     );
     row.insert("files".into(), Value::Array(fields.files.clone()));
-    row.insert(
-        "input_tokens".into(),
-        Value::from(num_text(&fields.input_tokens) as i64),
-    );
-    row.insert(
-        "output_tokens".into(),
-        Value::from(num_text(&fields.output_tokens) as i64),
-    );
-    row.insert("cost_usd".into(), number_value(num_text(&fields.cost_usd)));
+    row.insert("input_tokens".into(), Value::from(input));
+    row.insert("output_tokens".into(), Value::from(output));
+    row.insert("cost_usd".into(), number_value(cost));
     row.insert(
         "provider".into(),
         Value::String(implementer.provider.clone()),
@@ -273,6 +306,7 @@ fn log_row(evid: &Path, fields: &RowFields, implementer: &routing::Implementer) 
         use std::io::Write;
         let _ = file.write_all(format!("{rendered}\n").as_bytes());
     }
+    Ok(())
 }
 
 fn setup_row(fields: &mut RowFields, values: &[String]) {
@@ -370,10 +404,10 @@ fn plan_command(setup: &Setup, evid: &Path, step: &str) -> u8 {
     let Some(account) = plan.get("account").and_then(Value::as_str) else {
         return 1;
     };
-    if account.trim().is_empty()
+    if pytext::py_strip(account).is_empty()
         || account
             .chars()
-            .any(|letter| letter.is_whitespace() || (letter as u32) < 32)
+            .any(|letter| pytext::py_isspace(letter) || (letter as u32) < 32)
     {
         return 1;
     }
@@ -470,11 +504,8 @@ fn brief(argv: &[String]) -> u8 {
         bullet_list(plan.get("tests"))
     ));
     let absolute = pytext::abspath(Path::new(template));
-    let tdd = absolute
-        .parent()
-        .and_then(Path::parent)
-        .unwrap_or(Path::new(""))
-        .join("tdd");
+    let parent = pytext::dirname(&absolute);
+    let tdd = PathBuf::from(pytext::dirname(Path::new(&parent))).join("tdd");
     if tdd.join("SKILL.md").is_file() {
         text.push_str("\n## tdd skill (reference for writing the Tests; the rules above, the plan and the notes win; the plan's Tests are the agreed seams: never ask, use no other skill)\n");
         for name in ["SKILL.md", "tests.md", "mocking.md"] {
@@ -506,7 +537,7 @@ fn sid(argv: &[String]) -> u8 {
     let Some(text) = pytext::read_text(Path::new(events)) else {
         return 0;
     };
-    for line in text.lines() {
+    for line in pytext::universal_lines(&text) {
         let Some(Value::Object(map)) = pytext::loads(line) else {
             continue;
         };
@@ -577,7 +608,7 @@ fn dsclass(setup: &Setup, argv: &[String]) -> u8 {
     }
     let events = pytext::read_text(Path::new(events_path)).unwrap_or_default();
     let mut steps: Vec<f64> = Vec::new();
-    for line in events.lines() {
+    for line in pytext::universal_lines(&events) {
         let Some(Value::Object(event)) = pytext::loads(line) else {
             continue;
         };
@@ -632,10 +663,15 @@ fn dsclass(setup: &Setup, argv: &[String]) -> u8 {
     } else {
         summary
     };
+    let (Some(input), Some(output)) = (
+        integer(num_value(tokens.get("input"))),
+        integer(num_value(tokens.get("output"))),
+    ) else {
+        eprintln!("implement_lib.py: dsclass: tokens are not whole numbers");
+        return 1;
+    };
     println!(
-        "{status}\t{summary}\t{}\t{}\t{}",
-        num_value(tokens.get("input")) as i64,
-        num_value(tokens.get("output")) as i64,
+        "{status}\t{summary}\t{input}\t{output}\t{}",
         pytext::py_float(cost)
     );
     0
@@ -647,7 +683,7 @@ fn leak(argv: &[String]) -> u8 {
     };
     let text = pytext::read_text(Path::new(events)).unwrap_or_default();
     let mut hit = false;
-    for line in text.lines() {
+    for line in pytext::universal_lines(&text) {
         let Some(Value::Object(event)) = pytext::loads(line) else {
             continue;
         };
@@ -678,12 +714,20 @@ fn leak(argv: &[String]) -> u8 {
 // ---------------------------------------------------------------------------
 
 /// Numeric uid of this user, from `id -u`.
-fn uid() -> String {
-    Command::new("id")
+///
+/// A missing or failing `id` is a hard error: the reaper cannot decide which
+/// processes are its own without it, and an empty uid would look like "nothing
+/// to reap" while leftover processes survive.
+fn uid() -> Result<String, String> {
+    let output = Command::new("id")
         .arg("-u")
         .output()
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-        .unwrap_or_default()
+        .map_err(|error| format!("cannot run id -u: {error}"))?;
+    let value = pytext::py_strip(&String::from_utf8_lossy(&output.stdout)).to_string();
+    if !output.status.success() || value.is_empty() {
+        return Err(format!("id -u failed ({})", output.status));
+    }
+    Ok(value)
 }
 
 /// The parent chain of `me`, so the reaper never signals its own ancestors.
@@ -695,20 +739,27 @@ fn ancestors(me: &str) -> BTreeSet<String> {
         current = Command::new("ps")
             .args(["-o", "ppid=", "-p", &current])
             .output()
-            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+            .map(|output| pytext::py_strip(&String::from_utf8_lossy(&output.stdout)).to_string())
             .unwrap_or_default();
     }
     keep
 }
 
 /// PIDs whose working directory is `wt` or under it, minus the excluded set.
-fn targets(wt: &str, keep: &BTreeSet<String>) -> BTreeSet<String> {
+///
+/// A failed `lsof` is a hard error rather than an empty set: the caller treats a
+/// non-zero exit as a tainted worktree, and an empty set would report a clean
+/// worktree while a leftover process keeps running. `lsof` exits 1 when nothing
+/// matched, which is the one non-zero exit that really means "no targets".
+fn targets(wt: &str, keep: &BTreeSet<String>) -> Result<BTreeSet<String>, String> {
+    let account = uid()?;
     let output = Command::new("lsof")
-        .args(["-a", "-u", &uid(), "-d", "cwd", "-Fpn"])
-        .output();
-    let Ok(output) = output else {
-        return BTreeSet::new();
-    };
+        .args(["-a", "-u", &account, "-d", "cwd", "-Fpn"])
+        .output()
+        .map_err(|error| format!("cannot run lsof: {error}"))?;
+    if !output.status.success() && !(output.status.code() == Some(1) && output.stdout.is_empty()) {
+        return Err(format!("lsof failed ({})", output.status));
+    }
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
     let mut found: BTreeSet<String> = BTreeSet::new();
     let mut pid: Option<String> = None;
@@ -723,7 +774,7 @@ fn targets(wt: &str, keep: &BTreeSet<String>) -> BTreeSet<String> {
             found.insert(current.clone());
         }
     }
-    found
+    Ok(found)
 }
 
 fn signal(pids: &BTreeSet<String>, name: &str) {
@@ -745,7 +796,13 @@ fn pids_or_reap(command: &str, argv: &[String]) -> u8 {
     };
     let wt = realpath(worktree);
     let keep = ancestors(me);
-    let found = targets(&wt, &keep);
+    let found = match targets(&wt, &keep) {
+        Ok(found) => found,
+        Err(problem) => {
+            eprintln!("implement_lib.py: {command}: {problem}");
+            return 1;
+        }
+    };
     if command == "pids" {
         println!("{}", found.iter().cloned().collect::<Vec<_>>().join(" "));
         return 0;
@@ -757,7 +814,13 @@ fn pids_or_reap(command: &str, argv: &[String]) -> u8 {
     std::thread::sleep(Duration::from_secs(3));
     let mut capped = true;
     for _ in 0..20 {
-        let remaining = targets(&wt, &keep);
+        let remaining = match targets(&wt, &keep) {
+            Ok(found) => found,
+            Err(problem) => {
+                eprintln!("implement_lib.py: {command}: {problem}");
+                return 1;
+            }
+        };
         let stats = Command::new("ps")
             .args(["-o", "pid=,stat=", "-p"])
             .arg(remaining.iter().cloned().collect::<Vec<_>>().join(","))
@@ -786,9 +849,22 @@ fn pids_or_reap(command: &str, argv: &[String]) -> u8 {
         }
         signal(&unstopped, "STOP");
     }
-    signal(&targets(&wt, &keep), "KILL");
+    let before_kill = match targets(&wt, &keep) {
+        Ok(found) => found,
+        Err(problem) => {
+            eprintln!("implement_lib.py: {command}: {problem}");
+            return 1;
+        }
+    };
+    signal(&before_kill, "KILL");
     std::thread::sleep(Duration::from_millis(500));
-    let left = targets(&wt, &keep);
+    let left = match targets(&wt, &keep) {
+        Ok(found) => found,
+        Err(problem) => {
+            eprintln!("implement_lib.py: {command}: {problem}");
+            return 1;
+        }
+    };
     if !left.is_empty() || capped {
         let printed = if left.is_empty() {
             "pass cap".to_string()
@@ -1008,14 +1084,25 @@ fn allowed_path(path: &str, allow: &[String]) -> bool {
     })
 }
 
-fn git_in(worktree: &Path, argv: &[&str]) -> String {
+/// `git -C worktree …`: the raw stdout bytes.
+///
+/// Paths are bytes, not text: a lossy decode turns a path the checkout really
+/// has into a `git` argument that matches nothing, and the caller then reads the
+/// miss as "no change". Only [`utf8_text`] may turn these bytes into a string.
+fn git_in(worktree: &Path, argv: &[&std::ffi::OsStr]) -> Vec<u8> {
     Command::new("git")
         .arg("-C")
         .arg(worktree)
         .args(argv)
         .output()
-        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .map(|output| output.stdout)
         .unwrap_or_default()
+}
+
+/// The UTF-8 text of a `git` answer (`rev-parse` and `diff` of a path that was
+/// already checked to be UTF-8).
+fn utf8_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 fn deps(text: &str) -> BTreeSet<(String, String)> {
@@ -1047,7 +1134,18 @@ fn added(
             String::new()
         };
     }
-    git_in(worktree, &["diff", "-U0", "HEAD", "--", path])
+    let diff = git_in(
+        worktree,
+        &[
+            std::ffi::OsStr::new("diff"),
+            std::ffi::OsStr::new("-U0"),
+            std::ffi::OsStr::new("HEAD"),
+            std::ffi::OsStr::new("--"),
+            std::ffi::OsStr::new(path),
+        ],
+    );
+    // The path was validated as UTF-8 before the call, so the diff body is text.
+    utf8_text(&diff)
         .lines()
         .filter(|line| line.starts_with('+') && !line.starts_with("+++"))
         .map(|line| line[1..].to_string())
@@ -1095,23 +1193,34 @@ fn final_command(setup: &Setup, argv: &[String]) -> u8 {
     let plan = plan_document(Path::new(plan_path)).unwrap_or_else(|| Value::Object(Map::new()));
     let allow = plan_allow(&plan);
 
-    let status_text = git_in(
+    let status_bytes = git_in(
         &worktree,
         &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--no-renames",
-            "--untracked-files=all",
+            std::ffi::OsStr::new("status"),
+            std::ffi::OsStr::new("--porcelain=v1"),
+            std::ffi::OsStr::new("-z"),
+            std::ffi::OsStr::new("--no-renames"),
+            std::ffi::OsStr::new("--untracked-files=all"),
         ],
     );
     let mut changes: Vec<(String, String)> = Vec::new();
-    for entry in status_text.split('\0') {
-        let (Some(code), Some(path)) = (entry.get(..2), entry.get(3..)) else {
+    let mut unreadable_path: Option<String> = None;
+    for entry in status_bytes.split(|byte| *byte == b'\0') {
+        let Some(code) = entry.get(..2) else { continue };
+        let Some(raw_path) = entry.get(3..) else {
             continue;
         };
-        if code.len() == 2 && !path.is_empty() && !path.starts_with(".impl/") {
-            changes.push((code.to_string(), path.to_string()));
+        if raw_path.is_empty() || raw_path.starts_with(b".impl/") {
+            continue;
+        }
+        let code = String::from_utf8_lossy(code).into_owned();
+        match std::str::from_utf8(raw_path) {
+            // Every later `git` argument and every plan-file comparison is text,
+            // and a lossy name would compare against the wrong path.
+            Ok(path) => changes.push((code, path.to_string())),
+            Err(_) => {
+                unreadable_path = Some(String::from_utf8_lossy(raw_path).into_owned());
+            }
         }
     }
 
@@ -1125,7 +1234,22 @@ fn final_command(setup: &Setup, argv: &[String]) -> u8 {
     } else {
         forced.clone()
     };
-    if why.is_empty() && git_in(&worktree, &["rev-parse", "HEAD"]).trim() != base.as_str() {
+    if why.is_empty()
+        && let Some(path) = &unreadable_path
+    {
+        why = format!("a changed path is not valid UTF-8: {path}");
+    }
+    if why.is_empty()
+        && utf8_text(&git_in(
+            &worktree,
+            &[
+                std::ffi::OsStr::new("rev-parse"),
+                std::ffi::OsStr::new("HEAD"),
+            ],
+        ))
+        .trim()
+            != base.as_str()
+    {
         why = "HEAD moved: the implementer changed git history".to_string();
     }
     if why.is_empty()
@@ -1198,7 +1322,12 @@ fn final_command(setup: &Setup, argv: &[String]) -> u8 {
             }
             let current = deps(&pytext::read_text(&full).unwrap_or_default());
             let previous = if status != "??" {
-                deps(&git_in(&worktree, &["show", &format!("HEAD:{path}")]))
+                let mut spec = std::ffi::OsString::from("HEAD:");
+                spec.push(path);
+                deps(&utf8_text(&git_in(
+                    &worktree,
+                    &[std::ffi::OsStr::new("show"), &spec],
+                )))
             } else {
                 BTreeSet::new()
             };
@@ -1345,7 +1474,10 @@ fn final_command(setup: &Setup, argv: &[String]) -> u8 {
         output_tokens: tout.clone(),
         cost_usd: cost.clone(),
     };
-    log_row(&evid, &fields, implementer);
+    if let Err(field) = log_row(&evid, &fields, implementer) {
+        eprintln!("implement_lib.py: final: {field} is not a whole number");
+        return 1;
+    }
 
     let summary = one(&why);
     println!(
@@ -1412,8 +1544,13 @@ pub fn cli(skill_dir: &Path, args: &[String]) -> u8 {
             };
             let mut fields = RowFields::default();
             setup_row(&mut fields, rest.get(1..).unwrap_or_default());
-            log_row(Path::new(evid), &fields, &setup.implementer);
-            0
+            match log_row(Path::new(evid), &fields, &setup.implementer) {
+                Ok(()) => 0,
+                Err(field) => {
+                    eprintln!("implement_lib.py: row: {field} is not a whole number");
+                    1
+                }
+            }
         }
         "pids" | "reap" => pids_or_reap(command, rest),
         "final" => final_command(&setup, rest),
@@ -1421,5 +1558,43 @@ pub fn cli(skill_dir: &Path, args: &[String]) -> u8 {
             eprintln!("implement_lib.py: unknown command {other}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn float_text_matches_python_float() {
+        // Accepted by float().
+        assert_eq!(num_text("7_0"), Some(70.0));
+        assert_eq!(num_text("1_0.5"), Some(10.5));
+        assert_eq!(num_text("1_0e1"), Some(100.0));
+        assert_eq!(num_text(" 7 "), Some(7.0));
+        assert_eq!(num_text("\u{a0}7"), Some(7.0));
+        assert_eq!(num_text("+7"), Some(7.0));
+        assert_eq!(num_text("-1.5"), Some(-1.5));
+        assert_eq!(num_text("7."), Some(7.0));
+        assert!(num_text("inf").is_some_and(f64::is_infinite));
+        assert!(num_text("INF").is_some_and(f64::is_infinite));
+        assert!(num_text("-Infinity").is_some_and(|value| value.is_infinite() && value < 0.0));
+        assert!(num_text("+NaN").is_some_and(f64::is_nan));
+        // Rejected by float(): the underscore rule and the separator characters
+        // float() does not strip (`str.isspace`, not Unicode White_Space).
+        assert_eq!(num_text("_7"), None);
+        assert_eq!(num_text("7_"), None);
+        assert_eq!(num_text("7__0"), None);
+        assert_eq!(num_text("1_e5"), None);
+        assert_eq!(num_text("infinityx"), None);
+        assert_eq!(num_text("\u{1c}7"), None);
+        assert_eq!(num_text(""), None);
+        // `num()` keeps Python's 0.0 fallback, `int()` keeps its failures.
+        assert_eq!(num_value(Some(&Value::String("7_0".into()))), 70.0);
+        assert_eq!(num_value(Some(&Value::String("nonsense".into()))), 0.0);
+        assert_eq!(integer(70.0), Some(70));
+        assert_eq!(integer(-0.9), Some(0));
+        assert_eq!(integer(f64::NAN), None);
+        assert_eq!(integer(f64::INFINITY), None);
     }
 }
