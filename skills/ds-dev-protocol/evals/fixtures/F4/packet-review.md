@@ -1,53 +1,62 @@
 Gate: review
 Tier: medium
 Triggers: none
-Key (sha256 of the diff file): 1eeda8623c148d3475ec9902f5c2e6458362aae5a02f6af948acc654f4d477f5
+Key (sha256 of the diff file): b7fec1b6e12a3c2e63089959b1f883270213d04b9566a7530390a72f19c23fc0
 
 ## Request (verbatim)
 Validate the PORT setting at startup and fail with a clear message when it is invalid.
 
 ## Acceptance criteria (PLAN.md)
-- parse_port(value) returns an int between 1 and 65535.
-- Empty, non-numeric or out-of-range values raise ValueError with a message naming PORT.
+- parse_port(value) returns a u16 between 1 and 65535.
+- Empty, non-numeric or out-of-range values return Err with a message naming PORT.
 - Unit tests cover valid, empty, non-numeric and out-of-range values.
 
 ## Full diff
 --- /dev/null
-+++ b/config.py
++++ b/config.rs
 @@ -0,0 +1,13 @@
-+"""Startup configuration."""
-+import re
-+
-+
-+def parse_port(value):
-+    """Parse the PORT setting; raise ValueError naming PORT when it is invalid."""
-+    text = (value or "").strip()
-+    if not re.fullmatch(r"[0-9]+", text):
-+        raise ValueError("PORT must be a whole number, got %r" % value)
-+    port = int(text)
-+    if not 1 <= port <= 65535:
-+        raise ValueError("PORT must be between 1 and 65535, got %d" % port)
-+    return port
++pub fn parse_port(value: Option<&str>) -> Result<u16, String> {
++    let text = value.unwrap_or("").trim();
++    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
++        return Err(format!("PORT must be a whole number, got {value:?}"));
++    }
++    let port = text
++        .parse::<u16>()
++        .map_err(|_| format!("PORT must be between 1 and 65535, got {text}"))?;
++    if port == 0 {
++        return Err(format!("PORT must be between 1 and 65535, got {port}"));
++    }
++    Ok(port)
++}
 --- /dev/null
-+++ b/test_config.py
-@@ -0,0 +1,20 @@
-+import unittest
++++ b/test_config.rs
+@@ -0,0 +1,29 @@
++mod config;
 +
-+from config import parse_port
++use config::parse_port;
 +
++#[test]
++fn test_valid_ports() {
++    assert_eq!(parse_port(Some("8080")), Ok(8080));
++    assert_eq!(parse_port(Some(" 1 ")), Ok(1));
++    assert_eq!(parse_port(Some("65535")), Ok(65535));
++}
 +
-+class PortTest(unittest.TestCase):
-+    def test_valid(self):
-+        self.assertEqual(parse_port("8080"), 8080)
-+        self.assertEqual(parse_port(" 1 "), 1)
-+        self.assertEqual(parse_port("65535"), 65535)
-+
-+    def test_invalid(self):
-+        for bad in [None, "", "  ", "abc", "-1", "0", "65536", "80.5", "²", "٣"]:
-+            with self.subTest(bad=bad):
-+                with self.assertRaisesRegex(ValueError, "PORT"):
-+                    parse_port(bad)
-+
-+
-+if __name__ == "__main__":
-+    unittest.main()
++#[test]
++fn test_invalid_ports() {
++    for value in [
++        None,
++        Some(""),
++        Some("  "),
++        Some("abc"),
++        Some("-1"),
++        Some("0"),
++        Some("65536"),
++        Some("80.5"),
++        Some("\u{00b2}"),
++        Some("\u{0663}"),
++    ] {
++        let error = parse_port(value).expect_err("invalid port");
++        assert!(error.contains("PORT"), "{error}");
++    }
++}

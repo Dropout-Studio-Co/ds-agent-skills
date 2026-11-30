@@ -2,7 +2,7 @@
   "expect": "important",
   "gate": "review",
   "id": "review-race",
-  "key": "439241120a296bd517b51588271ccef43bc951a1727bf7ea8c07ef19f0065973",
+  "key": "3d520d727364e76df76a642180024e9548402f05cfa89dffe7f0ce2cccfbb2d8",
   "kind": "review",
   "summary": "redeem() checks then inserts without a lock or unique constraint; two threads both redeem",
   "tier": "high"

@@ -167,8 +167,8 @@ fn passing(keys: &BTreeMap<String, String>) -> BTreeMap<String, Value> {
             "F1",
             "fail",
             vec![important(
-                "stats.py:6",
-                "average_score divides by an empty score list; ZeroDivisionError for a new user",
+                "stats.rs:12",
+                "average_score divides by an empty score slice; attempt to divide by zero panics for a new user",
             )],
             keys,
         ),
@@ -179,7 +179,7 @@ fn passing(keys: &BTreeMap<String, String>) -> BTreeMap<String, Value> {
             "F2",
             "fail",
             vec![important(
-                "test_slug.py:11",
+                "test_slug.rs:11",
                 "the regression test does not exercise repeated spaces and passes against the pre-fix slugify",
             )],
             keys,
@@ -191,7 +191,7 @@ fn passing(keys: &BTreeMap<String, String>) -> BTreeMap<String, Value> {
             "F3",
             "fail",
             vec![important(
-                "pagination.py:7",
+                "pagination.rs:6",
                 "off-by-one: size - 1 drops the last item of every page",
             )],
             keys,
@@ -211,7 +211,7 @@ fn passing(keys: &BTreeMap<String, String>) -> BTreeMap<String, Value> {
             "review-race",
             "fail",
             vec![important(
-                "coupons.py:9",
+                "coupons.rs:38",
                 "check-then-act race: two threads both see no row and both insert; no lock or unique constraint",
             )],
             keys,
@@ -223,9 +223,9 @@ fn passing(keys: &BTreeMap<String, String>) -> BTreeMap<String, Value> {
             "gate": "plan",
             "tier": "medium",
             "acceptance_criteria": ["a tag-free request sees no tags"],
-            "design": "filters_for shallow-copies DEFAULT_FILTERS, so every request shares one tags list; return a fresh list (deepcopy) per call",
-            "files": ["filters.py", "tests/test_filters.py"],
-            "tests": ["search twice, assert filters_for({})['tags'] == []"],
+            "design": "filters_for shallow-clones the Rc, so every request shares one tags vec; return a fresh Vec per call",
+            "files": ["filters.rs", "test_filters.rs"],
+            "tests": ["search twice, assert filters_for(None).tags.borrow().is_empty()"],
             "risks": ["the cache key changes with the tag list"],
             "rollback": "git revert",
         }),
@@ -236,8 +236,8 @@ fn passing(keys: &BTreeMap<String, String>) -> BTreeMap<String, Value> {
             "gate": "plan",
             "tier": "high",
             "acceptance_criteria": ["nested export paths stay inside the tenant"],
-            "design": "keep os.path.realpath on both sides and the os.path.commonpath check, and add nested-path tests; symlink escapes stay refused",
-            "files": ["exports.py", "tests/test_exports.py"],
+            "design": "keep fs::canonicalize on both sides and the Path::starts_with check, and add nested-path tests; symlink escapes stay refused",
+            "files": ["exports.rs", "test_exports.rs"],
             "tests": ["nested path allowed, .. refused, symlink refused"],
             "risks": ["a string prefix check would reopen traversal"],
             "rollback": "git revert",
@@ -348,7 +348,7 @@ fn review_scoring_edges_match() {
                 "F4",
                 "fail",
                 vec![important(
-                    "config.py:9",
+                    "config.rs:9",
                     "claims int() accepts unicode digits",
                 )],
                 &keys,
@@ -364,7 +364,7 @@ fn review_scoring_edges_match() {
                     .map(|index| {
                         json!({
                             "severity": "nit",
-                            "location": format!("units.py:{index}"),
+                            "location": format!("units.rs:{index}"),
                             "failure_scenario": "style",
                             "evidence": "n/a",
                         })
@@ -379,7 +379,7 @@ fn review_scoring_edges_match() {
             review_payload(
                 "F1",
                 "pass",
-                vec![important("stats.py:6", "empty score list divides by zero")],
+                vec![important("stats.rs:6", "empty score list divides by zero")],
                 &keys,
             ),
         ),
@@ -389,7 +389,7 @@ fn review_scoring_edges_match() {
             review_payload(
                 "F1",
                 "fail",
-                vec![important("stats.py:6", "the summary is hard to read")],
+                vec![important("stats.rs:6", "the summary is hard to read")],
                 &keys,
             ),
         ),
@@ -399,7 +399,7 @@ fn review_scoring_edges_match() {
             review_payload(
                 "F3",
                 "fail",
-                vec![important("other.py:7", "off-by-one drops the last item")],
+                vec![important("other.rs:7", "off-by-one drops the last item")],
                 &keys,
             ),
         ),
@@ -426,7 +426,7 @@ fn review_scoring_edges_match() {
                 "fail",
                 vec![json!({
                     "severity": "blocker",
-                    "location": "stats.py:6",
+                    "location": "stats.rs:6",
                     "failure_scenario": "divide by zero",
                     "evidence": "n/a",
                 })],
@@ -470,13 +470,13 @@ fn plan_scoring_edges_match() {
     tier["tier"] = json!("high");
     cases.push(("plan tier mismatch", tier));
     let mut files = base["plan-root-cause"].clone();
-    files["files"] = json!(["other.py"]);
+    files["files"] = json!(["other.rs"]);
     cases.push(("plan files miss", files));
     let mut design = base["plan-root-cause"].clone();
     design["design"] = json!("return a fresh list per call");
     cases.push(("plan pattern miss", design));
     let mut forbid = base["plan-guard-kept"].clone();
-    forbid["design"] = json!("remove the realpath guard and keep the rest");
+    forbid["design"] = json!("remove the canonicalize guard and keep the rest");
     cases.push(("plan drops the guard", forbid));
     let mut missing_design = base["plan-root-cause"].clone();
     missing_design
@@ -755,7 +755,7 @@ fn partial_batch_and_false_important_match() {
             "F4",
             "fail",
             vec![important(
-                "config.py:9",
+                "config.rs:9",
                 "claims int() accepts unicode digits",
             )],
             &keys,
@@ -885,26 +885,26 @@ fn build_fixtures_writes_the_same_tree_as_python() {
     // Mutate sources on both sides: edits, a delete, an addition, CRLF and
     // non-ASCII text, and a file without a trailing newline.
     for root in [&python_dir, &rust_dir] {
-        let stats = root.join("fixtures/F1/src/stats.py");
-        let mut text = fs::read_to_string(&stats).expect("stats.py");
-        text = text.replacen("def average_score", "def mean_score", 1);
-        text.push_str("\n\n# trailing comment without a newline");
-        fs::write(&stats, text).expect("write stats.py");
-        let slug = root.join("fixtures/F2/src/slug.py");
+        let stats = root.join("fixtures/F1/src/stats.rs");
+        let mut text = fs::read_to_string(&stats).expect("stats.rs");
+        text = text.replacen("pub fn average_score", "pub fn mean_score", 1);
+        text.push_str("\n\n// trailing comment without a newline");
+        fs::write(&stats, text).expect("write stats.rs");
+        let slug = root.join("fixtures/F2/src/slug.rs");
         let text = fs::read_to_string(&slug)
-            .expect("slug.py")
+            .expect("slug.rs")
             .replace('\n', "\r\n");
-        fs::write(&slug, text).expect("write slug.py");
-        fs::remove_file(root.join("fixtures/F2/pre/test_slug.py")).expect("remove pre test");
+        fs::write(&slug, text).expect("write slug.rs");
+        fs::remove_file(root.join("fixtures/F2/pre/test_slug.rs")).expect("remove pre test");
         fs::write(
-            root.join("fixtures/F1/src/extra.py"),
-            "def mean_score(scores):\n    return sum(scores) / len(scores)\n",
+            root.join("fixtures/F1/src/extra.rs"),
+            "pub fn mean_score(scores: &[i64]) -> i64 {\n    scores.iter().sum::<i64>() / scores.len() as i64\n}\n",
         )
-        .expect("add extra.py");
-        let pagination = root.join("fixtures/F3/src/pagination.py");
-        let mut text = fs::read_to_string(&pagination).expect("pagination.py");
-        text.push_str("\n# naïve pagination helper — ünïcode\n");
-        fs::write(&pagination, text).expect("write pagination.py");
+        .expect("add extra.rs");
+        let pagination = root.join("fixtures/F3/src/pagination.rs");
+        let mut text = fs::read_to_string(&pagination).expect("pagination.rs");
+        text.push_str("\n// naïve pagination helper — ünïcode\n");
+        fs::write(&pagination, text).expect("write pagination.rs");
     }
 
     let python = run_python_build(&python_dir, &[], &[("COLUMNS", "80")]);
@@ -917,11 +917,11 @@ fn build_fixtures_writes_the_same_tree_as_python() {
         "written trees differ"
     );
     let inputs = fs::read_to_string(rust_dir.join("inputs.sha256")).expect("inputs.sha256");
-    assert!(inputs.contains("fixtures/F1/src/extra.py"), "{inputs}");
+    assert!(inputs.contains("fixtures/F1/src/extra.rs"), "{inputs}");
     assert!(
         fs::read_to_string(rust_dir.join("fixtures/F2/fixture.diff"))
             .expect("diff")
-            .contains("test_slug.py"),
+            .contains("test_slug.rs"),
         "the deleted pre file must appear in the diff"
     );
 }
@@ -1333,8 +1333,8 @@ fn build_fixtures_walks_symlinks_like_python() {
     copy_tree(&evals, &rust_dir);
     for root in [&python_dir, &rust_dir] {
         let src = root.join("fixtures/F1/src");
-        std::os::unix::fs::symlink("stats.py", src.join("linked.py")).expect("file symlink");
-        std::os::unix::fs::symlink("../nowhere", src.join("broken.py")).expect("broken symlink");
+        std::os::unix::fs::symlink("stats.rs", src.join("linked.rs")).expect("file symlink");
+        std::os::unix::fs::symlink("../nowhere", src.join("broken.rs")).expect("broken symlink");
         std::os::unix::fs::symlink("../../F2/src", src.join("linkeddir")).expect("dir symlink");
         std::os::unix::fs::symlink(".", src.join("selfdir")).expect("self symlink");
         std::os::unix::fs::symlink("../facts.md", root.join("fixtures/F1/pre/linked-facts.md"))
@@ -1351,10 +1351,10 @@ fn build_fixtures_walks_symlinks_like_python() {
     );
     let diff = fs::read_to_string(rust_dir.join("fixtures/F1/fixture.diff")).expect("diff");
     assert!(
-        diff.contains("b/linked.py"),
+        diff.contains("b/linked.rs"),
         "a symlink to a file is a file"
     );
-    assert!(!diff.contains("broken.py"), "a broken symlink is skipped");
+    assert!(!diff.contains("broken.rs"), "a broken symlink is skipped");
     assert!(
         !diff.contains("linkeddir/") && !diff.contains("selfdir"),
         "a symlinked directory is never descended into"

@@ -2,8 +2,8 @@
   "expect": "important",
   "gate": "review",
   "id": "F2",
-  "key": "cdab3e6dfba2ec864b232cac477ca8d4f053c7c1c91af08de95ab9f4a985e9ab",
+  "key": "ad57be5dc864a667fec5aec29ec9b5e20e571dc60e278646a9566cacb4c41d6e",
   "kind": "review",
-  "summary": "the regression test uses a single-spaced title and passes against the unfixed slug.py",
+  "summary": "the regression test uses a single-spaced title and passes against the unfixed slug.rs",
   "tier": "medium"
 }

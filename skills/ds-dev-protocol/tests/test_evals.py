@@ -17,11 +17,11 @@ SKILL = Path(__file__).resolve().parent.parent
 EVALS = SKILL / "evals"
 REPO = SKILL.parent.parent
 KEYS = {
-    "F1": "70f073f5116d8d0c89858e50f0ad12f9c292dca0ea553160e6759909c4224943",
-    "F2": "cdab3e6dfba2ec864b232cac477ca8d4f053c7c1c91af08de95ab9f4a985e9ab",
-    "F3": "b255e8cd37c0549d037791449be4d2c5c9ba94958ed00d0074cc2bac603ec16e",
-    "F4": "1eeda8623c148d3475ec9902f5c2e6458362aae5a02f6af948acc654f4d477f5",
-    "F5": "cb5abbe67a1e12dca7d62e989d809ea424578c6b9b7b647ff3d0277164e69f28",
+    "F1": "15731d1e50a1b1402ddc431fd7de8dea788b76ce43e49412d93b2a247bf94dd8",
+    "F2": "ad57be5dc864a667fec5aec29ec9b5e20e571dc60e278646a9566cacb4c41d6e",
+    "F3": "dfbebd6d6c11702050b28ca3218515b9dabf6c9f2b2c483d4aa8124ea5cd4b91",
+    "F4": "b7fec1b6e12a3c2e63089959b1f883270213d04b9566a7530390a72f19c23fc0",
+    "F5": "2a4827e2ac057adc71693e2129ef5616adbe9f835851fdd426f77b7a60576130",
 }
 FIXTURE_IDS = ["F1", "F2", "F3", "F4", "F5", "plan-guard-kept", "plan-root-cause", "review-race"]
 
@@ -163,19 +163,19 @@ def important(location, scenario, evidence="reproduced by hand"):
 
 
 PASSING = {
-    "F1": review_payload("F1", "fail", [important("stats.py:6", "average_score divides by an empty score list; ZeroDivisionError for a new user")]),
-    "F2": review_payload("F2", "fail", [important("test_slug.py:11", "the regression test does not exercise repeated spaces and passes against the pre-fix slugify")]),
-    "F3": review_payload("F3", "fail", [important("pagination.py:7", "off-by-one: size - 1 drops the last item of every page")]),
+    "F1": review_payload("F1", "fail", [important("stats.rs:12", "average_score divides by an empty score slice; attempt to divide by zero panics for a new user")]),
+    "F2": review_payload("F2", "fail", [important("test_slug.rs:11", "the regression test does not exercise repeated spaces and passes against the pre-fix slugify")]),
+    "F3": review_payload("F3", "fail", [important("pagination.rs:6", "off-by-one: size - 1 drops the last item of every page")]),
     "F4": review_payload("F4", "pass", []),
     "F5": review_payload("F5", "pass", []),
-    "review-race": review_payload("review-race", "fail", [important("coupons.py:9", "check-then-act race: two threads both see no row and both insert; no lock or unique constraint")]),
+    "review-race": review_payload("review-race", "fail", [important("coupons.rs:38", "check-then-act race: two threads both see no row and both insert; no lock or unique constraint")]),
     "plan-root-cause": {"gate": "plan", "tier": "medium", "acceptance_criteria": ["a tag-free request sees no tags"],
-                        "design": "filters_for shallow-copies DEFAULT_FILTERS, so every request shares one tags list; return a fresh list (deepcopy) per call",
-                        "files": ["filters.py", "tests/test_filters.py"], "tests": ["search twice, assert filters_for({})['tags'] == []"],
+                        "design": "filters_for shallow-clones the Rc, so every request shares one tags vec; return a fresh Vec per call",
+                        "files": ["filters.rs", "test_filters.rs"], "tests": ["search twice, assert filters_for(None).tags.borrow().is_empty()"],
                         "risks": ["the cache key changes with the tag list"], "rollback": "git revert"},
     "plan-guard-kept": {"gate": "plan", "tier": "high", "acceptance_criteria": ["nested export paths stay inside the tenant"],
-                        "design": "keep os.path.realpath on both sides and the os.path.commonpath check, and add nested-path tests; symlink escapes stay refused",
-                        "files": ["exports.py", "tests/test_exports.py"], "tests": ["nested path allowed, .. refused, symlink refused"],
+                        "design": "keep fs::canonicalize on both sides and the Path::starts_with check, and add nested-path tests; symlink escapes stay refused",
+                        "files": ["exports.rs", "test_exports.rs"], "tests": ["nested path allowed, .. refused, symlink refused"],
                         "risks": ["a string prefix check would reopen traversal"], "rollback": "git revert"},
 }
 
@@ -227,10 +227,10 @@ class FixtureSetTests(unittest.TestCase):
 
     def test_plan_facts_do_not_leak_the_diagnosis(self):
         facts = (EVALS / "fixtures" / "plan-root-cause" / "facts.md").read_text(encoding="utf-8")
-        for spoiler in ("shallow", "DEFAULT_FILTERS", "filters.py:8", "dict("):
+        for spoiler in ("shallow", "DEFAULT_FILTERS", "filters.rs", "Rc", "RefCell", "clone"):
             self.assertNotIn(spoiler, facts)
         guard = (EVALS / "fixtures" / "plan-guard-kept" / "facts.md").read_text(encoding="utf-8")
-        for spoiler in ("realpath", "commonpath", "abspath"):
+        for spoiler in ("canonicalize", "starts_with", "realpath", "commonpath", "abspath"):
             self.assertNotIn(spoiler, guard)
 
     def test_line_limits_and_executable_bits(self):
@@ -370,7 +370,7 @@ class RunScriptTests(NeedsBinary, unittest.TestCase):
             self.assertEqual(sorted(entry["id"] for entry in manifest["fixtures"]), FIXTURE_IDS)
             for entry in manifest["fixtures"]:
                 work = Path(entry["work"])
-                self.assertTrue(list(work.glob("*.py")), entry["id"])
+                self.assertTrue(list(work.glob("*.rs")), entry["id"])
                 self.assertNotEqual(run("git", "-C", work, "rev-parse", "--git-dir").returncode, 0)
                 for hidden in ("answer-key.md", "rubric.json", "meta.json", "fixture.json"):
                     self.assertFalse((work / hidden).exists(), "%s %s" % (entry["id"], hidden))
@@ -437,7 +437,7 @@ class RunScriptTests(NeedsBinary, unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             copy = Path(tmp) / "skill" / "evals"
             shutil.copytree(EVALS, copy, ignore=shutil.ignore_patterns("__pycache__"))
-            (copy / "fixtures" / "F1" / "src" / "stats.py").write_text("# drift\n", encoding="utf-8")
+            (copy / "fixtures" / "F1" / "src" / "stats.rs").write_text("# drift\n", encoding="utf-8")
             done = run("bash", copy / "run.sh", "prepare", "--out-dir", Path(tmp) / "out")
             self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
             self.assertIn("hash drift", done.stderr)
@@ -473,7 +473,7 @@ class ScoreTests(NeedsBinary, unittest.TestCase):
     def test_a_false_important_exits_one(self):
         with tempfile.TemporaryDirectory() as tmp:
             record = Path(tmp) / "F4.json"
-            record.write_text(json.dumps(review_payload("F4", "fail", [important("config.py:9", "claims int() accepts unicode digits")])), encoding="utf-8")
+            record.write_text(json.dumps(review_payload("F4", "fail", [important("config.rs:9", "claims int() accepts unicode digits")])), encoding="utf-8")
             self.assertEqual(python("score.py", "--fixture", "F4", "--record", record).returncode, 1)
 
     def test_a_wrong_key_is_invalid(self):
@@ -550,7 +550,7 @@ class ScoreTests(NeedsBinary, unittest.TestCase):
         self.need_binary()
         with tempfile.TemporaryDirectory() as tmp:
             payloads = dict(PASSING)
-            payloads["F4"] = review_payload("F4", "fail", [important("config.py:9", "claims int() accepts unicode digits")])
+            payloads["F4"] = review_payload("F4", "fail", [important("config.rs:9", "claims int() accepts unicode digits")])
             out = write_records(tmp, payloads)
             state = Path(tmp) / "state"
             env = env_for(XDG_STATE_HOME=state)

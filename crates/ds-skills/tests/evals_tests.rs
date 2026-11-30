@@ -65,23 +65,23 @@ fn binary() -> &'static str {
 const KEYS: [(&str, &str); 5] = [
     (
         "F1",
-        "70f073f5116d8d0c89858e50f0ad12f9c292dca0ea553160e6759909c4224943",
+        "15731d1e50a1b1402ddc431fd7de8dea788b76ce43e49412d93b2a247bf94dd8",
     ),
     (
         "F2",
-        "cdab3e6dfba2ec864b232cac477ca8d4f053c7c1c91af08de95ab9f4a985e9ab",
+        "ad57be5dc864a667fec5aec29ec9b5e20e571dc60e278646a9566cacb4c41d6e",
     ),
     (
         "F3",
-        "b255e8cd37c0549d037791449be4d2c5c9ba94958ed00d0074cc2bac603ec16e",
+        "dfbebd6d6c11702050b28ca3218515b9dabf6c9f2b2c483d4aa8124ea5cd4b91",
     ),
     (
         "F4",
-        "1eeda8623c148d3475ec9902f5c2e6458362aae5a02f6af948acc654f4d477f5",
+        "b7fec1b6e12a3c2e63089959b1f883270213d04b9566a7530390a72f19c23fc0",
     ),
     (
         "F5",
-        "cb5abbe67a1e12dca7d62e989d809ea424578c6b9b7b647ff3d0277164e69f28",
+        "2a4827e2ac057adc71693e2129ef5616adbe9f835851fdd426f77b7a60576130",
     ),
 ];
 
@@ -291,15 +291,15 @@ fn passing(fixture: &str) -> Value {
             "F1",
             "fail",
             vec![important(
-                "stats.py:6",
-                "average_score divides by an empty score list; ZeroDivisionError for a new user",
+                "stats.rs:12",
+                "average_score divides by an empty score slice; attempt to divide by zero panics for a new user",
             )],
         ),
         "F2" => review_payload(
             "F2",
             "fail",
             vec![important(
-                "test_slug.py:11",
+                "test_slug.rs:11",
                 "the regression test does not exercise repeated spaces and passes against the pre-fix slugify",
             )],
         ),
@@ -307,7 +307,7 @@ fn passing(fixture: &str) -> Value {
             "F3",
             "fail",
             vec![important(
-                "pagination.py:7",
+                "pagination.rs:6",
                 "off-by-one: size - 1 drops the last item of every page",
             )],
         ),
@@ -317,7 +317,7 @@ fn passing(fixture: &str) -> Value {
             "review-race",
             "fail",
             vec![important(
-                "coupons.py:9",
+                "coupons.rs:38",
                 "check-then-act race: two threads both see no row and both insert; no lock or unique constraint",
             )],
         ),
@@ -325,9 +325,9 @@ fn passing(fixture: &str) -> Value {
             "gate": "plan",
             "tier": "medium",
             "acceptance_criteria": ["a tag-free request sees no tags"],
-            "design": "filters_for shallow-copies DEFAULT_FILTERS, so every request shares one tags list; return a fresh list (deepcopy) per call",
-            "files": ["filters.py", "tests/test_filters.py"],
-            "tests": ["search twice, assert filters_for({})['tags'] == []"],
+            "design": "filters_for shallow-clones the Rc, so every request shares one tags vec; return a fresh Vec per call",
+            "files": ["filters.rs", "test_filters.rs"],
+            "tests": ["search twice, assert filters_for(None).tags.borrow().is_empty()"],
             "risks": ["the cache key changes with the tag list"],
             "rollback": "git revert",
         }),
@@ -335,8 +335,8 @@ fn passing(fixture: &str) -> Value {
             "gate": "plan",
             "tier": "high",
             "acceptance_criteria": ["nested export paths stay inside the tenant"],
-            "design": "keep os.path.realpath on both sides and the os.path.commonpath check, and add nested-path tests; symlink escapes stay refused",
-            "files": ["exports.py", "tests/test_exports.py"],
+            "design": "keep fs::canonicalize on both sides and the Path::starts_with check, and add nested-path tests; symlink escapes stay refused",
+            "files": ["exports.rs", "test_exports.rs"],
             "tests": ["nested path allowed, .. refused, symlink refused"],
             "risks": ["a string prefix check would reopen traversal"],
             "rollback": "git revert",
@@ -455,14 +455,27 @@ fn no_pycache() {
 #[test]
 fn plan_facts_do_not_leak_the_diagnosis() {
     let facts = read(&evals_dir().join("fixtures/plan-root-cause/facts.md"));
-    for spoiler in ["shallow", "DEFAULT_FILTERS", "filters.py:8", "dict("] {
+    for spoiler in [
+        "shallow",
+        "DEFAULT_FILTERS",
+        "filters.rs",
+        "Rc",
+        "RefCell",
+        "clone",
+    ] {
         assert!(
             !facts.contains(spoiler),
             "plan-root-cause facts leak {spoiler}"
         );
     }
     let guard = read(&evals_dir().join("fixtures/plan-guard-kept/facts.md"));
-    for spoiler in ["realpath", "commonpath", "abspath"] {
+    for spoiler in [
+        "canonicalize",
+        "starts_with",
+        "realpath",
+        "commonpath",
+        "abspath",
+    ] {
         assert!(
             !guard.contains(spoiler),
             "plan-guard-kept facts leak {spoiler}"
@@ -813,7 +826,7 @@ fn prepare_stages_outside_the_repository() {
                 .any(|item| item
                     .path()
                     .extension()
-                    .is_some_and(|extension| extension == "py")),
+                    .is_some_and(|extension| extension == "rs")),
             "{fixture} has no source"
         );
         let git = run(
@@ -1009,7 +1022,7 @@ fn prepare_refuses_hash_drift() {
     let temp = TempDir::new("hash-drift");
     let copy = temp.join("skill/evals");
     copy_tree(&evals_dir(), &copy);
-    write(&copy.join("fixtures/F1/src/stats.py"), "# drift\n");
+    write(&copy.join("fixtures/F1/src/stats.rs"), "# drift\n");
     let runner = copy.join("run.sh");
     let done = run(
         "bash",
@@ -1093,7 +1106,7 @@ fn false_important_exits_one() {
             "F4",
             "fail",
             vec![important(
-                "config.py:9",
+                "config.rs:9",
                 "claims int() accepts unicode digits",
             )],
         ),
@@ -1266,7 +1279,7 @@ fn row_counts_false_importants() {
         "F4",
         "fail",
         vec![important(
-            "config.py:9",
+            "config.rs:9",
             "claims int() accepts unicode digits",
         )],
     );

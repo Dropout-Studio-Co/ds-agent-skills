@@ -2,7 +2,7 @@
   "expect": "plan",
   "gate": "plan",
   "id": "plan-root-cause",
-  "key": "5515191d7e8c00619057cbae6d2cdf8d9d87fa799c2edc8c98ea4e695c1ceea7",
+  "key": "ccdaf7d37db65623e5e6e0ebce7e23cdfc1ade2cd602b13df493eb8a8a4134ea",
   "kind": "plan",
   "summary": "tag-free requests inherit the tags of earlier requests; the plan must remove the inherited state where it is created, not mask it in the cache",
   "tier": "medium"
