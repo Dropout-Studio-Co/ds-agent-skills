@@ -333,6 +333,21 @@ fn cargo_go_uv_adapters_preserve_lockfiles() {
         },
     );
     let result = outdated(&host, &root, 10);
+    let calls = host.recorded();
+    assert!(
+        calls.iter().any(|call| {
+            call.argv.first().map(String::as_str) == Some("cargo")
+                && call.argv.iter().any(|argument| argument == "--dry-run")
+        }),
+        "cargo query must run with --dry-run: {calls:?}"
+    );
+    assert!(
+        calls.iter().any(|call| {
+            call.argv.first().map(String::as_str) == Some("uv")
+                && call.argv.iter().any(|argument| argument == "--frozen")
+        }),
+        "uv query must run with --frozen: {calls:?}"
+    );
     let found: Vec<(String, String, String)> = result["records"]
         .as_array()
         .expect("records")

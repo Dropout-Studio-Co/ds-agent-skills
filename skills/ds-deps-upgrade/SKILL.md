@@ -5,7 +5,7 @@ license: MIT
 compatibility: Needs git and the ds-skills binary (cargo install --locked --path crates/ds-skills, run from the ds-agent-skills checkout). JS/TS (npm, pnpm, yarn, bun) fully supported; Cargo, Go and uv adapters; mobile, desktop, TV and other ecosystems advisory guidance. Network needed for registry, official documentation/migration research and delivery.
 disable-model-invocation: true
 argument-hint: "[upgrade|plan|verify|resume|rollback|status] [scope...]"
-allowed-tools: Bash(ds-skills:*) Bash(git:*) Bash(npm:*) Bash(npx:*) Bash(pnpm:*) Bash(pnpx:*) Bash(yarn:*) Bash(bun:*) Bash(bunx:*) Bash(corepack:*) Bash(node:*) Bash(cargo:*) Bash(rustc:*) Bash(go:*) Bash(govulncheck:*) Bash(uv:*) Bash(uvx:*) Bash(make:*) Bash(just:*) Bash(gh-axi:*) Bash(gh:*) Bash(trail:*) Bash(ln -s:*) Bash(cd:*) Bash(ls:*) Bash(cat:*) Bash(head:*) Bash(tail:*) Bash(grep:*) Bash(rg:*) Bash(find:*) Bash(wc:*) Bash(diff:*) Bash(sort:*) Bash(jq:*) Bash(mkdir:*) Bash(cp:*) Bash(shasum:*) Bash(sha256sum:*) Bash(echo:*) Bash(printf:*) Bash(test:*) Bash(pwd:*) Bash(date:*) Bash(command -v:*) Bash(which:*) Read(~/.agents/skills/ds-deps-upgrade/**) Read(~/.claude/skills/ds-deps-upgrade/**) Read(~/.local/state/ds-deps-upgrade/**) Edit(~/.local/state/ds-deps-upgrade/**) Write(~/.local/state/ds-deps-upgrade/**) Glob Grep
+allowed-tools: Bash(ds-skills depup:*) Bash(ds-skills --contract) Bash(git:*) Bash(npm:*) Bash(npx:*) Bash(pnpm:*) Bash(pnpx:*) Bash(yarn:*) Bash(bun:*) Bash(bunx:*) Bash(corepack:*) Bash(node:*) Bash(cargo:*) Bash(rustc:*) Bash(go:*) Bash(govulncheck:*) Bash(uv:*) Bash(uvx:*) Bash(make:*) Bash(just:*) Bash(gh-axi:*) Bash(gh:*) Bash(trail:*) Bash(ln -s:*) Bash(cd:*) Bash(ls:*) Bash(cat:*) Bash(head:*) Bash(tail:*) Bash(grep:*) Bash(rg:*) Bash(find:*) Bash(wc:*) Bash(diff:*) Bash(sort:*) Bash(jq:*) Bash(mkdir:*) Bash(cp:*) Bash(shasum:*) Bash(sha256sum:*) Bash(echo:*) Bash(printf:*) Bash(test:*) Bash(pwd:*) Bash(date:*) Bash(command -v:*) Bash(which:*) Read(~/.agents/skills/ds-deps-upgrade/**) Read(~/.claude/skills/ds-deps-upgrade/**) Read(~/.local/state/ds-deps-upgrade/**) Edit(~/.local/state/ds-deps-upgrade/**) Write(~/.local/state/ds-deps-upgrade/**) Glob Grep
 metadata:
   version: "2.3.0"
   owner: "~/.agents/skills/ds-deps-upgrade"
@@ -23,9 +23,11 @@ retried as separate allowed calls, never abandoned.
 
 Paths below are relative to this skill's directory (the folder holding this file). Run the
 helper as `ds-skills depup <command> ...`; every command prints JSON. Before the first command,
-run `ds-skills --contract` and confirm it prints 1 or higher; if the binary is missing, stop and
-tell the user to install it with `cargo install --locked --path crates/ds-skills`, run from the
-ds-agent-skills checkout (not from this skill's directory). The current contract is 2.
+check the binary twice: run `ds-skills --contract` and confirm it prints 1 or higher, then run
+`ds-skills depup --help` and confirm it exits 0. If either check fails (binary missing, or an older
+binary without the `depup` subcommand), stop and tell the user to install or reinstall it with
+`cargo install --locked --path crates/ds-skills`, run from the ds-agent-skills checkout (not from
+this skill's directory). The current contract is 2.
 `scripts/depup.py` stays as the unmodified stdlib Python 3.9+ reference implementation and
 fallback (executable, 0755). Keep every
 scratch file (registry probes, findings JSON, logs) inside the run directory printed by

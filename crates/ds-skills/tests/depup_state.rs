@@ -36,6 +36,9 @@ fn state_root_resolution_from_the_cli() {
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("json");
     assert_eq!(value["state_root"], serde_json::json!("/x/y"));
 
+    if cfg!(windows) {
+        return;
+    }
     let output = Command::new(binary())
         .args(["depup", "preflight", "--repo"])
         .arg(&repo)
@@ -43,6 +46,7 @@ fn state_root_resolution_from_the_cli() {
         .env("XDG_STATE_HOME", "/xdg")
         .output()
         .expect("run preflight");
+    assert!(output.status.success());
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("json");
     assert_eq!(
         value["state_root"],
