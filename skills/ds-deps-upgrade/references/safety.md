@@ -25,7 +25,7 @@ project (and that you understand) may be run, inside the owned worktree.
   `risks`; don't decide legal questions.
 
 ## Read-only queries in an untrusted repo
-`depup.py outdated` runs native package-manager queries with dependency scripts disabled,
+`ds-skills depup outdated` runs native package-manager queries with dependency scripts disabled,
 package-manager version self-download disabled (`npm_config_manage_package_manager_versions=false`
 and the `pnpm_config_*` equivalents), Corepack networking off (`COREPACK_ENABLE_NETWORK=0`, so it
 cannot fetch a package manager at all), `GOFLAGS=-mod=readonly` and `GOTOOLCHAIN=local`, and

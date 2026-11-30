@@ -30,11 +30,11 @@ override effort, probe providers or invoke an external model CLI.
   until every result is recorded, and never run duplicate-lens committees or concurrent prepares of
   the same `(kind, subject)`.
 
-## Dependency-upgrade commands (`scripts/depup.py`)
+## Dependency-upgrade commands (`ds-skills depup`)
 
 ### Reviews
 
-1. **Prepare:** `depup.py review prepare <run_ref> --kind <critical|independent|security> [--subject S] [--required] [--context F] [--rerun]`
+1. **Prepare:** `ds-skills depup review prepare <run_ref> --kind <critical|independent|security> [--subject S] [--required] [--context F] [--rerun]`
    - Writes `code.diff` (all non-lockfile changes), `lockfile.diff` (complete), `diffstat.txt`,
      optional redacted `context.*`, `prompt.md` and `entry.json` (`status: "pending"`) under
      `<run_dir>/reviews/<kind>-<subject>-<candidate12>/`.
@@ -42,7 +42,7 @@ override effort, probe providers or invoke an external model CLI.
      returns it with `reused: true`.
 2. **Execute:** Run `prompt.md` in a fresh, read-only context on the current session's
    configuration (see the model rule above). Save the full answer to the printed `output_path`.
-3. **Record:** `depup.py review record <run_ref> --review-id <id> --output <file> --reviewer "<fresh-context-id>"`
+3. **Record:** `ds-skills depup review record <run_ref> --review-id <id> --output <file> --reviewer "<fresh-context-id>"`
    - Verifies the worktree candidate commit did not change since `prepare` (a changed tree discards
      the result and marks the review `unavailable` with `tree_changed: true`).
    - Parses the final `DEPUP_REVIEW_RESULT_BEGIN … END` JSON block (`verdict: "pass"|"fail"`,
@@ -50,27 +50,27 @@ override effort, probe providers or invoke an external model CLI.
    - Writes `review.md` and candidate-bound `receipt.json` (SHA-256 of `review.md`, `kind:
      "<kind>-review"`, distinct reviewer identity per review ID so `independent` and `security`
      reviews remain distinct fresh sessions).
-4. **Unavailable:** `depup.py review unavailable <run_ref> --review-id <id> --reason "<why>"`
+4. **Unavailable:** `ds-skills depup review unavailable <run_ref> --review-id <id> --reason "<why>"`
    - Marks a pending review `unavailable`. Pending or unavailable `required` entries stay on disk
-     and downgrade `PASS` to `PARTIAL` in `depup.py report`.
+     and downgrade `PASS` to `PARTIAL` in `ds-skills depup report`.
 
 ### Architecture and planning
 
-1. **Prepare:** `depup.py planning prepare <run_ref> --context <file> [--kind plan|architecture] [--subject S] [--rerun]`
+1. **Prepare:** `ds-skills depup planning prepare <run_ref> --context <file> [--kind plan|architecture] [--subject S] [--rerun]`
    - Kinds: `plan` (default; whole upgrade) and `architecture` (`--subject` required; one
      high-risk item). Used in both `plan` and `upgrade` mode.
    - Read target: the owned worktree once it exists, else the repository (`plan` mode, read-only).
    - Reuse key: `(kind, subject, target, tree_fingerprint, context_sha256)`.
 2. **Execute:** Run `prompt.md` in a fresh, read-only context on the current session's
    configuration (see the model rule above).
-3. **Record:** `depup.py planning record <run_ref> --plan-id <id> --output <file> --planner "<fresh-context-id>"`
+3. **Record:** `ds-skills depup planning record <run_ref> --plan-id <id> --output <file> --planner "<fresh-context-id>"`
    - Verifies `tree_fingerprint(target)` did not change during planning (a mutation discards the
      result, sets `tree_changed: true` and makes `report` flag the user checkout as changed).
    - Parses `DEPUP_PLAN_RESULT_BEGIN … END` JSON (`summary`, non-empty `decisions`, `steps`
      non-empty for `plan`, `risks`, `holds`, `open_questions`).
    - Writes `plan.md`, `plan.json`, `receipt.json` and `entry.json`. `report` copies every plan
      entry from disk into `planning`; planner output is advisory data validated by the main session.
-4. **Unavailable:** `depup.py planning unavailable <run_ref> --plan-id <id> --reason "<why>"`
+4. **Unavailable:** `ds-skills depup planning unavailable <run_ref> --plan-id <id> --reason "<why>"`
 
 ## Sibling skills (`ds-skills review-task`)
 

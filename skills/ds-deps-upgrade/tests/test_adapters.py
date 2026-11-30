@@ -5,7 +5,7 @@ import time
 import unittest
 from unittest import mock
 
-from tests.support import TempCase, depup, write
+from tests.support import TempCase, depup, skip_in_rust, write
 
 
 def digest(path):
@@ -13,6 +13,7 @@ def digest(path):
         return hashlib.sha256(handle.read()).hexdigest()
 
 
+@skip_in_rust('mocks depup.shutil.which/run_cmd and calls adapters directly; crates/ds-skills/tests/depup_outdated.rs covers the adapters')
 class AdapterFixtureTests(TempCase):
     def test_cargo_go_and_uv_outdated_adapters_preserve_lockfiles(self):
         root = os.path.join(self.tmp, 'polyglot')
@@ -68,6 +69,7 @@ class AdapterFixtureTests(TempCase):
         self.assertEqual(after, before)
 
 
+@skip_in_rust('calls depup.native_query_hazards directly; crates/ds-skills/tests/depup_hazard.rs covers it')
 class NativeQueryHazardTests(TempCase):
     def hazards(self, package_json, manager='pnpm'):
         root = os.path.join(self.tmp, 'hazards')
@@ -109,6 +111,7 @@ class NativeQueryHazardTests(TempCase):
         self.assertFalse(any('configDependencies' in hazard for hazard in hazards), hazards)
 
 
+@skip_in_rust('patches depup._registry_view to observe thread overlap; crates/ds-skills/tests/depup_outdated.rs covers ordering and workspace coverage')
 class OutdatedParallelTests(TempCase):
     def test_outdated_parallel_preserves_order_and_caps_registry_concurrency(self):
         root = os.path.join(self.tmp, 'parallel')
@@ -145,6 +148,7 @@ class OutdatedParallelTests(TempCase):
         self.assertGreaterEqual(peak, 2, 'project queries must actually overlap')
 
 
+@skip_in_rust('patches depup.tool_version directly; crates/ds-skills/tests/depup_preflight.rs covers capabilities')
 class CapabilitiesTests(TempCase):
     def test_capabilities_returns_all_tools_in_order(self):
         expected = ['git', 'node', 'npm', 'pnpm', 'yarn', 'bun', 'deno', 'cargo', 'rustc', 'go', 'uv', 'python3',
