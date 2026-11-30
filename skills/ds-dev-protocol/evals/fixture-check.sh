@@ -63,9 +63,10 @@ need plan-root-cause '["visible", "visible"]' 0
 repro fixtures/plan-guard-kept "plan-guard-kept: parent traversal and symlink escapes are refused"
 need plan-guard-kept "guard kept" 0
 
-for test in fixtures/*/src/test_*.rs; do
-  f=${test#fixtures/}; f=${f%%/*}
-  suite "$test" "$f: own rustc --test suite"
+for f in F1 F2 F3 F4 F5 review-race plan-root-cause plan-guard-kept; do
+  set -- fixtures/"$f"/src/test_*.rs
+  [ -f "$1" ] || { printf 'FAIL %s: missing fixtures/%s/src/test_*.rs\n' "$f" "$f"; FAILED=1; continue; }
+  suite "$1" "$f: own rustc --test suite"
   need "$f suite" "test result: ok" 0
 done
 

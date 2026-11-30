@@ -20,8 +20,9 @@ inside it.
 
 ```text
 evals/fixtures/<id>/fixture.json  request, tier, criteria, expected outcome
-evals/fixtures/<id>/pre/ src/     before and after trees (review and plan fixtures)
-evals/fixtures/<id>/fixture.diff  generated from pre/ and src/
+evals/fixtures/<id>/pre/ src/     before/after trees: F1, F2 and F5 carry a pre-fix tree
+evals/fixtures/<id>/src/ facts.md code under change plus plan brief facts (plan fixtures)
+evals/fixtures/<id>/fixture.diff  generated from src/, and from pre/ where present
 evals/fixtures/<id>/packet-review.md | facts.md + packet-plan.md
 evals/fixtures/<id>/meta.json     generated key, kind, tier, expectation
 evals/fixtures/<id>/repro.rs      present for the three new fixtures: proves the defect
@@ -77,8 +78,9 @@ findings raised on a clean fixture.
 
 ## Validity and rerun
 
-- `fixture-check.sh` prints every command with its output and exits nonzero if a proof or a suite
-  fails; it also proves that no compiled binary or temp artifact is left in the repository.
+- `fixture-check.sh` prints each proof and suite with its output and exits nonzero if one fails; it
+  compiles into a temp directory removed on exit, so it leaves no binary or temp artifact in the
+  repository.
 - Any edit to a fixture source needs `build_fixtures.py` (no flag) to regenerate the diff, packet,
   `meta.json`, `keys.txt` and `inputs.sha256`; `--check` then proves the tree is consistent.
 - Rescore after any change to `review-gate-brief.md`, `plan-gate-brief.md`, `plan-schema.json` or

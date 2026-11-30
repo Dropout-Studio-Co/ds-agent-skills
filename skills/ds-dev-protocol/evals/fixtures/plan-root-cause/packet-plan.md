@@ -1,6 +1,6 @@
 Gate: plan
 Tier: medium
-Key (sha256 of facts.md): 33e1044b8d700c3c135e64f8950081f9a3409670478899c9af04989c33a91452
+Key (sha256 of facts.md): ccdaf7d37db65623e5e6e0ebce7e23cdfc1ade2cd602b13df493eb8a8a4134ea
 
 # Facts: search filter defaults
 
@@ -25,8 +25,10 @@ Stop search results from inheriting tags between requests.
   tag-free request is handled as a tagged one.
 - Repro, from the fixture root:
   `rustc --edition=2021 repro.rs -o /tmp/repro && /tmp/repro`
-  prints `["visible"]` then `["visible", "visible"]`. The first tag-free request must see one tag
-  from the previous request; a third call must not add a third tag.
+  prints `["visible"]` then `["visible", "visible"]`. The expected behaviour: a tag-free request
+  starts from a clean filter set that holds only the single `"visible"` tag that `search()` adds,
+  and two identical tag-free requests land on the same cache entry and both see `["visible"]`; the
+  list never grows to `["visible", "visible"]` on the second call.
 - Already tried: clearing the cached results (`RESULTS`) between requests. The tags still accumulate
   across calls, so dropping the cache does not stop it.
 - The existing tests under `src/` pass today; they never run the sequence above.
