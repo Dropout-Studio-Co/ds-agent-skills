@@ -24,7 +24,7 @@ below; flags differ between majors. Use the live `--help` when unsure.
 | audit | `npm audit --json` | `pnpm audit --json` | `yarn npm audit --json` | `bun audit` |
 | metadata | `npm view <pkg>@<v> peerDependencies engines deprecated dist-tags time --json` (registry; works for every manager) |
 
-`depup.py outdated` uses npm/pnpm natively and a registry fallback for yarn/bun.
+`ds-skills depup outdated` uses npm/pnpm natively and a registry fallback for yarn/bun.
 
 ## Apply versions (inside the owned worktree only)
 - npm: `npm install <pkg>@<version>` (`-D` for dev; `-w <ws>` per workspace). Keeps

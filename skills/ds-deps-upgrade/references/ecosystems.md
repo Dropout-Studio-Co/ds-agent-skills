@@ -1,6 +1,6 @@
 # Other ecosystems
 
-Support levels used by `depup.py inventory`:
+Support levels used by `ds-skills depup inventory`:
 - **full**: inventory, automated outdated query, documented apply/verify path, covered by
   the skill's fixture tests (JS/TS).
 - **adapter**: inventory + automated read-only outdated query + documented commands;

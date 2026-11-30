@@ -11,8 +11,8 @@ under its 5 MB limit; the Python helpers remain the fallback implementation.
 ## Commands
 
 ```sh
-python3 -m unittest discover -s skills/ds-deps-upgrade/tests -t skills/ds-deps-upgrade  # ds-deps-upgrade + review_task tests
-DS_IMPL=rust DS_SKILLS_BIN=crates/ds-skills/target/debug/ds-skills python3 -m unittest discover -s skills/ds-deps-upgrade/tests -t skills/ds-deps-upgrade  # the same suite against ds-skills review-task
+python3 -m unittest discover -s skills/ds-deps-upgrade/tests -t skills/ds-deps-upgrade  # ds-deps-upgrade + review_task tests (in-process Python)
+DS_IMPL=rust DS_SKILLS_BIN=crates/ds-skills/target/debug/ds-skills python3 -m unittest discover -s skills/ds-deps-upgrade/tests -t skills/ds-deps-upgrade  # same suite through ds-skills depup and review-task
 python3 -m unittest discover -s skills/ds-agent-docs/tests -t skills/ds-agent-docs  # collector + checker tests
 cargo test --manifest-path crates/ds-agent-docs/Cargo.toml  # Rust CLI tests
 cargo clippy --manifest-path crates/ds-agent-docs/Cargo.toml --all-targets -- -D warnings  # Rust lint gate
@@ -102,9 +102,10 @@ skills/ds-storage-audit/           SKILL.md, references/ (os-locations.md, safet
 crates/ds-agent-docs/             Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, audit/, collect/,
                           git.rs, redact.rs, repo.rs)
 crates/ds-skills/                Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, pyjson.rs, pytext.rs,
-                          routing.rs, task_protocol.rs, review_task.rs, depup.rs, gate.rs, implement.rs,
-                          premerge.rs, evals.rs), tests/ (pyjson_tests.rs, routing_diff.rs,
-                          protocol_diff.rs, task_protocol_tests.rs, review_task_tests.rs, fixtures/)
+                          routing.rs, task_protocol.rs, review_task.rs, depup.rs, depup/, gate.rs,
+                          implement.rs, premerge.rs, evals.rs), tests/ (pyjson_tests.rs, routing_diff.rs,
+                          protocol_diff.rs, task_protocol_tests.rs, review_task_tests.rs, fixtures/,
+                          depup_support/, depup_*.rs)
 ```
 
 `.githooks/pre-commit` (executable 0755) builds `crates/ds-skills` and keeps `routing.json`, its derived

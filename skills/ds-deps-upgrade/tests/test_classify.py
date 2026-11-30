@@ -3,7 +3,7 @@ import os
 import unittest
 from unittest import mock
 
-from tests.support import TempCase, depup, write
+from tests.support import TempCase, depup, skip_in_rust, write
 
 
 def c(current, latest, **extra):
@@ -12,6 +12,7 @@ def c(current, latest, **extra):
     return depup.classify_record(record)
 
 
+@skip_in_rust('calls depup.classify_record/classify directly; crates/ds-skills/tests/depup_classify.rs covers it')
 class ClassifyTests(unittest.TestCase):
     def test_semver_bumps(self):
         self.assertEqual((c('1.2.3', '1.2.4')['bump'], c('1.2.3', '1.2.4')['risk']), ('patch', 'low'))
@@ -63,6 +64,7 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(result['counts']['major'], 4)
 
 
+@skip_in_rust('mocks depup.run_cmd/_registry_view/shutil.which; crates/ds-skills/tests/depup_outdated.rs and depup_hazard.rs cover it')
 class OutdatedParsingTests(TempCase):
     def test_npm_outdated_exit_one_is_parsed(self):
         payload = {'left-pad': {'current': '1.0.0', 'wanted': '1.3.0', 'latest': '1.3.0',
@@ -415,6 +417,7 @@ class OutdatedParsingTests(TempCase):
         hazards = depup.native_query_hazards(child, root, 'pnpm', {})
         self.assertTrue(any('.corepack.env' in hazard for hazard in hazards), hazards)
 
+class ClassifyCliTests(TempCase):
     def test_classify_cli_reads_file(self):
         path = os.path.join(self.tmp, 'records.json')
         write(path, {'records': [{'name': 'a', 'current': '1.0.0', 'latest': '2.0.0'}]})

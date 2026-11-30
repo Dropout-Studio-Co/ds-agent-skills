@@ -35,6 +35,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The `depup` differential tests compare against CPython 3.15's `tomllib`
+      # (TOML 1.1) and `argparse`, so they need the 3.15 interpreter, not the
+      # runner's default.
+      - name: Set up Python 3.15
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.15'
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -59,6 +67,15 @@ jobs:
 
       - name: cargo test
         run: cargo test --manifest-path "$MANIFEST_PATH" --locked
+
+      - name: ds-deps-upgrade tests (default mode)
+        run: python3 -I -B -m unittest discover -s skills/ds-deps-upgrade/tests -t skills/ds-deps-upgrade
+
+      - name: ds-deps-upgrade tests (DS_IMPL=rust)
+        run: python3 -I -B -m unittest discover -s skills/ds-deps-upgrade/tests -t skills/ds-deps-upgrade
+        env:
+          DS_IMPL: rust
+          DS_SKILLS_BIN: crates/ds-skills/target/debug/ds-skills
 
       # The behaviour eval suite builds ds-skills from this checkout and drives
       # run.sh with it. Both modes run: the Python helpers and their ports.

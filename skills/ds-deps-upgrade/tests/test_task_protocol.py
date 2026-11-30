@@ -10,7 +10,7 @@ import os
 import re
 import unittest
 
-from tests.support import TempCase, depup, git_init, load, sh, write
+from tests.support import TempCase, depup, git_init, load, sh, skip_in_rust, write
 
 tp = load('task_protocol_under_test', 'scripts/task_protocol.py')
 
@@ -243,6 +243,8 @@ class ReviewIntegrationTests(DepupTaskCase):
         _, rep = self.cli('report', ref, '--input', path)
         self.assertEqual(rep['status'], 'PARTIAL')
 
+    @skip_in_rust('calls depup.main directly and asserts SystemExit(2); '
+                  'crates/ds-skills/tests/depup_diff.rs (argparse_usage_errors_match) covers it')
     def test_old_router_subcommands_are_gone(self):
         start, _ = self.upgrade_run()
         for argv in (

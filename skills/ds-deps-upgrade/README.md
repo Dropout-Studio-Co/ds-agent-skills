@@ -31,7 +31,8 @@ test commands the pipeline needs via `allowed-tools`, so `dontAsk` sessions do n
 SKILL.md                entry workflow (progressive disclosure)
 references/             workflow, safety, javascript, ecosystems, parallelism,
                         verification, report-schema, fresh-context-tasks
-scripts/depup.py        deterministic helper (stdlib, Python 3.9+), JSON output
+scripts/depup.py        unmodified stdlib Python 3.9+ reference/fallback (0755);
+                        the primary command is `ds-skills depup` (crates/ds-skills)
 scripts/task_protocol.py shared low-level protocol: refusals, atomic writes, redaction,
                         repository/Git state, diff bundles, provider-neutral prompts and
                         strict JSON result parsers
@@ -49,7 +50,7 @@ Run state (journals, owned worktrees, logs, reports) lives outside repositories 
 
 ## Reviews, architecture and planning
 
-Planning and review tasks are model-agnostic and harness-agnostic: `depup.py` (and
+Planning and review tasks are model-agnostic and harness-agnostic: `ds-skills depup` (and
 `ds-skills review-task` for sibling skills, with `scripts/review_task.py` as the stdlib
 reference/fallback) prepares self-contained prompts and inputs, binds each task to the exact
 candidate, validates the returned JSON result block and writes tamper-evident receipts. The

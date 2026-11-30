@@ -2,10 +2,10 @@
 name: ds-deps-upgrade
 description: Upgrades dependencies end to end in an isolated worktree: analyze, research, plan, migrate, test, review, verify, deliver, roll back. Modes upgrade, plan, verify, resume, rollback, status. Invoke explicitly by name.
 license: MIT
-compatibility: Needs git and Python 3.9+. JS/TS (npm, pnpm, yarn, bun) fully supported; Cargo, Go and uv adapters; mobile, desktop, TV and other ecosystems advisory guidance. Network needed for registry, official documentation/migration research and delivery.
+compatibility: Needs git and the ds-skills binary (cargo install --locked --path crates/ds-skills, run from the ds-agent-skills checkout). JS/TS (npm, pnpm, yarn, bun) fully supported; Cargo, Go and uv adapters; mobile, desktop, TV and other ecosystems advisory guidance. Network needed for registry, official documentation/migration research and delivery.
 disable-model-invocation: true
 argument-hint: "[upgrade|plan|verify|resume|rollback|status] [scope...]"
-allowed-tools: Bash(python3:*) Bash(git:*) Bash(npm:*) Bash(npx:*) Bash(pnpm:*) Bash(pnpx:*) Bash(yarn:*) Bash(bun:*) Bash(bunx:*) Bash(corepack:*) Bash(node:*) Bash(cargo:*) Bash(rustc:*) Bash(go:*) Bash(govulncheck:*) Bash(uv:*) Bash(uvx:*) Bash(make:*) Bash(just:*) Bash(gh-axi:*) Bash(gh:*) Bash(trail:*) Bash(ln -s:*) Bash(cd:*) Bash(ls:*) Bash(cat:*) Bash(head:*) Bash(tail:*) Bash(grep:*) Bash(rg:*) Bash(find:*) Bash(wc:*) Bash(diff:*) Bash(sort:*) Bash(jq:*) Bash(mkdir:*) Bash(cp:*) Bash(shasum:*) Bash(sha256sum:*) Bash(echo:*) Bash(printf:*) Bash(test:*) Bash(pwd:*) Bash(date:*) Bash(command -v:*) Bash(which:*) Read(~/.agents/skills/ds-deps-upgrade/**) Read(~/.claude/skills/ds-deps-upgrade/**) Read(~/.local/state/ds-deps-upgrade/**) Edit(~/.local/state/ds-deps-upgrade/**) Write(~/.local/state/ds-deps-upgrade/**) Glob Grep
+allowed-tools: Bash(ds-skills:*) Bash(git:*) Bash(npm:*) Bash(npx:*) Bash(pnpm:*) Bash(pnpx:*) Bash(yarn:*) Bash(bun:*) Bash(bunx:*) Bash(corepack:*) Bash(node:*) Bash(cargo:*) Bash(rustc:*) Bash(go:*) Bash(govulncheck:*) Bash(uv:*) Bash(uvx:*) Bash(make:*) Bash(just:*) Bash(gh-axi:*) Bash(gh:*) Bash(trail:*) Bash(ln -s:*) Bash(cd:*) Bash(ls:*) Bash(cat:*) Bash(head:*) Bash(tail:*) Bash(grep:*) Bash(rg:*) Bash(find:*) Bash(wc:*) Bash(diff:*) Bash(sort:*) Bash(jq:*) Bash(mkdir:*) Bash(cp:*) Bash(shasum:*) Bash(sha256sum:*) Bash(echo:*) Bash(printf:*) Bash(test:*) Bash(pwd:*) Bash(date:*) Bash(command -v:*) Bash(which:*) Read(~/.agents/skills/ds-deps-upgrade/**) Read(~/.claude/skills/ds-deps-upgrade/**) Read(~/.local/state/ds-deps-upgrade/**) Edit(~/.local/state/ds-deps-upgrade/**) Write(~/.local/state/ds-deps-upgrade/**) Glob Grep
 metadata:
   version: "2.3.0"
   owner: "~/.agents/skills/ds-deps-upgrade"
@@ -22,11 +22,15 @@ tools) so permission rules that pre-approve this skill's commands match; a denie
 retried as separate allowed calls, never abandoned.
 
 Paths below are relative to this skill's directory (the folder holding this file). Run the
-helper as `python3 <skill-dir>/scripts/depup.py ...` (always the skill-dir path: a repository
-may ship its own `scripts/depup.py`); every command prints JSON. Keep every scratch file
-(registry probes, findings JSON, logs) inside the run directory printed by `run start`
-(`<run_dir>/scratch`, `<run_dir>/logs`), never in the repository or `/tmp`. Report input can
-also be piped: `depup.py report <run_ref> --input -`.
+helper as `ds-skills depup <command> ...`; every command prints JSON. Before the first command,
+run `ds-skills --contract` and confirm it prints 1 or higher; if the binary is missing, stop and
+tell the user to install it with `cargo install --locked --path crates/ds-skills`, run from the
+ds-agent-skills checkout (not from this skill's directory). The current contract is 2.
+`scripts/depup.py` stays as the unmodified stdlib Python 3.9+ reference implementation and
+fallback (executable, 0755). Keep every
+scratch file (registry probes, findings JSON, logs) inside the run directory printed by
+`run start` (`<run_dir>/scratch`, `<run_dir>/logs`), never in the repository or `/tmp`. Report
+input can also be piped: `ds-skills depup report <run_ref> --input -`.
 
 ## 1. Mode and autonomy
 
@@ -152,16 +156,16 @@ write access, subagents, browser automation, long-running processes. Then:
 - **Fresh-context unavailability gate (authoritative):** Without subagents, run mutations serially.
   If a fresh read-only context is unavailable or returns an invalid result, keep the current
   session's model, harness and effort, and mark the task `unavailable`:
-  - **Planning unavailable:** run `depup.py planning unavailable`, leave the repo unmutated, run
+  - **Planning unavailable:** run `ds-skills depup planning unavailable`, leave the repo unmutated, run
     `run finish --status blocked`, and report the gap.
-  - **Required review unavailable:** run `depup.py review unavailable`, keep the work unmerged, and
+  - **Required review unavailable:** run `ds-skills depup review unavailable`, keep the work unmerged, and
     report `PARTIAL` with the gap; a self-review in the authoring context never satisfies a required
     review. Details: [references/fresh-context-tasks.md](references/fresh-context-tasks.md).
 - No browser: skip UI smoke checks and list them under `skipped_checks`.
 - Repository `.git` read-only (e.g. a workspace-write sandbox): `run worktree <run_ref>
   --isolation clone` makes a private clone in the run dir that fetches upstream itself; deliver
   with the printed `push_with`. Never loosen the sandbox yourself.
-- `depup.py capabilities` lists local toolchains. A missing tool is a skipped check, never an
+- `ds-skills depup capabilities` lists local toolchains. A missing tool is a skipped check, never an
   install of a global toolchain.
 
 ## 4. Workflow
@@ -172,12 +176,12 @@ using the step IDs below, so `status`/`resume` read the same in every harness.
 
 1. `context`: read repo and global instructions (validation, review, delivery mode, forbidden
    actions).
-2. `preflight`: `depup.py preflight --repo . --check-network` → Git state, dirty files,
+2. `preflight`: `ds-skills depup preflight --repo . --check-network` → Git state, dirty files,
    `active_runs`, `delivery_facts`, `local_only_config`, `upgrade_blockers`.
-3. **Run journal**: `depup.py run start --repo . --mode upgrade` (or `plan`) → `run_dir`,
+3. **Run journal**: `ds-skills depup run start --repo . --mode upgrade` (or `plan`) → `run_dir`,
    `run_ref`. Upgrade runs take the per-repo mutation lock.
-4. `inventory`: `depup.py inventory --repo .`.
-5. `outdated`: `depup.py outdated --repo . --classify`. Report `hazards` as security findings.
+4. `inventory`: `ds-skills depup inventory --repo .`.
+5. `outdated`: `ds-skills depup outdated --repo . --classify`. Report `hazards` as security findings.
 6. `research`: inspect the latest official documentation, release notes, migration guides,
    codemods, advisories and peer/engine ranges for every dependency being upgraded; for every
    major upgrade, strictly look up official migration guides and migration sources for every
@@ -198,15 +202,15 @@ using the step IDs below, so `status`/`resume` read the same in every harness.
    dependencies + reason. Run architecture and planning in a fresh, read-only context on this
    session's configuration in both `plan` and `upgrade` modes (skip fresh-context planning only
    when nothing is outdated): write a context handoff in `<run_dir>/scratch`, prepare with
-   `depup.py planning prepare <run_ref> --context <file>` (plus `--kind architecture --subject <risk>`
+   `ds-skills depup planning prepare <run_ref> --context <file>` (plus `--kind architecture --subject <risk>`
    per high-risk item; concurrent when independent), run `prompt.md`, and bind with
-   `depup.py planning record <run_ref> --plan-id <id> --output <file> --planner <id>`. Reuse tasks
+   `ds-skills depup planning record <run_ref> --plan-id <id> --output <file> --planner <id>`. Reuse tasks
    reported `reused` unless context changes materially; on unavailability, apply the §3 gate.
    Planners are advisory only: the lead validates their output against §2 and owns implementation
    (plus isolated migration workers per [parallelism.md](references/parallelism.md)). `plan` mode
    writes the report here and finishes. Details: [references/workflow.md](references/workflow.md#5-plan),
    [references/fresh-context-tasks.md](references/fresh-context-tasks.md).
-8. `worktree` + `baseline`: `depup.py run worktree <run_ref>` (fresh upstream default base;
+8. `worktree` + `baseline`: `ds-skills depup run worktree <run_ref>` (fresh upstream default base;
    initializes submodules). Make Git-ignored local config available only as described in
    [references/workflow.md](references/workflow.md#6-worktree--baseline). Install with the frozen
    lockfile and run the repo's own build/typecheck/lint/test.
@@ -220,20 +224,20 @@ using the step IDs below, so `status`/`resume` read the same in every harness.
     compare with baseline. Done when every applicable gate check has a recorded result and log
     inside `<run_dir>/logs/` (or is listed under `skipped_checks` with reason).
 11. `review`: on the frozen committed candidate, prepare each fresh-context review with
-    `depup.py review prepare <run_ref>` (`--kind critical` for full code + lockfile diff, with
+    `ds-skills depup review prepare <run_ref>` (`--kind critical` for full code + lockfile diff, with
     `--required` when policy or risk requires independent review; plus separate
     `--kind independent --subject <risk> --required` and `--kind security --subject <risk> --required`
     per high-risk item). Run each `prompt.md` in a fresh, read-only context on this session's
     configuration (distinct `(kind, subject)` reviews may run in parallel; pass distinct `--reviewer`
     IDs for `independent` vs `security`) and bind with
-    `depup.py review record <run_ref> --review-id <id> --output <file> --reviewer <id>`. Reuse
+    `ds-skills depup review record <run_ref> --review-id <id> --output <file> --reviewer <id>`. Reuse
     entries reported `reused`; on unavailability, apply the §3 gate. Fix findings on the owned branch,
     commit, re-verify, and review the new candidate. Include printed entries in report `reviews` and
     high-risk receipts in each risk's `reviews`. Details:
     [references/workflow.md](references/workflow.md#8-verify-review),
     [references/fresh-context-tasks.md](references/fresh-context-tasks.md).
 12. `deliver`: §5.
-13. `report`: `depup.py report <run_ref> --input findings.json` → `report.json` + `summary.md`
+13. `report`: `ds-skills depup report <run_ref> --input findings.json` → `report.json` + `summary.md`
     in the run dir, then `run finish <run_ref>`. Always finish the run, including after a
     failure (`--status blocked|abandoned`).
 
@@ -260,13 +264,13 @@ user's global policy, else `local-only`. Record it in the report `delivery` obje
 
 ## 6. Other modes
 
-- `status`: `depup.py run status --repo .` (latest run) or `run status <run_ref>`.
+- `status`: `ds-skills depup run status --repo .` (latest run) or `run status <run_ref>`.
 - `resume`: `run status`, verify the worktree is clean and on the run branch (or its dirty files
   are the in-progress batch), continue from `next` through delivery. Never redo a step listed
   under `completed_dangerous`.
 - `verify`: in the worktree (or a checkout the user names), run the verification gates
   without changing manifests or lockfiles; state which commands write caches/build output.
-- `rollback`: `depup.py rollback <run_ref>` (dry run) shows what would be removed and what is
+- `rollback`: `ds-skills depup rollback <run_ref>` (dry run) shows what would be removed and what is
   preserved; `--apply` removes only a clean owned worktree and an owned branch with no commits
   beyond base. To undo a committed batch, add a compensating `git revert` commit on the owned
   branch and re-verify. Never discard owned commits or use `git reset`.

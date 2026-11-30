@@ -21,7 +21,7 @@ Lockfile/manifest version bumps, locked installs and codegen/build in the integr
 1. The lead creates the run and the integration worktree (`run worktree`) and commits the
    lockfile/manifest bump on the integration branch first; the integration worktree must be clean
    before any worker starts. Each worker then gets its own owned worktree with
-   `depup.py run worker <run_ref> --domain <name>` (branch `depup/<run-id>-<domain>`, path
+   `ds-skills depup run worker <run_ref> --domain <name>` (branch `depup/<run-id>-<domain>`, path
    `<run_dir>/workers/<domain>`), which defaults `--base` to the integration branch's current
    `HEAD` (and refuses a dirty integration worktree unless `--base` is passed explicitly). The
    journal records each worker with its base, so `status` and `rollback` cover it. Never create

@@ -1,4 +1,4 @@
-# Report input (`depup.py report <run_ref> --input findings.json`)
+# Report input (`ds-skills depup report <run_ref> --input findings.json`)
 
 The helper fills `schema`, `generated`, `run_id`, `mode`, `repo_root`, `base_commit`,
 `worktree_base`, `base_source`, `branch`, `worktree`, `rollback` and `steps` from the journal;
@@ -72,7 +72,7 @@ as `subject`.
 Status rules enforced by the helper: `plan` runs report `PLAN` (or `BLOCKED`); `PASS` requires
 the conditions in [verification.md](verification.md#result-rules) and is otherwise downgraded to
 `PARTIAL`. Copy `reviews` entries verbatim from
-`depup.py review record` output ([fresh-context-tasks.md](fresh-context-tasks.md)); the helper also
+`ds-skills depup review record` output ([fresh-context-tasks.md](fresh-context-tasks.md)); the helper also
 merges authoritative `<run_dir>/reviews/*/entry.json` records for the current candidate into
 `reviews` (even on `PARTIAL`, mirroring `planning`) so `summary.md` renders them accurately.
 `planning` is written by the helper from `<run_dir>/plans/*/entry.json` (input values are ignored)

@@ -39,6 +39,20 @@ enum Commands {
     Premerge(LibArgs),
     /// Fresh-context plan/review task helper (port of review_task.py).
     ReviewTask(ReviewTaskArgs),
+    /// Deterministic dependency-upgrade helpers (port of depup.py).
+    ///
+    /// The arguments are parsed by the `argparse` emulation, not clap, so they
+    /// arrive raw and keep Python's usage text, errors and exit codes.
+    #[command(disable_help_flag = true, disable_version_flag = true)]
+    Depup {
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            num_args = 0..,
+            value_name = "ARGS"
+        )]
+        args: Vec<String>,
+    },
     /// Development-only helpers; not part of the supported surface.
     #[command(hide = true)]
     Dev {
@@ -162,6 +176,22 @@ fn score_argv(parsed: &[String]) -> Vec<String> {
     parsed.to_vec()
 }
 
+/// Recover the raw arguments that followed `depup`.
+///
+/// clap consumes separators such as a bare `--` and can normalise values, but
+/// the argparse emulation must see the exact argv Python would, including a
+/// stray `--`, so the tail is read from the process arguments.
+fn depup_argv(fallback: &[String]) -> Vec<String> {
+    let raw: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .collect();
+    if let Some(position) = raw.iter().position(|argument| argument == "depup") {
+        return raw[position + 1..].to_vec();
+    }
+    fallback.to_vec()
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if cli.contract {
@@ -204,6 +234,7 @@ fn main() -> ExitCode {
             }
             ExitCode::from(review_task::run(args) as u8)
         }
+        Some(Commands::Depup { args }) => ds_skills::depup::run_argv(&depup_argv(&args)),
         Some(Commands::Dev { command }) => match command {
             DevCommands::JsonDumps(args) => json_dumps(&args),
             DevCommands::Realpath { path } => ExitCode::from(evals::realpath_command(&path) as u8),

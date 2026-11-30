@@ -4,7 +4,7 @@ import os
 import unittest
 from unittest import mock
 
-from tests.support import TempCase, depup, git_init, sh, write
+from tests.support import TempCase, depup, git_init, sh, skip_in_rust, write
 
 
 class RunLifecycleTests(TempCase):
@@ -357,6 +357,7 @@ class ReviewRegressionTests(TempCase):
         self.assertEqual(code, 1)
         self.assertIn('worktree isolation', out['error'])
 
+    @skip_in_rust('exercises depup.JournalLock directly; crates/ds-skills/tests/depup_state.rs covers it')
     def test_journal_lock_not_released_by_non_owner(self):
         root = self.make_repo()
         _, start = self.cli('run', 'start', '--repo', root, '--mode', 'upgrade')
@@ -400,7 +401,7 @@ class ReviewRegressionTests(TempCase):
         self.assertEqual(code, 1, 'evidence outside this run must not unlock a repeat')
         evidence = os.path.join(start['run_dir'], 'logs', 'repeat-review.json')
         write(evidence, {'step_id': 'codemod', 'decision': 'safe-to-repeat',
-                         'candidate_head': depup.git_state(worktree['worktree'])['head'],
+                         'candidate_head': sh(['git', 'rev-parse', 'HEAD'], worktree['worktree']).stdout.strip(),
                          'preconditions': ['worktree is clean', 'backup verified'],
                          'reason': 'The exact transformation is idempotent for this candidate.',
                          'recovery': 'Restore from the verified backup if the rerun fails.'})
@@ -461,7 +462,7 @@ class ReviewRegressionTests(TempCase):
         write(os.path.join(start['run_dir'], 'logs', 'review-security.txt'), 'Security review passed.\n')
         with open(start['journal'], encoding='utf-8') as handle:
             run_id = json.load(handle)['run_id']
-        candidate = depup.git_state(worktree['worktree'])['head']
+        candidate = sh(['git', 'rev-parse', 'HEAD'], worktree['worktree']).stdout.strip()
 
         def receipt(filename, kind, subject, artifact, reviewer):
             artifact_path = os.path.join(start['run_dir'], artifact)
@@ -697,6 +698,7 @@ class AutonomyTests(TempCase):
         self.assertEqual([r['run_id'] for r in pre['active_runs']], [new['run_ref'].split('/')[1]])
         self.assertTrue(pre['active_runs'][0]['holds_lock'])
 
+    @skip_in_rust('mocks depup.run_cmd and calls depup.ignored_local_config directly; crates/ds-skills/tests/depup_preflight.rs covers it')
     def test_preflight_ignored_local_config_batches_git_check_ignore(self):
         root = os.path.join(self.tmp, 'batchcfg')
         write(os.path.join(root, 'package.json'), {'name': 'batchcfg'})
@@ -766,6 +768,7 @@ class AutonomyTests(TempCase):
         self.assertNotIn('from HEAD', pre['dirty_policy'])
 
 
+@skip_in_rust('mocks os.environ/os.name and calls depup.state_root/repo_key directly; crates/ds-skills/tests/depup_state.rs covers them')
 class StatePathTests(unittest.TestCase):
     def test_state_root_resolution(self):
         with mock.patch.dict(os.environ, {'DEPUP_STATE_DIR': '/x/y'}, clear=False):

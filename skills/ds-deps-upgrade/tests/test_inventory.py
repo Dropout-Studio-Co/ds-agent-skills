@@ -3,7 +3,7 @@ import os
 import unittest
 from unittest import mock
 
-from tests.support import TempCase, depup, git_init, js_monorepo, write
+from tests.support import TempCase, depup, git_init, js_monorepo, skip_in_rust, write
 
 
 class InventoryTests(TempCase):
@@ -110,6 +110,7 @@ class InventoryTests(TempCase):
             self.assertNotIn(secret, dumped)
         self.assertIn('[REDACTED]', dumped)
 
+    @skip_in_rust('calls depup.redact_output directly; crates/ds-skills/tests/depup_hazard.rs covers redaction')
     def test_common_credential_forms_are_redacted(self):
         payload = {
             'GITHUB_TOKEN': 'GH-SECRET',
@@ -159,6 +160,7 @@ class InventoryTests(TempCase):
         self.assertEqual({d['name'] for d in py['dependencies']}, {'requests', 'pydantic'})
         self.assertEqual([d['name'] for d in by_path['requirements-dev.txt']['dependencies']], ['pytest'])
 
+    @skip_in_rust('calls depup.parse_simple_toml_deps directly; crates/ds-skills/tests/depup_inventory.rs covers it')
     def test_toml_fallback_without_tomllib(self):
         text = '[dependencies]\nserde = "1.0"\n[dev-dependencies]\ninsta = "1"\n'
         deps = depup.parse_simple_toml_deps(text, {'dependencies', 'dev-dependencies'})
@@ -171,6 +173,7 @@ class InventoryTests(TempCase):
         _, inv = self.cli('inventory', '--repo', root)
         self.assertEqual([p['name'] for p in inv['js_projects']], ['top'])
 
+    @skip_in_rust('mocks depup._registry_view/shutil.which; crates/ds-skills/tests/depup_outdated.rs covers it')
     def test_fallback_workspaces_query_every_member(self):
         """bun/yarn (and hazard-skipped pnpm) workspaces must not drop member dependencies."""
         fake = {'latest': '9.9.9', 'deprecated': False}

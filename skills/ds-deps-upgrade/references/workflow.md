@@ -17,7 +17,7 @@ safely, hold it, record why and continue with the rest.
   autonomy and delivery rules). Resolve the delivery mode now (SKILL.md §5).
 
 ## 1. `preflight`
-`depup.py preflight --repo . --check-network`
+`ds-skills depup preflight --repo . --check-network`
 - `upgrade_blockers` non-empty (not a Git repo) → run `plan`, report `BLOCKED` for the upgrade.
 - `git.dirty`/`git.untracked` non-empty → the worktree is created from the upstream default
   branch, so those changes are excluded. Say so; never stash, commit or copy them.
@@ -29,7 +29,7 @@ safely, hold it, record why and continue with the rest.
   helper refuses that case itself.
 
 ## 2. `inventory`
-`depup.py inventory --repo .` Read especially:
+`ds-skills depup inventory --repo .` Read especially:
 - `js_projects[].manager` + `manager_evidence` + `conflicts`. Resolve an undetermined manager
   from `packageManager`, lockfiles, CI and docs; if still ambiguous or lockfiles are mixed, hold
   that project's mutations (report it) and continue the others. Never guess.
@@ -45,7 +45,7 @@ safely, hold it, record why and continue with the rest.
   with the official tool; mutate only when its locked verification path exists).
 
 ## 3. `outdated`
-`depup.py outdated --repo . --classify`
+`ds-skills depup outdated --repo . --classify`
 - Records carry `current` (installed/resolved), `wanted` (max satisfying the declared
   range), `latest` (registry `latest` tag) and, in the fallback, `declared`.
 - `classified.records[]`: `bump` (patch/minor/major/prerelease/downgrade/unknown),
@@ -119,7 +119,7 @@ Write the plan into the report input (`targets`, `risks`, `migrations`, `test_ma
 - `upgrade` mode: continue immediately; the plan is not shown for approval.
 
 ## 6. `worktree` + `baseline`
-- `depup.py run worktree <run_ref>` fetches the upstream default branch and creates the owned
+- `ds-skills depup run worktree <run_ref>` fetches the upstream default branch and creates the owned
   worktree at `<run_dir>/worktree`, branch `depup/<run-id>`, from that fresh tip
   (`base_source`). It initializes submodules and reports `checkout_commits_not_in_base`
   (local commits the upgrade excludes). Offline, it falls back to the last fetched tip, then to
@@ -191,10 +191,10 @@ the branch is pushed. Record `delivery: {mode, pushed, pr, checks, merged, reaso
 report input. A failing remote CI check is fixed on the owned branch like any other failure.
 
 ## 10. `report`, finish
-- `depup.py run status <run_ref>`: list `user_checkout_changes_since_start` in the report
+- `ds-skills depup run status <run_ref>`: list `user_checkout_changes_since_start` in the report
   (`user_checkout_dirty_excluded` / `remaining_actions`). Other tools (IDE indexers, MCP
   servers, code-graph hooks) sometimes write there; say so, never attribute it to the upgrade.
-- `depup.py report <run_ref> --input findings.json`; then `run finish <run_ref>`
+- `ds-skills depup report <run_ref> --input findings.json`; then `run finish <run_ref>`
   (`--status blocked` or `abandoned` when the run ends early). The worktree and branch stay.
 
 ## Resume

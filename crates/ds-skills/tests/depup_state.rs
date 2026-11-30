@@ -5,6 +5,7 @@ mod depup_support;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::LazyLock;
 
 use depup_support::TempDir;
@@ -13,6 +14,41 @@ use regex::Regex;
 
 static KEY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9._-]+-[0-9a-f]{8}$").expect("valid regex"));
+
+fn binary() -> &'static str {
+    env!("CARGO_BIN_EXE_ds-skills")
+}
+
+#[test]
+fn state_root_resolution_from_the_cli() {
+    let temp = TempDir::new("state-root");
+    let repo = temp.join("repo");
+    fs::create_dir_all(&repo).expect("repo");
+
+    let output = Command::new(binary())
+        .args(["depup", "preflight", "--repo"])
+        .arg(&repo)
+        .env("DEPUP_STATE_DIR", "/x/y")
+        .env_remove("XDG_STATE_HOME")
+        .output()
+        .expect("run preflight");
+    assert!(output.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("json");
+    assert_eq!(value["state_root"], serde_json::json!("/x/y"));
+
+    let output = Command::new(binary())
+        .args(["depup", "preflight", "--repo"])
+        .arg(&repo)
+        .env_remove("DEPUP_STATE_DIR")
+        .env("XDG_STATE_HOME", "/xdg")
+        .output()
+        .expect("run preflight");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("json");
+    assert_eq!(
+        value["state_root"],
+        serde_json::json!("/xdg/ds-deps-upgrade")
+    );
+}
 
 #[test]
 fn explicit_state_dir_wins_over_xdg() {

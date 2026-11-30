@@ -72,7 +72,17 @@ class TempCase(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def cli(self, *argv):
-        """Run depup.py in-process; return (exit code, parsed JSON)."""
+        """Run depup; return (exit code, parsed JSON).
+
+        DS_IMPL=rust runs this checkout's ``ds-skills`` binary's ``depup``
+        subcommand instead of the in-process Python helper, so the same suite
+        can exercise either implementation.
+        """
+        argv = [str(value) for value in argv]
+        if os.environ.get('DS_IMPL') == 'rust':
+            proc = subprocess.run([ds_binary(), 'depup'] + argv, capture_output=True, text=True)
+            text = proc.stdout
+            return proc.returncode, (json.loads(text) if text.strip().startswith(('{', '[')) else text)
         import contextlib
         import io
         buffer = io.StringIO()
@@ -80,6 +90,65 @@ class TempCase(unittest.TestCase):
             code = depup.main(list(argv))
         text = buffer.getvalue()
         return code, (json.loads(text) if text.strip().startswith(('{', '[')) else text)
+
+
+REPO = os.path.dirname(os.path.dirname(SKILL_DIR))
+CRATE = os.path.join(REPO, 'crates', 'ds-skills')
+_BINARY = {}
+
+
+def _unavailable(message):
+    """Report a missing or broken binary: a skip outside CI, a failure inside it.
+
+    CI has to prove this checkout ran, so a binary that cannot be built there is
+    an error, never a quietly skipped test.
+    """
+    if os.environ.get('CI'):
+        raise AssertionError(message)
+    raise unittest.SkipTest(message)
+
+
+def ds_binary():
+    """This checkout's ds-skills binary, built once unless DS_SKILLS_BIN names one.
+
+    The suite must exercise this checkout, so a missing ``DS_SKILLS_BIN`` builds
+    ``crates/ds-skills`` instead of searching PATH for whatever ds-skills happens
+    to be installed.
+    """
+    if 'path' in _BINARY:
+        return _BINARY['path']
+    given = os.environ.get('DS_SKILLS_BIN')
+    if given:
+        if not os.path.isfile(given):
+            _unavailable('DS_SKILLS_BIN does not exist: %s' % given)
+        _BINARY['path'] = given
+        return given
+    cargo = shutil.which('cargo')
+    if not cargo:
+        _unavailable('ds-skills failed to build: cargo is missing; install Rust from https://rustup.rs')
+    built = subprocess.run([cargo, 'build', '--release', '--locked', '--manifest-path',
+                            os.path.join(CRATE, 'Cargo.toml')], capture_output=True, text=True)
+    binary = os.path.join(CRATE, 'target', 'release', 'ds-skills')
+    if built.returncode != 0 or not os.path.isfile(binary):
+        output = (built.stderr or built.stdout).strip()[-800:]
+        _unavailable('ds-skills failed to build in %s: %s' % (CRATE, output))
+    os.environ['DS_SKILLS_BIN'] = binary  # inherited by any child process
+    _BINARY['path'] = binary
+    return binary
+
+
+def skip_in_rust(reason):
+    """Skip a test that patches or calls Python internals when DS_IMPL=rust.
+
+    Each skipped test has an equivalent Rust test under
+    crates/ds-skills/tests/depup_*.rs (see the evidence mapping).
+    """
+    def decorate(target):
+        if os.environ.get('DS_IMPL') == 'rust':
+            return unittest.skipIf(True, reason)(target)
+        return target
+    return decorate
+
 
 
 def js_monorepo(root):
