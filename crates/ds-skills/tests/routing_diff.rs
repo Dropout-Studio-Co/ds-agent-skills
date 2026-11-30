@@ -879,7 +879,6 @@ fn library_surface_matches_routing_json() {
         ds_skills::routing::parse_triggers(
             "plan",
             "arch-trust-state,scope-multi,arch-trust-state",
-            false
         )
         .expect("triggers"),
         vec!["arch-trust-state", "scope-multi"]

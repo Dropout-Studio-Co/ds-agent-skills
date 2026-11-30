@@ -237,6 +237,8 @@ base_ev r-et-shape medium "$H"; setrow review effort_triggers '"nope"'; pm_reset
 chk "refuse:malformed effort_triggers" bash -c "[ $PRC = 1 ] && grep -q 'effort_triggers is malformed' '$T/pm.out'"
 base_ev r-et-tag medium "$H"; setrow plan effort_triggers '["diff-large"]'; pm_reset; pmrun "$E" "$R" 1
 chk "refuse:wrong-gate effort trigger tag" bash -c "[ $PRC = 1 ] && grep -q 'effort_triggers is malformed' '$T/pm.out'"
+base_ev r-et-legacy medium "$H"; setrow review effort_triggers '["legacy-trigger"]'; setrow review effort high; pm_reset; pmrun "$E" "$R" 1
+chk "refuse:removed legacy-trigger tag" bash -c "[ $PRC = 1 ] && grep -q 'effort_triggers is malformed' '$T/pm.out'"
 base_ev r-et-mix medium "$H"; setrow review effort_triggers '["diff-large"]'; pm_reset; pmrun "$E" "$R" 1
 chk "refuse:effort_triggers need the trigger effort" bash -c "[ $PRC = 1 ] && grep -q 'require the trigger effort' '$T/pm.out'"
 # --- a file-less ok plan row with full T3 provenance never sets the chronology start ---

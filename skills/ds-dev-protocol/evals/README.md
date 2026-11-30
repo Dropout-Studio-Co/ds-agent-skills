@@ -1,8 +1,7 @@
 # Gate eval set
 
-Eight behaviour fixtures that check the review and plan gates themselves: five review fixtures
-kept from the 2026-11-14 sp-apply run (byte-identical diffs, keys `70f073f5`, `cdab3e6d`,
-`b255e8cd`, `1eeda862`, `cb5abbe6`), one high-tier race review, and two plan fixtures. Nothing
+Eight behaviour fixtures that check the review and plan gates themselves: five medium-tier review
+fixtures, one high-tier race review, and two plan fixtures. Nothing
 here is read by `scripts/`, the briefs or the schemas; the eval set runs beside the gate, never
 inside it.
 

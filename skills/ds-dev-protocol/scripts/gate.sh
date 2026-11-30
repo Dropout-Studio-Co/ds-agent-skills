@@ -4,15 +4,15 @@ set -euo pipefail
 usage() { cat <<'EOF'
 usage: EVID=<dir> gate.sh <plan|review|security|epoch> <low|medium|high>
          --record <json-file> --child-thread <id> --parent-thread <id>
-         [--high-effort <tags>] [--trigger] [--ui] [--diff FILE] [--base REF]
-       EVID=<dir> gate.sh <plan|review|security|epoch> <low|medium|high> --preflight [--high-effort <tags>] [--trigger] [--ui] [--diff FILE] [--base REF]
+         [--high-effort <tags>] [--ui] [--diff FILE] [--base REF]
+       EVID=<dir> gate.sh <plan|review|security|epoch> <low|medium|high> --preflight [--high-effort <tags>] [--ui] [--diff FILE] [--base REF]
   --preflight: local preconditions only (clean tree, base ref, merge-base, non-empty diff,
                agent-config guard, binary-as-text guard, packet binding); no --record, no T3 call, no gates.log row
   plan: key = sha256(EVID/facts.md); base effort medium on every tier, high on --high-effort
   review: key = HEAD or sha256(--diff FILE); base effort medium on every tier, high on --high-effort
   security: key = HEAD or sha256(--diff FILE); high tier only; base effort medium, high on --high-effort
   epoch: key = sha256(EVID/epoch.md); after a round-cap block; effort high always; max 2 authorized per EVID
-  --high-effort: comma-separated allowlisted tags; --trigger is the backward-compatible alias
+  --high-effort: comma-separated allowlisted tags
   --ui: plan and review only; requires 'Scope: ui' in the packet and uses the UI tier chain
 exit: 0 pass (or valid plan), 1 verdict fail, 2 usage/precondition/provenance/tree mismatch, 3 blocked, 4 round cap
 EOF
@@ -26,8 +26,8 @@ SKILL=${SKILL:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
 . "$SKILL/scripts/ds-skills.sh"
 gate=$1; tier=$2; shift 2
 key=""
-refuse() { [ "$preflight" = 0 ] || die "$*"; ( ds_skills gate --skill-dir "$SKILL" --log-invalid --evid "$EVID" --gate "$gate" --tier "$tier" --key "${key:-}" --ui "${ui:-0}" --trigger "${trigger:-0}" --high-effort "${high_effort:-}" --effort "${effort:-}" --child-thread "${child:-}" --parent-thread "${parent:-}" --reason "$*" ) >/dev/null 2>&1 || true; die "$*"; }
-record=""; child=""; parent=""; trigger=0; ui=0; diff=""; base=""; preflight=0; effort=""; high_effort=""
+refuse() { [ "$preflight" = 0 ] || die "$*"; ( ds_skills gate --skill-dir "$SKILL" --log-invalid --evid "$EVID" --gate "$gate" --tier "$tier" --key "${key:-}" --ui "${ui:-0}" --high-effort "${high_effort:-}" --effort "${effort:-}" --child-thread "${child:-}" --parent-thread "${parent:-}" --reason "$*" ) >/dev/null 2>&1 || true; die "$*"; }
+record=""; child=""; parent=""; ui=0; diff=""; base=""; preflight=0; effort=""; high_effort=""
 while [ $# -gt 0 ]; do case $1 in
   --record|--child-thread|--parent-thread|--diff|--base)
     [ $# -ge 2 ] && [ -n "$2" ] || die "$1 needs a value"
@@ -37,7 +37,6 @@ while [ $# -gt 0 ]; do case $1 in
     [ $# -ge 2 ] && [ -n "$2" ] || die "--high-effort needs a value"
     high_effort=${high_effort:+$high_effort,}$2
     shift ;;
-  --trigger) trigger=1 ;;
   --ui) ui=1 ;;
   --preflight) preflight=1 ;;
   *) die "unknown argument: $1" ;;
@@ -58,11 +57,10 @@ if [ "$tier" = low ] && { [ "$gate" = security ] || [ "$gate" = epoch ]; }; then
 if [ "$gate" = security ] && [ "$tier" != high ]; then die "security gate requires tier high"; fi
 if [ "$gate" = plan ] && [ -n "$diff${base:-}" ]; then die "plan reads EVID/facts.md; no --diff or --base"; fi
 if [ "$gate" = epoch ] && [ -n "$diff${base:-}" ]; then die "epoch reads EVID/epoch.md; no --diff or --base"; fi
-if [ "$gate" = epoch ] && [ "$trigger" = 1 ]; then die "--trigger is not valid with epoch"; fi
 if [ -n "$high_effort" ]; then
-  ds_skills routing --skill-dir "$SKILL" check-triggers "$gate" "$high_effort" >/dev/null || die "invalid --high-effort tags: $high_effort"
+  if ctout=$(ds_skills routing --skill-dir "$SKILL" check-triggers "$gate" "$high_effort" 2>&1); then :; else rc=$?; if [ "$rc" = 127 ]; then die "$ctout"; fi; die "invalid --high-effort tags: $high_effort"; fi
 fi
-etrig=$trigger; [ -z "$high_effort" ] || etrig=1; cmd=effort; [ "$ui" = 0 ] || cmd=ui-effort
+etrig=0; [ -z "$high_effort" ] || etrig=1; cmd=effort; [ "$ui" = 0 ] || cmd=ui-effort
 # The verified effort is a precondition: a helper that fails (any exit but 127, handled
 # above) or prints no tier is a refusal, never an empty expected effort that the later
 # checks compare against an unverified value.
@@ -104,7 +102,7 @@ packet=$EVID/packet-$gate.md
 pkt_reason="packet must bind the key, 'Gate: $gate', 'Tier: $tier', the merge-base, the HEAD and the exact gate source"
 [ "$ui" = 1 ] && pkt_reason="$pkt_reason plus 'Scope: ui'"
 ds_skills gate --skill-dir "$SKILL" packet-check "$packet" "$gate" "$key" "$want" "$mb" "$tier" "$head" "$ui" || refuse "$pkt_reason"
-if ! eff_reason=$(ds_skills gate --skill-dir "$SKILL" effort-check "$EVID" "$packet" "$gate" "$tier" "$key" "$want" "$ui" "$trigger" "$high_effort" 2>&1); then
+if ! eff_reason=$(ds_skills gate --skill-dir "$SKILL" effort-check "$EVID" "$packet" "$gate" "$tier" "$key" "$want" "$ui" "$high_effort" 2>&1); then
   refuse "${eff_reason:-packet Effort header check failed}"
 fi
 [ "$preflight" = 0 ] || exit 0
@@ -112,7 +110,7 @@ fsha=""
 if [ -f "$EVID/facts.md" ]; then fsha=$(sha "$EVID/facts.md"); fi
 rc=0
 gout=$(ds_skills gate --skill-dir "$SKILL" --evid "$EVID" --gate "$gate" --tier "$tier" \
-  --record "$record" --child-thread "$child" --parent-thread "$parent" --trigger "$trigger" --ui "$ui" --high-effort "$high_effort" \
+  --record "$record" --child-thread "$child" --parent-thread "$parent" --ui "$ui" --high-effort "$high_effort" \
   --key "$key" --expected-head "$head" --facts-sha "$fsha" --base-ref "$base_ref" --base-sha "$mb" --source "$want" \
   --diff-sha "$dsha" --repo "$reponame" --skill "$SKILL" --effort "$effort") || rc=$?
 [ -z "$gout" ] || printf '%s\n' "$gout"

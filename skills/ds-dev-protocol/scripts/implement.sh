@@ -7,7 +7,7 @@
 # auto-resume all apply. Every attempt is logged to EVID/impl.log.
 set -uo pipefail
 usage() { cat <<'EOF'
-usage: EVID=<dir> implement.sh <low|medium|high> --bootstrap <cmd|none> [--step NAME] [--notes FILE] [--trigger]
+usage: EVID=<dir> implement.sh <low|medium|high> --bootstrap <cmd|none> [--step NAME] [--notes FILE]
        EVID=<dir> implement.sh --discard --bootstrap <cmd|none>   (reset a worktree a killed run left behind)
        EVID=<dir> implement.sh --check                             (validate that EVID/impl.log uses the pinned implementer route)
   run from the root of a clean, linked task worktree; the brief comes from the last plan gate.sh logged in EVID
@@ -28,12 +28,11 @@ if [ "${1:-}" = --help ]; then usage; exit 0; fi
 [ -d "$EVID" ] || die "EVID is not a directory: $EVID"
 EVID=$(cd "$EVID" && pwd -P)
 if [ "${1:-}" = --check ]; then [ $# -eq 1 ] || die "--check takes no other arguments"; if py check "$EVID"; then exit 0; else exit 1; fi; fi
-mode=run; tier=-; boot=""; hasboot=0; step=main; notes=-; trigger=0
+mode=run; tier=-; boot=""; hasboot=0; step=main; notes=-
 if [ "${1:-}" = --discard ]; then mode=discard; shift
 else [ $# -ge 1 ] || { usage >&2; exit 2; }; tier=$1; shift; case $tier in low|medium|high) ;; *) die "bad tier: $tier" ;; esac; fi
 while [ $# -gt 0 ]; do case $1 in
   --bootstrap) shift; [ $# -gt 0 ] && [ -n "$1" ] || die "--bootstrap needs a command or none"; boot=$1; hasboot=1 ;;
-  --trigger) [ "$mode" = run ] || die "--trigger is only valid for a run"; trigger=1 ;;
   --step) shift; [ $# -gt 0 ] || die "--step needs a name"; step=$1 ;;
   --notes) shift; [ "$mode" = run ] && [ $# -gt 0 ] || die "--notes needs a file"; [ -f "$1" ] || die "missing notes file: $1"; notes=$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1") ;;
   *) die "unknown argument: $1" ;; esac; shift; done

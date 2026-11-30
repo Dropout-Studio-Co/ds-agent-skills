@@ -78,7 +78,7 @@ fresh; echo '{"status": "start", "step": "main"}' >> "$E/impl.log"; pre "trailin
 fresh; : > "$E/gates.log"; pre "no logged plan" medium --bootstrap none; fresh; echo x >> "$E/plan-p1.json"; pre "plan hash mismatch" medium --bootstrap none
 fresh; rm -f "$E"/plan-*.json; pre "plan file missing" medium --bootstrap none; fresh; CWD=$R pre "main checkout, not a linked worktree" medium --bootstrap none
 fresh; git -C "$R" worktree add -q --detach "$EVR/wtx"; CWD=$EVR/wtx pre "worktree under the evidence root" medium --bootstrap none; git -C "$R" worktree remove --force "$EVR/wtx"
-fresh; pre "bad tier max" max --bootstrap none
+fresh; pre "bad tier max" max --bootstrap none; fresh; pre "removed --trigger" medium --bootstrap none --trigger
 # --- Neon plan lookup: route, model, effort and t3 provenance are all required ---
 badplan() { local d=$1 kv=$2; fresh; : > "$E/gates.log"; mkplan p1 "$kv"; im medium --bootstrap none
   if [ "$IRC" = 2 ] && [ "$(nmodel)" = 0 ]; then ok "plan lookup: $d"; else bad "plan lookup: $d (rc $IRC)"; fi; }

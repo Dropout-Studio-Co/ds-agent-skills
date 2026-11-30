@@ -64,17 +64,17 @@ pkt() { local g=$1 key=$2 base=${3:-}; { printf 'Gate: %s\nkey: %s\nhead: %s\nTi
 rec_plan() { printf '{"gate":"plan","tier":"%s","acceptance_criteria":["a"],"design":"d","files":["f"],"tests":["t"],"risks":[],"rollback":"r"}\n' "$1" > "$E/rec.json"; export REC=$E/rec.json; }
 rec_review() { printf '{"gate":"%s","head_sha":"%s","verdict":"pass","summary":"ok","findings":[]}\n' "$1" "$2" > "$E/rec.json"; export REC=$E/rec.json; }
 run() { ( cd "$R" && EVID="$E" bash "$GATE" "$@" >"$T/out" 2>&1 ); RC=$?; }
-gcase() { local n=$1 want=$2 g=$3 tier=$4 model=$5 inst=$6 opt=$7 eff=$8 trig=${9:-}; setc "$model" "$inst" "$opt" "$eff"
-  run "$g" "$tier" --ui ${trig:+--trigger} --record "$E/rec.json" --child-thread "c$N" --parent-thread p1; N=$((N + 1))
+gcase() { local n=$1 want=$2 g=$3 tier=$4 model=$5 inst=$6 opt=$7 eff=$8 trig=${9:-}; local extra=(); [ -z "$trig" ] || extra=(--high-effort "$trig"); setc "$model" "$inst" "$opt" "$eff"
+  run "$g" "$tier" --ui ${extra[@]+"${extra[@]}"} --record "$E/rec.json" --child-thread "c$N" --parent-thread p1; N=$((N + 1))
   if [ "$want" = 0 ]; then chk "$n" bash -c "[ $RC = 0 ] && tail -1 '$E/gates.log' | grep -q '\"ui\": true'"; else chk "$n" bash -c "[ $RC = $want ] && tail -1 '$E/gates.log' | grep -qE 'child (model|effort|account)|observed|expected'"; fi; }
 factev() { mk_ev "$1"; printf 'facts\n' > "$E/facts.md"; K=$(shasum -a 256 "$E/facts.md" | awk '{print $1}'); pkt plan "$K"; }
 rvev() { mk_ev "$1"; pkt review "$H" "$B"; }
-# --- plan: the single UI tier (Neon) runs base medium, raised to high by --trigger/high-effort ---
+# --- plan: the single UI tier (Neon) runs base medium, raised to high by --high-effort ---
 factev u-plan-low; rec_plan low; gcase "ui plan low accepts Neon medium" 0 plan low "$P1MODEL" "${P1_ALL[0]}" "$P1OPT" "$(rt ui-effort plan low '' "$P1ROUTE")"
 fresh; rec_plan low; gcase "ui plan low rejects Neon low" 2 plan low "$P1MODEL" "${P1_ALL[0]}" "$P1OPT" low
 factev u-plan-med; rec_plan medium; gcase "ui plan medium accepts Neon medium" 0 plan medium "$P1MODEL" "${P1_ALL[0]}" "$P1OPT" "$(rt ui-effort plan medium '' "$P1ROUTE")"
-fresh; rec_plan medium; gcase "ui plan medium --trigger accepts Neon high" 0 plan medium "$P1MODEL" "${P1_ALL[0]}" "$P1OPT" "$(rt ui-effort plan medium 1 "$P1ROUTE")" 1
-fresh; rec_plan medium; gcase "ui plan medium --trigger rejects Neon medium" 2 plan medium "$P1MODEL" "${P1_ALL[0]}" "$P1OPT" "$(rt ui-effort plan medium '' "$P1ROUTE")" 1
+fresh; rec_plan medium; gcase "ui plan medium --high-effort accepts Neon high" 0 plan medium "$P1MODEL" "${P1_ALL[0]}" "$P1OPT" "$(rt ui-effort plan medium 1 "$P1ROUTE")" scope-multi
+fresh; rec_plan medium; gcase "ui plan medium --high-effort rejects Neon medium" 2 plan medium "$P1MODEL" "${P1_ALL[0]}" "$P1OPT" "$(rt ui-effort plan medium '' "$P1ROUTE")" scope-multi
 factev u-plan-high; rec_plan high; gcase "ui plan high accepts Neon medium" 0 plan high "$P1MODEL" "${P1_ALL[0]}" "$P1OPT" "$(rt ui-effort plan high '' "$P1ROUTE")"
 fresh; rec_plan high; gcase "ui plan high rejects Neon high without --high-effort" 2 plan high "$P1MODEL" "${P1_ALL[0]}" "$P1OPT" high
 # --- review: the single UI tier (Neon) runs base medium on every tier ---

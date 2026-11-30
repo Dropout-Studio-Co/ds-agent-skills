@@ -839,30 +839,20 @@ pub fn allowed_efforts_for(
 }
 
 /// Normalize `--high-effort` tags, failing closed on unknown or duplicate ones.
-pub fn parse_triggers(gate: &str, raw: &str, legacy: bool) -> Result<Vec<String>, String> {
+pub fn parse_triggers(gate: &str, raw: &str) -> Result<Vec<String>, String> {
     let Some(accepted) = triggers(gate) else {
         return Err(format!("unknown gate {gate}"));
     };
-    let mut tags: Vec<String> = if raw.is_empty() {
+    let tags: Vec<String> = if raw.is_empty() {
         Vec::new()
     } else {
         raw.split(',').map(str::to_string).collect()
     };
-    if legacy {
-        tags.push("legacy-trigger".to_string());
-    }
-    if legacy && accepted.is_empty() {
-        return Err(format!("gate {gate} takes no trigger"));
-    }
-    for (position, tag) in tags.iter().enumerate() {
+    for tag in &tags {
         if tag.is_empty() || tag.trim() != tag.as_str() || tag.chars().any(char::is_whitespace) {
             return Err(format!("invalid --high-effort tag {}", py_repr_str(tag)));
         }
-        if tag == "legacy-trigger" {
-            if !legacy || position != tags.len() - 1 {
-                return Err("legacy-trigger is not an --high-effort tag".to_string());
-            }
-        } else if !accepted.contains(&tag.as_str()) {
+        if !accepted.contains(&tag.as_str()) {
             return Err(format!(
                 "effort trigger {} is not valid for {gate}",
                 py_repr_str(tag)
@@ -1357,7 +1347,7 @@ fn dispatch(skill_dir: &Path, args: &[String]) -> Result<u8, String> {
             if rest.len() != 2 || rest[1].is_empty() {
                 return Err("check-triggers needs GATE and a non-empty RAW".to_string());
             }
-            emit(&parse_triggers(&rest[0], &rest[1], false)?.join(","))?;
+            emit(&parse_triggers(&rest[0], &rest[1])?.join(","))?;
             Ok(0)
         }
         "opencode-config" => {

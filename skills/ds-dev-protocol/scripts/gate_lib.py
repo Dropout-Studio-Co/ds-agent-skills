@@ -109,8 +109,8 @@ def log_metrics(evid, args, payload, model, round_no):
     except OSError: return
 def main():
     parser = argparse.ArgumentParser(add_help=False)
-    for name in "evid gate tier record child-thread parent-thread key expected-head facts-sha base-ref base-sha diff-sha repo skill trigger ui high-effort reason source effort".split(): parser.add_argument("--" + name, default="")
-    parser.add_argument("--log-invalid", action="store_true"); args = parser.parse_args(); rows = load_rows(args.evid); trigger = args.trigger.strip() not in ("", "0"); ui = args.ui.strip() not in ("", "0"); triggers = []
+    for name in "evid gate tier record child-thread parent-thread key expected-head facts-sha base-ref base-sha diff-sha repo skill ui high-effort reason source effort".split(): parser.add_argument("--" + name, default="")
+    parser.add_argument("--log-invalid", action="store_true"); args = parser.parse_args(); rows = load_rows(args.evid); ui = args.ui.strip() not in ("", "0"); triggers = []
     def authorized(row): path = os.path.join(args.evid, os.path.basename(row.get("file") or "-")); return row.get("gate") == "epoch" and row.get("status") == "ok" and row.get("verdict") == "pass" and os.path.isfile(path) and row.get("file_sha256") == sha_file(path)
     epochs = [index for index, row in enumerate(rows) if authorized(row)]; plans = [index for index, row in enumerate(rows) if row.get("gate") == "plan" and row.get("status") == "ok"]
     epoch_start = epochs[-1] + 1 if epochs else 0; plan_start = max(epoch_start, plans[-1] + 1 if plans else 0); last_ok = max((index for index, row in enumerate(rows) if row.get("gate") == args.gate and row.get("status") == "ok"), default=-1)
@@ -120,11 +120,11 @@ def main():
         row = dict(ts=now(), task_id=os.path.basename(os.path.abspath(args.evid)), gate=args.gate, tier=args.tier, round=round_no, key=args.key, facts_sha256=args.facts_sha, base_ref=args.base_ref, base_sha=args.base_sha, diff_sha256=args.diff_sha, head_sha=args.expected_head, status="invalid", provenance_mode="", engine="t3-delegate", provider="", route="", model="", effort=args.effort, effort_triggers=triggers, driver_kind="", ui=ui, session_id=args.child_thread, parent_thread_id=args.parent_thread, account="", input_tokens=0, output_tokens=0, cost_usd=0, verdict="", reason="", file="", file_sha256=""); row.update(fields); open(os.path.join(args.evid, "gates.log"), "a").write(json.dumps(row, sort_keys=True) + "\n")
     def stop(code, **fields): emit(**fields); return code
     if args.log_invalid:
-        try: triggers = routing.parse_triggers(args.gate, args.high_effort, legacy=trigger); triggers += ["reactive-round"] if reactive and "reactive-round" not in triggers else []; logged = routing.effort_for(routing.load(), args.gate, args.tier, bool(triggers), ui=ui)
+        try: triggers = routing.parse_triggers(args.gate, args.high_effort); triggers += ["reactive-round"] if reactive and "reactive-round" not in triggers else []; logged = routing.effort_for(routing.load(), args.gate, args.tier, bool(triggers), ui=ui)
         except ValueError: logged = args.effort
         return stop(2, reason=args.reason or "gate.sh refused", effort=logged)
     if ui and args.gate not in routing.UI_GATES: return stop(2, reason="--ui is valid on plan and review only")
-    try: RCFG = routing.load(); triggers = routing.parse_triggers(args.gate, args.high_effort, legacy=trigger)
+    try: RCFG = routing.load(); triggers = routing.parse_triggers(args.gate, args.high_effort)
     except ValueError as problem: return stop(2, reason="invalid routing.json or effort triggers: %s" % problem)
     if reactive and "reactive-round" not in triggers: triggers.append("reactive-round")
     if args.gate == "epoch":

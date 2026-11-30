@@ -9,11 +9,12 @@
 
 /// Version of the CLI contract announced by `ds-skills --contract`.
 ///
-/// Bumped to 3 with `gate packet-effort` and `gate effort-check`: the shell
-/// runners refuse anything older, because a contract-2 binary has no such
-/// subcommand and would fail with an unrecognized-argument error instead of the
-/// fail-closed Effort: header check.
-pub const CONTRACT: u32 = 3;
+/// Bumped to 4 when the trigger alias was removed: `gate packet-effort` now takes five
+/// positional arguments and `gate effort-check` eight. The shell runners refuse
+/// anything older, because a contract-3 binary still expects the extra TRIGGER
+/// argument and would fail with a usage or positional-shift error instead of a
+/// clean contract refusal.
+pub const CONTRACT: u32 = 4;
 
 pub mod depup;
 pub mod evals;

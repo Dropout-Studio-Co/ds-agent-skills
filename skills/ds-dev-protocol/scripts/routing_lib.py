@@ -33,14 +33,12 @@ def check_efforts(spec, gate, allowed):
     if any(EFFORT_RANK[values[low]] > EFFORT_RANK[values[high]] for low, high in zip(TIERS[gate], TIERS[gate][1:])): raise ValueError("%s efforts must not fall across %s" % (gate, "/".join(TIERS[gate])))
     if "trigger_effort" in spec: effort(spec["trigger_effort"], allowed, "%s trigger_effort" % gate)
     if "trigger_effort" in spec and EFFORT_RANK[spec["trigger_effort"]] < max(EFFORT_RANK[value] for value in values.values()): raise ValueError("%s trigger_effort is below its tier efforts" % gate)
-def parse_triggers(gate, raw="", legacy=False):
+def parse_triggers(gate, raw=""):
     if gate not in TRIGGERS: raise ValueError("unknown gate %s" % gate)
-    tags = (raw.split(",") if raw else []) + (["legacy-trigger"] if legacy else [])
-    if legacy and not TRIGGERS[gate]: raise ValueError("gate %s takes no trigger" % gate)
-    for pos, tag in enumerate(tags):
+    tags = raw.split(",") if raw else []
+    for tag in tags:
         if not tag or tag != tag.strip() or any(ch.isspace() for ch in tag): raise ValueError("invalid --high-effort tag %r" % tag)
-        if tag == "legacy-trigger" and (not legacy or pos != len(tags) - 1): raise ValueError("legacy-trigger is not an --high-effort tag")
-        if tag != "legacy-trigger" and tag not in TRIGGERS[gate]: raise ValueError("effort trigger %r is not valid for %s" % (tag, gate))
+        if tag not in TRIGGERS[gate]: raise ValueError("effort trigger %r is not valid for %s" % (tag, gate))
     return list(dict.fromkeys(tags))
 def load(skill_dir=None):
     cfg = json.loads(read(os.path.join(os.path.abspath(skill_dir or SKILL_DIR), "routing.json")))
