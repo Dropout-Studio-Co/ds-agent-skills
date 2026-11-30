@@ -3002,6 +3002,7 @@ mod tests {
             " \u{feff} \t\u{feff}Effort: high\n",
             "\u{00a0}Effort: high\n",
             "\x1cEffort: high\n",
+            "\x1fEffort: high\n",
         ] {
             let problem = check(header, &["medium"], &[]).expect_err(header);
             assert!(
@@ -3047,20 +3048,31 @@ mod tests {
         let temp = Temp::new("prefixed-spoof");
         let packet = temp.path.join("packet-plan.md");
         let source = temp.path.join("facts.md");
-        fs::write(&source, "head: h\n").expect("source");
-        fs::write(
-            &packet,
-            "Gate: plan\nTier: medium\nkey: k1\n \u{feff}Effort: high\nhead: h\n",
-        )
-        .expect("packet");
-        let problem = check_packet_effort(
-            &packet,
-            &source,
-            &packet_binding("plan", "medium", "k1", false),
-            &strings(&["medium"]),
-            &strings(&[]),
-        )
-        .expect_err("a prefixed header line must not pose as the source body");
-        assert!(problem.starts_with("packet Effort header"), "{problem}");
+        fs::write(&source, "Effort: high\n").expect("source");
+        let check = |text: &str| {
+            fs::write(&packet, text).expect("packet");
+            check_packet_effort(
+                &packet,
+                &source,
+                &packet_binding("plan", "medium", "k1", false),
+                &strings(&["medium"]),
+                &strings(&[]),
+            )
+        };
+        // The spoofed body sits before the trailing `head:` header, so it only
+        // refuses when the prefixed header keeps the whole block inside the
+        // header area: ending the block early would locate it and pass.
+        for (label, text) in [
+            (
+                "a BOM-prefixed Gate header keeps the Effort line inside the header block",
+                "\u{feff}Gate: plan\nTier: medium\nkey: k1\nEffort: high\nhead: h\n",
+            ),
+            (
+                "a space-prefixed Effort header stays inside the header block",
+                "Gate: plan\nTier: medium\nkey: k1\n Effort: high\nhead: h\n",
+            ),
+        ] {
+            assert_eq!(check(text), Err(SOURCE_NOT_LOCATED.to_string()), "{label}");
+        }
     }
 }

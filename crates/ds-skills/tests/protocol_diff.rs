@@ -1672,6 +1672,12 @@ fn gate_effort_body_edges_match_the_python_helper() {
             mismatch,
         ),
         (
+            "a U+001F unit separator before Effort: is checked",
+            "Gate: plan\nTier: medium\n\x1fEffort: high\nkey: {key}\nhead: {head}\nplan\n",
+            "plan\n",
+            mismatch,
+        ),
+        (
             "an empty prefixed Effort: value is checked",
             "Gate: plan\nTier: medium\n \u{feff}Effort: \nkey: {key}\nhead: {head}\nplan\n",
             "plan\n",
@@ -1684,10 +1690,16 @@ fn gate_effort_body_edges_match_the_python_helper() {
             "duplicate Effort header in packet",
         ),
         (
-            "a prefixed header line cannot end the block before a header-as-body spoof",
-            "Gate: plan\nTier: medium\nkey: {key}\nhead: {head}\n Effort: high\nGate: plan\n",
-            "Gate: plan\n",
-            mismatch,
+            "a BOM-prefixed Gate header keeps a header-as-body spoof in the header block",
+            "\u{feff}Gate: plan\nTier: medium\nkey: {key}\nEffort: high\nhead: {head}\n",
+            "Effort: high\n",
+            cannot,
+        ),
+        (
+            "a space-prefixed Effort header keeps a header-as-body spoof in the header block",
+            "Gate: plan\nTier: medium\nkey: {key}\n Effort: high\nhead: {head}\n",
+            "Effort: high\n",
+            cannot,
         ),
     ];
     for (index, (label, packet, body, reason)) in cases.iter().enumerate() {
