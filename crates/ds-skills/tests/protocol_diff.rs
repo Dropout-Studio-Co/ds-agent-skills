@@ -1066,6 +1066,39 @@ fn gate_refusals_match_the_python_helper() {
             "case {} must log a row",
             case.label
         );
+        if matches!(
+            case.label,
+            "packet Effort header mismatch" | "duplicate Effort header"
+        ) {
+            assert_eq!(
+                python.code,
+                Some(2),
+                "case {} must refuse the packet Effort header: {}",
+                case.label,
+                python.stderr
+            );
+            assert!(
+                !python
+                    .files
+                    .iter()
+                    .any(|(name, _)| name == "fake/calls.log"),
+                "case {} must refuse before any T3 call",
+                case.label
+            );
+            let reason = if case.label == "duplicate Effort header" {
+                "duplicate Effort header in packet"
+            } else {
+                "packet Effort header"
+            };
+            assert!(
+                python
+                    .files
+                    .iter()
+                    .any(|(name, text)| name == "evid/gates.log" && text.contains(reason)),
+                "case {} must log {reason:?}",
+                case.label
+            );
+        }
     }
 
     // A gates.log that cannot be appended fails the gate with no verdict, like
@@ -1092,6 +1125,87 @@ fn gate_refusals_match_the_python_helper() {
         &mut failures,
     );
 
+    failures.sort();
+    assert!(
+        failures.is_empty(),
+        "differential mismatches:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// A short source body must not match inside an earlier metadata header: the
+/// body is located on a whole-line boundary after the key line, so a packet
+/// `Effort:` header that disagrees with the verified effort still refuses
+/// before any T3 call.
+#[test]
+fn gate_short_body_effort_matches_the_python_helper() {
+    if !require_python() {
+        return;
+    }
+    let mut failures: Vec<String> = Vec::new();
+    for (index, (label, body)) in [
+        (
+            "a short body 'plan' does not match inside 'Gate: plan'",
+            "plan\n",
+        ),
+        (
+            "a body 'Gate: plan' skips line 0 via the key offset",
+            "Gate: plan\n",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sandbox = new_sandbox(&format!("gate-short-body-{index}"));
+        let pristine = sandbox.pristine();
+        let evid = pristine.join("evid");
+        fs::write(evid.join("facts.md"), body).expect("facts");
+        let key = sha(&evid.join("facts.md"));
+        let head = git_stdout(&pristine.join("repo"), &["rev-parse", "HEAD"]);
+        fs::write(
+            evid.join("packet-plan.md"),
+            format!("Gate: plan\nTier: medium\nEffort: medium\nkey: {key}\nhead: {head}\n{body}"),
+        )
+        .expect("packet");
+        let built = gate_args(
+            &sandbox,
+            "plan",
+            "medium",
+            &key,
+            &[
+                ("--high-effort", "arch-trust-state".to_string()),
+                (
+                    "--source",
+                    sandbox.work().join("evid/facts.md").display().to_string(),
+                ),
+            ],
+        );
+        let python = compare(
+            &sandbox,
+            label,
+            "gate_lib.py",
+            "gate",
+            &built,
+            true,
+            &mut failures,
+        );
+        assert_eq!(python.code, Some(2), "{label}: {}", python.stderr);
+        assert!(
+            python
+                .files
+                .iter()
+                .any(|(name, text)| name == "evid/gates.log"
+                    && text.contains("packet Effort header")),
+            "{label}: the Effort refusal must be logged"
+        );
+        assert!(
+            !python
+                .files
+                .iter()
+                .any(|(name, _)| name == "fake/calls.log"),
+            "{label}: the check must run before any T3 call"
+        );
+    }
     failures.sort();
     assert!(
         failures.is_empty(),

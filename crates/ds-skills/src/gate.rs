@@ -1086,6 +1086,387 @@ fn packet_check(argv: &[String]) -> u8 {
     if ok { 0 } else { 1 }
 }
 
+// ---------------------------------------------------------------------------
+// Effort resolution and the packet Effort header
+// ---------------------------------------------------------------------------
+
+/// The read-only part of `EVID/gates.log` a gate needs before it talks to T3.
+struct GateState {
+    rows: Vec<Value>,
+    epochs: Vec<usize>,
+    epoch_start: usize,
+    last_ok: i64,
+    used: usize,
+    total: usize,
+    round_no: usize,
+    reactive: bool,
+}
+
+/// Load `EVID/gates.log` (missing or unreadable is empty), authorize epochs by
+/// file existence plus sha256, and compute the round counters and whether a
+/// review/security round is reactive. Reads only; never writes the log.
+fn load_gate_state(evid: &Path, gate: &str) -> GateState {
+    let rows: Vec<Value> = pytext::read_text(&evid.join("gates.log"))
+        .map(|text| {
+            pytext::splitlines(&text)
+                .into_iter()
+                .filter_map(pytext::loads)
+                .filter(Value::is_object)
+                .collect()
+        })
+        .unwrap_or_default();
+    let authorized = |row: &Value| -> bool {
+        if row.get("gate").and_then(Value::as_str) != Some("epoch")
+            || row.get("status").and_then(Value::as_str) != Some("ok")
+            || row.get("verdict").and_then(Value::as_str) != Some("pass")
+        {
+            return false;
+        }
+        let path = evid.join(file_name_of(row));
+        let digest = pytext::sha256_file(&path);
+        path.is_file() && row.get("file_sha256").and_then(Value::as_str) == Some(digest.as_str())
+    };
+    let epochs: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| authorized(row))
+        .map(|(index, _)| index)
+        .collect();
+    let plans: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| {
+            row.get("gate").and_then(Value::as_str) == Some("plan")
+                && row.get("status").and_then(Value::as_str) == Some("ok")
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let epoch_start = epochs.last().map_or(0, |last| last + 1);
+    let plan_start = std::cmp::max(epoch_start, plans.last().map_or(0, |last| last + 1));
+    let last_ok: i64 = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| {
+            row.get("gate").and_then(Value::as_str) == Some(gate)
+                && row.get("status").and_then(Value::as_str) == Some("ok")
+        })
+        .map(|(index, _)| index as i64)
+        .next_back()
+        .unwrap_or(-1);
+    let count_ok = |from: usize| -> usize {
+        rows.iter()
+            .enumerate()
+            .filter(|(index, row)| {
+                *index >= from
+                    && row.get("gate").and_then(Value::as_str) == Some(gate)
+                    && row.get("status").and_then(Value::as_str) == Some("ok")
+            })
+            .count()
+    };
+    let used = count_ok(plan_start);
+    let total = count_ok(epoch_start);
+    let round_no = if gate == "plan" {
+        plans.len() + 1
+    } else {
+        used + 1
+    };
+    let prior_fail = rows
+        .get(plan_start..)
+        .unwrap_or_default()
+        .iter()
+        .any(|row| {
+            row.get("gate").and_then(Value::as_str) == Some(gate)
+                && row.get("status").and_then(Value::as_str) == Some("ok")
+                && row.get("verdict").and_then(Value::as_str) == Some("fail")
+        });
+    let reactive = (gate == "review" || gate == "security")
+        && (!epochs.is_empty() || (round_no >= 2 && prior_fail));
+    GateState {
+        rows,
+        epochs,
+        epoch_start,
+        last_ok,
+        used,
+        total,
+        round_no,
+        reactive,
+    }
+}
+
+/// Every effort an active route of `gate` may verify for `tier` (in contract
+/// order, without duplicates), failing closed on an inactive gate.
+fn expected_efforts(
+    rcfg: &Value,
+    gate: &str,
+    tier: &str,
+    ui: bool,
+    triggers: &[String],
+) -> Result<Vec<String>, String> {
+    let contracts = routing::gate_contracts(rcfg, gate, ui)?;
+    if contracts.is_empty() {
+        return Err(format!("gate {gate} has no active route"));
+    }
+    let mut expected: Vec<String> = Vec::new();
+    for contract in &contracts {
+        let effort = routing::effort_for(
+            rcfg,
+            gate,
+            tier,
+            !triggers.is_empty(),
+            ui,
+            Some(&contract.route),
+        )?;
+        if !expected.contains(&effort) {
+            expected.push(effort);
+        }
+    }
+    Ok(expected)
+}
+
+/// Locate the gate source body on a whole-line boundary.
+///
+/// The first start offset is the byte after the newline that ends the first
+/// occurrence of `key`; offset 0 is the fallback for legacy packets whose key
+/// line comes later. A match is accepted only when the text on its own line
+/// before it and after it is Python whitespace, so a short body such as `plan`
+/// cannot match inside an earlier `Gate: plan` header.
+fn locate_body(ptext: &str, body: &str, key: &str) -> Option<usize> {
+    if body.is_empty() {
+        return None;
+    }
+    let mut starts: Vec<usize> = Vec::new();
+    if !key.is_empty()
+        && let Some(index) = ptext.find(key)
+    {
+        let end = index + key.len();
+        if ptext[end..].starts_with('\n') {
+            starts.push(end + 1);
+        }
+    }
+    starts.push(0);
+    for start in starts {
+        let mut offset = start;
+        while offset <= ptext.len() {
+            let Some(found) = ptext[offset..].find(body) else {
+                break;
+            };
+            let position = offset + found;
+            let line_start = ptext[..position].rfind('\n').map_or(0, |index| index + 1);
+            let after = position + body.len();
+            let line_end = ptext[after..]
+                .find('\n')
+                .map_or(ptext.len(), |index| after + index);
+            if pytext::py_strip(&ptext[line_start..position]).is_empty()
+                && pytext::py_strip(&ptext[after..line_end]).is_empty()
+            {
+                return Some(line_start);
+            }
+            offset = position + ptext[position..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    None
+}
+
+/// Validate a packet's `Effort:` header against the verified efforts.
+///
+/// `expected` is in contract order; its first entry names the verified effort
+/// in the refusal. A packet without the header is a legacy or frozen-eval
+/// packet and is accepted.
+fn check_packet_effort(
+    packet: &Path,
+    source: &Path,
+    key: &str,
+    expected: &[String],
+    triggers: &[String],
+) -> Result<(), String> {
+    let Some(packet_text) = pytext::read_text(packet) else {
+        return Err("cannot read packet or source for Effort header check".to_string());
+    };
+    let body = if source.as_os_str().is_empty() {
+        String::new()
+    } else {
+        match pytext::read_text(source) {
+            Some(text) => pytext::py_strip(&text).to_string(),
+            None => {
+                return Err("cannot read packet or source for Effort header check".to_string());
+            }
+        }
+    };
+    let position = locate_body(&packet_text, &body, key);
+    if !source.as_os_str().is_empty() && position.is_none() {
+        return Err(
+            "cannot locate the gate source in the packet for the Effort header check".to_string(),
+        );
+    }
+    let header_area = match position {
+        Some(index) => &packet_text[..index],
+        None => packet_text.as_str(),
+    };
+    let headers: Vec<String> = header_area
+        .lines()
+        .filter(|line| line.starts_with("Effort:"))
+        .map(|line| {
+            line.split_once(':')
+                .map(|(_, rest)| pytext::py_strip(rest).to_string())
+                .unwrap_or_default()
+        })
+        .collect();
+    if headers.len() > 1 {
+        return Err("duplicate Effort header in packet".to_string());
+    }
+    let Some(header) = headers.first() else {
+        return Ok(());
+    };
+    let tags: Vec<&str> =
+        if header.starts_with("high (") && header.ends_with(')') && header.len() >= 7 {
+            header[6..header.len() - 1]
+                .split(',')
+                .map(pytext::py_strip)
+                .filter(|tag| !tag.is_empty())
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let matched = expected.iter().any(|value| value == header)
+        || (expected.iter().any(|value| value == "high")
+            && !tags.is_empty()
+            && tags
+                .iter()
+                .all(|tag| triggers.iter().any(|known| known == tag)));
+    if matched {
+        Ok(())
+    } else {
+        Err(format!(
+            "packet Effort header {} does not match verified effort {}",
+            pytext::py_repr_str(header),
+            expected.first().cloned().unwrap_or_default()
+        ))
+    }
+}
+
+/// The exact `Effort:` header value `build-packet.sh` writes.
+fn packet_effort_value(
+    skill_dir: &Path,
+    evid: &Path,
+    gate: &str,
+    tier: &str,
+    ui: bool,
+    trigger: bool,
+    high_effort: &str,
+) -> Result<String, String> {
+    let rcfg = routing::load(skill_dir)?;
+    let mut triggers = routing::parse_triggers(gate, high_effort, trigger)?;
+    if load_gate_state(evid, gate).reactive && !triggers.iter().any(|tag| tag == "reactive-round") {
+        triggers.push("reactive-round".to_string());
+    }
+    let effort = routing::effort_for(&rcfg, gate, tier, !triggers.is_empty(), ui, None)?;
+    if gate == "epoch" {
+        Ok("high".to_string())
+    } else if triggers.is_empty() {
+        Ok(effort)
+    } else {
+        Ok(format!("high ({})", triggers.join(",")))
+    }
+}
+
+/// Resolve the verified efforts of a gate with this run's reactive rule applied.
+fn run_efforts(
+    skill_dir: &Path,
+    evid: &Path,
+    gate: &str,
+    tier: &str,
+    ui: bool,
+    trigger: bool,
+    high_effort: &str,
+) -> Result<(Value, Vec<String>, Vec<String>), String> {
+    let rcfg = routing::load(skill_dir)?;
+    let mut triggers = routing::parse_triggers(gate, high_effort, trigger)?;
+    if load_gate_state(evid, gate).reactive && !triggers.iter().any(|tag| tag == "reactive-round") {
+        triggers.push("reactive-round".to_string());
+    }
+    let expected = expected_efforts(&rcfg, gate, tier, ui, &triggers)?;
+    Ok((rcfg, triggers, expected))
+}
+
+/// `ds-skills gate --skill-dir DIR packet-effort EVID GATE TIER UI TRIGGER HIGH_EFFORT`.
+fn packet_effort_cli(skill_dir: &Path, argv: &[String]) -> u8 {
+    let Some([evid, gate, tier, ui, trigger, high_effort]) = argv.get(..6) else {
+        eprintln!("gate packet-effort: EVID GATE TIER UI TRIGGER HIGH_EFFORT");
+        return 2;
+    };
+    let ui = !matches!(pytext::py_strip(ui), "" | "0");
+    let trigger = !matches!(pytext::py_strip(trigger), "" | "0");
+    match packet_effort_value(
+        skill_dir,
+        Path::new(evid),
+        gate,
+        tier,
+        ui,
+        trigger,
+        high_effort,
+    ) {
+        Ok(header) => {
+            println!("{header}");
+            0
+        }
+        Err(problem) => {
+            eprintln!("gate packet-effort: {problem}");
+            2
+        }
+    }
+}
+
+/// `ds-skills gate --skill-dir DIR effort-check EVID PACKET GATE TIER KEY SOURCE UI TRIGGER HIGH_EFFORT`.
+fn effort_check_cli(skill_dir: &Path, argv: &[String]) -> u8 {
+    let Some(
+        [
+            evid,
+            packet,
+            gate,
+            tier,
+            key,
+            source,
+            ui,
+            trigger,
+            high_effort,
+        ],
+    ) = argv.get(..9)
+    else {
+        eprintln!("gate effort-check: EVID PACKET GATE TIER KEY SOURCE UI TRIGGER HIGH_EFFORT");
+        return 2;
+    };
+    let ui = !matches!(pytext::py_strip(ui), "" | "0");
+    let trigger = !matches!(pytext::py_strip(trigger), "" | "0");
+    let (_, triggers, expected) = match run_efforts(
+        skill_dir,
+        Path::new(evid),
+        gate,
+        tier,
+        ui,
+        trigger,
+        high_effort,
+    ) {
+        Ok(state) => state,
+        Err(problem) => {
+            eprintln!("gate effort-check: {problem}");
+            return 2;
+        }
+    };
+    match check_packet_effort(
+        Path::new(packet),
+        Path::new(source),
+        key,
+        &expected,
+        &triggers,
+    ) {
+        Ok(()) => 0,
+        Err(reason) => {
+            eprintln!("{reason}");
+            1
+        }
+    }
+}
+
 /// `gate.sh` binary-as-text guard: refuse when a file git calls binary is
 /// actually text, because `.gitattributes` can hide it from the diff.
 ///
@@ -1162,6 +1543,8 @@ pub fn cli(skill_dir: &Path, args: &[String]) -> u8 {
     match args.first().map(String::as_str) {
         Some("packet-check") => return packet_check(&args[1..]),
         Some("binary-check") => return binary_check(&args[1..]),
+        Some("packet-effort") => return packet_effort_cli(skill_dir, &args[1..]),
+        Some("effort-check") => return effort_check_cli(skill_dir, &args[1..]),
         _ => {}
     }
     let parsed = match parse_args(args) {
@@ -1181,82 +1564,10 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
     let trigger = !matches!(pytext::py_strip(&args.trigger), "" | "0");
     let ui = !matches!(pytext::py_strip(&args.ui), "" | "0");
 
-    let rows: Vec<Value> = pytext::read_text(&evid.join("gates.log"))
-        .map(|text| {
-            pytext::splitlines(&text)
-                .into_iter()
-                .filter_map(pytext::loads)
-                .filter(Value::is_object)
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let authorized = |row: &Value| -> bool {
-        if row.get("gate").and_then(Value::as_str) != Some("epoch")
-            || row.get("status").and_then(Value::as_str) != Some("ok")
-            || row.get("verdict").and_then(Value::as_str) != Some("pass")
-        {
-            return false;
-        }
-        let path = evid.join(file_name_of(row));
-        let digest = pytext::sha256_file(&path);
-        path.is_file() && row.get("file_sha256").and_then(Value::as_str) == Some(digest.as_str())
-    };
-    let epochs: Vec<usize> = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| authorized(row))
-        .map(|(index, _)| index)
-        .collect();
-    let plans: Vec<usize> = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| {
-            row.get("gate").and_then(Value::as_str) == Some("plan")
-                && row.get("status").and_then(Value::as_str) == Some("ok")
-        })
-        .map(|(index, _)| index)
-        .collect();
-    let epoch_start = epochs.last().map_or(0, |last| last + 1);
-    let plan_start = std::cmp::max(epoch_start, plans.last().map_or(0, |last| last + 1));
-    let last_ok: i64 = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| {
-            row.get("gate").and_then(Value::as_str) == Some(gate.as_str())
-                && row.get("status").and_then(Value::as_str) == Some("ok")
-        })
-        .map(|(index, _)| index as i64)
-        .next_back()
-        .unwrap_or(-1);
-    let count_ok = |from: usize| -> usize {
-        rows.iter()
-            .enumerate()
-            .filter(|(index, row)| {
-                *index >= from
-                    && row.get("gate").and_then(Value::as_str) == Some(gate.as_str())
-                    && row.get("status").and_then(Value::as_str) == Some("ok")
-            })
-            .count()
-    };
-    let used = count_ok(plan_start);
-    let total = count_ok(epoch_start);
-    let round_no = if gate == "plan" {
-        plans.len() + 1
-    } else {
-        used + 1
-    };
-    let prior_fail = rows
-        .get(plan_start..)
-        .unwrap_or_default()
-        .iter()
-        .any(|row| {
-            row.get("gate").and_then(Value::as_str) == Some(gate.as_str())
-                && row.get("status").and_then(Value::as_str) == Some("ok")
-                && row.get("verdict").and_then(Value::as_str) == Some("fail")
-        });
-    let reactive = (gate == "review" || gate == "security")
-        && (!epochs.is_empty() || (round_no >= 2 && prior_fail));
+    let state = load_gate_state(&evid, &gate);
+    let rows = &state.rows;
+    let round_no = state.round_no;
+    let reactive = state.reactive;
 
     let log = Log {
         evid: evid.clone(),
@@ -1326,7 +1637,7 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
 
     if gate == "epoch" {
         let blocked: Vec<&Value> = rows
-            .get(epoch_start..)
+            .get(state.epoch_start..)
             .unwrap_or_default()
             .iter()
             .filter(|row| {
@@ -1349,7 +1660,7 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
             stop!(2, "reason" => "epoch tier is below the blocked gate tier");
         }
         let denied = rows
-            .get(epoch_start..)
+            .get(state.epoch_start..)
             .unwrap_or_default()
             .iter()
             .any(|row| {
@@ -1360,12 +1671,12 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
         if denied {
             stop!(3, "status" => "blocked", "reason" => "epoch denied for this block");
         }
-        if epochs.len() >= 2 {
+        if state.epochs.len() >= 2 {
             stop!(3, "status" => "blocked", "reason" => "epoch ceiling: 2 authorized per task");
         }
-    } else if gate != "plan" && total >= 6 {
+    } else if gate != "plan" && state.total >= 6 {
         stop!(3, "status" => "blocked", "reason" => "round cap after re-plan");
-    } else if used >= 3 {
+    } else if state.used >= 3 {
         stop!(4, "status" => "cap", "reason" => "3 ok rounds reached; re-plan required");
     }
     if log.args.child_thread == log.args.parent_thread {
@@ -1378,8 +1689,8 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
     if reused {
         stop!(2, "reason" => "child thread id was already recorded on an ok gate row");
     }
-    if (gate == "review" || gate == "security") && !epochs.is_empty() {
-        let last_epoch = epochs.last().copied().unwrap_or(0);
+    if (gate == "review" || gate == "security") && !state.epochs.is_empty() {
+        let last_epoch = state.epochs.last().copied().unwrap_or(0);
         let fresh = rows.iter().enumerate().any(|(index, row)| {
             index > last_epoch
                 && row.get("gate").and_then(Value::as_str) == Some("plan")
@@ -1388,6 +1699,23 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
         if !fresh {
             stop!(2, "reason" => format!("a passing epoch requires a fresh plan before {gate}"));
         }
+    }
+
+    // The packet Effort header is a local precondition: verify it before any T3
+    // call so a mismatch, a duplicate or an unlocatable body costs no model.
+    let expected = match expected_efforts(&rcfg, &gate, &tier, ui, &triggers) {
+        Ok(expected) => expected,
+        Err(problem) => stop!(2, "reason" => problem),
+    };
+    let packet_path = evid.join(format!("packet-{gate}.md"));
+    if let Err(problem) = check_packet_effort(
+        &packet_path,
+        Path::new(&log.args.source),
+        &log.args.key,
+        &expected,
+        &triggers,
+    ) {
+        stop!(2, "reason" => problem);
     }
 
     let mut read_payload = Map::new();
@@ -1515,100 +1843,23 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
         fields
     };
 
-    let packet_path = evid.join(format!("packet-{gate}.md"));
-    let Some(packet_text) = pytext::read_text(&packet_path) else {
-        stop!(
-            2,
-            with_obs(vec![(
-                "reason",
-                "cannot read packet or source for Effort header check".into()
-            )])
-        );
-    };
-    let body = if log.args.source.is_empty() {
-        String::new()
-    } else {
-        match pytext::read_text(Path::new(&log.args.source)) {
-            Some(text) => pytext::py_strip(&text).to_string(),
-            None => {
-                stop!(
-                    2,
-                    with_obs(vec![(
-                        "reason",
-                        "cannot read packet or source for Effort header check".into()
-                    )])
-                );
-            }
-        }
-    };
-    let position: Option<usize> = if body.is_empty() {
-        None
-    } else {
-        packet_text.find(&body)
-    };
-    if !log.args.source.is_empty() && position.is_none() {
-        stop!(
-            2,
-            with_obs(vec![(
-                "reason",
-                "cannot locate the gate source in the packet for the Effort header check".into()
-            )])
-        );
-    }
-    let header_area = match position {
-        Some(index) => &packet_text[..index],
-        None => packet_text.as_str(),
-    };
-    let headers: Vec<String> = header_area
-        .lines()
-        .filter(|line| line.starts_with("Effort:"))
-        .map(|line| {
-            line.split_once(':')
-                .map(|(_, rest)| pytext::py_strip(rest).to_string())
-                .unwrap_or_default()
-        })
-        .collect();
-    if headers.len() > 1 {
-        stop!(
-            2,
-            with_obs(vec![("reason", "duplicate Effort header in packet".into())])
-        );
-    }
-    let header = headers.first().cloned().unwrap_or_default();
-    let tags: Vec<String> = if header.starts_with("high (") && header.ends_with(')') {
-        header[6..header.len() - 1]
-            .split(',')
-            .map(pytext::py_strip)
-            .filter(|tag| !tag.is_empty())
-            .map(str::to_string)
-            .collect()
-    } else {
-        Vec::new()
-    };
-    if let Some(header) = headers.first() {
-        let mismatch = if effort == "high" {
-            !(header == "high"
-                || (!tags.is_empty() && tags.iter().all(|tag| triggers.contains(tag))))
-        } else {
-            effort == "medium" && header != "medium"
-        };
-        if mismatch {
-            stop!(
-                2,
-                with_obs(vec![(
-                    "reason",
-                    format!(
-                        "packet Effort header {} does not match verified effort {effort}",
-                        pytext::py_repr_str(header)
-                    ),
-                )])
-            );
-        }
+    // A UI chain whose active routes verify different efforts re-checks the
+    // header against the exact effort of the route T3 resolved.
+    if expected.len() > 1
+        && let Err(problem) = check_packet_effort(
+            &packet_path,
+            Path::new(&log.args.source),
+            &log.args.key,
+            std::slice::from_ref(&effort),
+            &triggers,
+        )
+    {
+        stop!(2, with_obs(vec![("reason", problem)]));
     }
 
     let bad = |reason: String| -> u8 {
         let prior = rows
-            .get((last_ok + 1).max(0) as usize..)
+            .get((state.last_ok + 1).max(0) as usize..)
             .unwrap_or_default()
             .iter()
             .any(|row| {
@@ -1665,7 +1916,7 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
     {
         let mut tried: Vec<(Option<String>, Option<String>)> = Vec::new();
         for row in rows
-            .get((last_ok + 1).max(0) as usize..)
+            .get((state.last_ok + 1).max(0) as usize..)
             .unwrap_or_default()
         {
             if row.get("gate").and_then(Value::as_str) == Some(gate.as_str())
@@ -2091,5 +2342,288 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
         0
     } else {
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn skill() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("skills/ds-dev-protocol")
+    }
+
+    struct Temp {
+        path: PathBuf,
+    }
+
+    impl Temp {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "ds-gate-unit-{}-{label}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    fn write_rows(dir: &Path, rows: &[Value]) {
+        let mut text = String::new();
+        for row in rows {
+            text.push_str(&serde_json::to_string(row).expect("row"));
+            text.push('\n');
+        }
+        fs::write(dir.join("gates.log"), text).expect("gates.log");
+    }
+
+    fn row(gate: &str, status: &str, verdict: &str) -> Value {
+        json!({"gate": gate, "status": status, "verdict": verdict})
+    }
+
+    #[test]
+    fn locate_body_ignores_short_matches_inside_headers() {
+        let packet = "Gate: plan\nTier: medium\nkey: k1\nhead: h\nplan\n";
+        let found = locate_body(packet, "plan", "k1").expect("body located");
+        assert!(found > 0);
+        assert_eq!(found, packet.rfind("plan").expect("body"));
+        assert!(packet[found..].starts_with("plan\n"));
+        assert_eq!(locate_body("Gate: plan\nkey: k1\n", "plan", "k1"), None);
+
+        let packet = "Gate: plan\nTier: medium\nkey: k1\nhead: h\nGate: plan\n";
+        let found = locate_body(packet, "Gate: plan", "k1").expect("body located");
+        assert_eq!(found, packet.rfind("Gate: plan").expect("body"));
+        assert_ne!(found, 0);
+
+        let packet = "Gate: plan\nkey: k1\nhead: h\n\x1cbody\x1c\n";
+        let found = locate_body(packet, "body", "k1").expect("separator body");
+        assert!(packet[found..].starts_with("\x1cbody\x1c"));
+
+        assert_eq!(locate_body("Gate: plan\nbody\n", "body", ""), Some(11));
+        assert_eq!(locate_body("Gate: plan\n", "", "k1"), None);
+    }
+
+    #[test]
+    fn packet_effort_resolves_headers_and_triggers() {
+        let temp = Temp::new("packet-effort");
+        assert_eq!(
+            packet_effort_value(&skill(), &temp.path, "plan", "medium", false, false, ""),
+            Ok("medium".to_string())
+        );
+        assert_eq!(
+            packet_effort_value(&skill(), &temp.path, "plan", "medium", false, true, ""),
+            Ok("high (legacy-trigger)".to_string())
+        );
+        assert_eq!(
+            packet_effort_value(
+                &skill(),
+                &temp.path,
+                "plan",
+                "medium",
+                false,
+                false,
+                "arch-trust-state"
+            ),
+            Ok("high (arch-trust-state)".to_string())
+        );
+        assert_eq!(
+            packet_effort_value(&skill(), &temp.path, "review", "medium", false, false, ""),
+            Ok("medium".to_string())
+        );
+        assert_eq!(
+            packet_effort_value(&skill(), &temp.path, "security", "high", false, false, ""),
+            Ok("medium".to_string())
+        );
+        assert_eq!(
+            packet_effort_value(&skill(), &temp.path, "epoch", "high", false, false, ""),
+            Ok("high".to_string())
+        );
+        assert!(
+            packet_effort_value(&skill(), &temp.path, "epoch", "high", false, true, "").is_err()
+        );
+    }
+
+    #[test]
+    fn packet_effort_detects_reactive_rounds() {
+        let temp = Temp::new("reactive");
+        write_rows(
+            &temp.path,
+            &[row("plan", "ok", "pass"), row("review", "ok", "fail")],
+        );
+        assert_eq!(
+            packet_effort_value(&skill(), &temp.path, "review", "medium", false, false, ""),
+            Ok("high (reactive-round)".to_string())
+        );
+
+        let temp = Temp::new("epoch");
+        let target = temp.path.join("epoch-a.json");
+        fs::write(&target, "{}\n").expect("epoch file");
+        let digest = pytext::sha256_file(&target);
+        write_rows(
+            &temp.path,
+            &[
+                json!({"gate": "epoch", "status": "ok", "verdict": "pass", "file": "epoch-a.json", "file_sha256": digest}),
+                row("plan", "ok", "pass"),
+            ],
+        );
+        assert_eq!(
+            packet_effort_value(&skill(), &temp.path, "security", "high", false, false, ""),
+            Ok("high (reactive-round)".to_string())
+        );
+
+        let temp = Temp::new("forged");
+        write_rows(
+            &temp.path,
+            &[
+                json!({"gate": "epoch", "status": "ok", "verdict": "pass", "file": "epoch-a.json", "file_sha256": "deadbeef"}),
+            ],
+        );
+        assert_eq!(
+            packet_effort_value(&skill(), &temp.path, "review", "medium", false, false, ""),
+            Ok("medium".to_string())
+        );
+    }
+
+    #[test]
+    fn check_packet_effort_enforces_the_header() {
+        let temp = Temp::new("effort-check");
+        let packet = temp.path.join("packet-review.md");
+        let source = temp.path.join("source.md");
+        fs::write(&source, "review body\n").expect("source");
+
+        let write = |header: &str| {
+            fs::write(
+                &packet,
+                format!("Gate: review\nTier: medium\n{header}key: k1\nhead: h\nreview body\n"),
+            )
+            .expect("packet");
+        };
+
+        write("Effort: high (diff-large)\n");
+        assert_eq!(
+            check_packet_effort(
+                &packet,
+                &source,
+                "k1",
+                &strings(&["high"]),
+                &strings(&["diff-large"])
+            ),
+            Ok(())
+        );
+
+        write("Effort: medium\n");
+        let problem = check_packet_effort(
+            &packet,
+            &source,
+            "k1",
+            &strings(&["high"]),
+            &strings(&["diff-large"]),
+        )
+        .expect_err("mismatch");
+        assert!(problem.starts_with("packet Effort header"), "{problem}");
+
+        write("Effort: medium\nEffort: high (diff-large)\n");
+        assert_eq!(
+            check_packet_effort(
+                &packet,
+                &source,
+                "k1",
+                &strings(&["medium", "high"]),
+                &strings(&["diff-large"])
+            ),
+            Err("duplicate Effort header in packet".to_string())
+        );
+
+        write("");
+        assert_eq!(
+            check_packet_effort(&packet, &source, "k1", &strings(&["medium"]), &strings(&[])),
+            Ok(())
+        );
+
+        write("Effort: high (reactive-round)\n");
+        assert_eq!(
+            check_packet_effort(
+                &packet,
+                &source,
+                "k1",
+                &strings(&["high"]),
+                &strings(&["reactive-round"])
+            ),
+            Ok(())
+        );
+
+        fs::write(
+            &packet,
+            "Gate: review\nTier: medium\nEffort: medium\nkey: k1\nhead: h\nreview body\nEffort: high\n",
+        )
+        .expect("packet");
+        assert_eq!(
+            check_packet_effort(&packet, &source, "k1", &strings(&["medium"]), &strings(&[])),
+            Ok(())
+        );
+
+        fs::write(
+            &packet,
+            "Gate: review\nTier: medium\nkey: k1\nEffort: high (diff-large)\nhead: h\nreview body\n",
+        )
+        .expect("packet");
+        assert!(
+            check_packet_effort(&packet, &source, "k1", &strings(&["medium"]), &strings(&[]))
+                .is_err()
+        );
+
+        fs::write(
+            &packet,
+            "Gate: review\nTier: medium\nkey: k1\nhead: h\nother\n",
+        )
+        .expect("packet");
+        assert_eq!(
+            check_packet_effort(&packet, &source, "k1", &strings(&["medium"]), &strings(&[])),
+            Err(
+                "cannot locate the gate source in the packet for the Effort header check"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn short_source_bodies_cannot_hide_a_mismatched_header() {
+        let temp = Temp::new("short-body");
+        let packet = temp.path.join("packet-plan.md");
+        let source = temp.path.join("facts.md");
+        for body in ["plan\n", "Gate: plan\n"] {
+            fs::write(&source, body).expect("source");
+            fs::write(
+                &packet,
+                format!("Gate: plan\nTier: medium\nEffort: medium\nkey: k1\nhead: h\n{body}"),
+            )
+            .expect("packet");
+            let problem = check_packet_effort(
+                &packet,
+                &source,
+                "k1",
+                &strings(&["high"]),
+                &strings(&["arch-trust-state"]),
+            )
+            .expect_err("a short body must not hide the header");
+            assert!(problem.starts_with("packet Effort header"), "{problem}");
+        }
     }
 }

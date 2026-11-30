@@ -9,10 +9,11 @@
 
 /// Version of the CLI contract announced by `ds-skills --contract`.
 ///
-/// Bumped to 2 with the `gate`, `implement` and `premerge` subcommands and the
-/// fail-closed reaper: `scripts/ds-skills.sh` refuses anything older, because a
-/// contract-1 binary has no such subcommand and its reaper fails open.
-pub const CONTRACT: u32 = 2;
+/// Bumped to 3 with `gate packet-effort` and `gate effort-check`: the shell
+/// runners refuse anything older, because a contract-2 binary has no such
+/// subcommand and would fail with an unrecognized-argument error instead of the
+/// fail-closed Effort: header check.
+pub const CONTRACT: u32 = 3;
 
 pub mod depup;
 pub mod evals;
