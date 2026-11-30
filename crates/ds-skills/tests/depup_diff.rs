@@ -140,11 +140,15 @@ case "$1" in
     printf 'uv 0.5.0\n' ;;
 esac
 "#;
+        let gradle = r#"#!/bin/sh
+printf 'Gradle 8.10.2\n'
+"#;
         for (name, body) in [
             ("npm", npm),
             ("pnpm", pnpm),
             ("cargo", cargo),
             ("go", go),
+            ("gradle", gradle),
             ("uv", uv),
         ] {
             let path = bin.join(name);
@@ -354,6 +358,22 @@ fn mixed_read_only_commands_match() {
         let python = run_python(&tools, &state_py, &repo_py, &python_args);
         let rust = run_rust(&tools, &state_rs, &repo_rs, &rust_args);
         compare(&normalizer, &label, &python, &rust);
+        if label == "capabilities" {
+            for (origin, output) in [("python", &python), ("rust", &rust)] {
+                let capabilities = parse_stdout(output);
+                let gradle = &capabilities["tools"]["gradle"];
+                let path = gradle["path"].as_str().unwrap_or_default();
+                assert_eq!(
+                    normalizer.text(path),
+                    "<BIN>/gradle",
+                    "{origin}: capabilities gradle path"
+                );
+                assert_eq!(
+                    gradle["version"], "Gradle 8.10.2",
+                    "{origin}: capabilities gradle version"
+                );
+            }
+        }
     }
 }
 
