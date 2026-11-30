@@ -82,7 +82,7 @@ fresh; pre "bad tier max" max --bootstrap none
 # --- Neon plan lookup: route, model, effort and t3 provenance are all required ---
 badplan() { local d=$1 kv=$2; fresh; : > "$E/gates.log"; mkplan p1 "$kv"; im medium --bootstrap none
   if [ "$IRC" = 2 ] && [ "$(nmodel)" = 0 ]; then ok "plan lookup: $d"; else bad "plan lookup: $d (rc $IRC)"; fi; }
-badplan "route must be neon" route=opus; badplan "model must be the plan model" model=plan-other-model
+badplan "route must be neon" route=wrong-route; badplan "model must be the plan model" model=plan-other-model
 badplan "effort xhigh rejected" effort=xhigh; badplan "effort empty rejected" effort=
 badplan "provenance_mode must be t3-verified" provenance_mode=provisional; badplan "engine must be t3-delegate" engine=claude-delegate
 badplan "driver_kind mismatch rejected" driver_kind=wrong-driver; badplan "driver_kind empty rejected" driver_kind=; badplan "missing account rejected" account=

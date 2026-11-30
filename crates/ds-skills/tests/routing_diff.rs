@@ -90,7 +90,7 @@ const COMMANDS: &[&[&str]] = &[
     &["ui-gate-tsv", "review"],
     &["conductor-tsv"],
     &["effort", "plan", "high"],
-    &["ui-effort", "plan", "medium", "", "opus"],
+    &["ui-effort", "plan", "medium", "", "neon"],
     &["check-triggers", "plan", "arch-trust-state,scope-multi"],
 ];
 
@@ -366,7 +366,7 @@ fn every_command_matches_on_the_real_skill() {
             }
         }
     }
-    for route in ["opus", "neon", "deepseek", "nope"] {
+    for route in ["neon", "deepseek", "nope"] {
         compare(
             &temp,
             "real",
@@ -858,12 +858,9 @@ fn library_surface_matches_routing_json() {
     assert_eq!(plan.model, "gemini-4-neon");
     assert_eq!(plan.driver_kind, "antigravity");
     let ui = ds_skills::routing::gate_contracts(&cfg, "plan", true).expect("ui contracts");
-    assert_eq!(ui.len(), 2);
-    assert_eq!(ui[0].route, "opus");
-    assert_eq!(
-        ds_skills::routing::option_keys(&cfg),
-        vec!["thought_level", "effort"]
-    );
+    assert_eq!(ui.len(), 1);
+    assert_eq!(ui[0].route, "neon");
+    assert_eq!(ds_skills::routing::option_keys(&cfg), vec!["thought_level"]);
     assert_eq!(
         ds_skills::routing::effort_for(&cfg, "review", "low", true, false, None).expect("trigger"),
         "high"
