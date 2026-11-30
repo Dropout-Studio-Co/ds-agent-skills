@@ -127,8 +127,8 @@ fresh; FAKE_TOOLQUOTE=1 FAKE_ACTION="$RES" im medium --bootstrap none
 chk "leak: a tool output quoting the delimiter does not trigger a resume" bash -c "[ $IRC = 0 ] && [ \$(grep -c '^opencode run ' '$T/calls.log') = 2 ] && tail -1 '$E/impl.log' | grep -q '\"status\": \"done\"' && ! grep -q '\"status\": \"failed\"' '$E/impl.log'"
 fresh; FAKE_ACTION="echo b > src/a.txt" FAKE_ERR_RESUME=provider.go-limit im medium --bootstrap none
 chk "resume unavailable: exit 3, cost 0, no failed row" bash -c "[ $IRC = 3 ] && tail -1 '$E/impl.log' | grep -q '\"status\": \"unavailable\"' && tail -1 '$E/impl.log' | grep -q '\"cost_usd\": 0' && ! grep -q '\"status\": \"failed\"' '$E/impl.log' && ls '$E'/impl-*-discarded.patch >/dev/null"
-fresh; IMPL_DEADLINE=3 FAKE_ACTION="echo b > src/a.txt" FAKE_RESUME_SLEEP=60 im medium --bootstrap none
-chk "resume timeout keeps its own timeout reason" bash -c "[ $IRC = 1 ] && tail -1 '$E/impl.log' | grep -q '\"status\": \"failed\", \"reason\": \"timeout' && [ \$(grep -c '^opencode run ' '$T/calls.log') = 3 ] && [ -z \"\$(git -C '$W' status --porcelain --untracked-files=all)\" ]"
+fresh; IMPL_DEADLINE=20 FAKE_ACTION="echo b > src/a.txt; sleep 1" FAKE_RESUME_SLEEP=600 im medium --bootstrap none
+chk "resume timeout keeps its own timeout reason" bash -c "[ $IRC = 1 ] && tail -1 '$E/impl.log' | grep -qE '\"status\": \"failed\", \"reason\": \"timeout after ([1-9]|1[0-9])s\"' && [ \$(grep -c '^opencode run ' '$T/calls.log') = 3 ] && [ -z \"\$(git -C '$W' status --porcelain --untracked-files=all)\" ]"
 # --- not_checked is copied into EVID/impl-<tag>.json ---
 fresh; FAKE_ACTION='printf "{\"status\": \"done\", \"tests_run\": [\"t\"], \"not_checked\": [\"device check\"]}" > .impl/result.json' im medium --bootstrap none
 chk "not_checked copied to EVID/impl-<tag>.json" bash -c "[ $IRC = 0 ] && grep -q '\"not_checked\": \[' '$E'/impl-main-r1-*.json && grep -q 'device check' '$E'/impl-main-r1-*.json"
