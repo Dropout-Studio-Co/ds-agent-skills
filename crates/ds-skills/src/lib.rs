@@ -19,6 +19,7 @@ pub mod evals;
 pub mod gate;
 pub mod implement;
 pub mod premerge;
+pub mod pyargparse;
 pub mod pyjson;
 pub mod pytext;
 pub mod review_task;

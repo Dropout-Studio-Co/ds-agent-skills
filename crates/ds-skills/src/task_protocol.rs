@@ -502,10 +502,19 @@ pub fn read_text(path: &Path) -> Option<String> {
 
 /// Read at most `limit` characters, replacing undecodable bytes like the Python
 /// `open(..., encoding='utf-8', errors='replace')` followed by `read(limit)`.
+///
+/// Python's text mode also translates newlines (universal newlines), because
+/// `open` defaults to `newline=None`: `\r\n` and a lone `\r` become `\n`, and
+/// the `limit` counts those translated characters.
 pub fn read_text_limit(path: &Path, limit: usize) -> Option<String> {
     let file = File::open(path).ok()?;
+    if limit == 0 {
+        return Some(String::new());
+    }
     let mut reader = io::BufReader::new(file);
     let mut out = String::new();
+    let mut emitted = 0usize;
+    let mut pending_cr = false;
     let mut pending: Vec<u8> = Vec::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
@@ -521,23 +530,26 @@ pub fn read_text_limit(path: &Path, limit: usize) -> Option<String> {
         loop {
             match std::str::from_utf8(&data[start..]) {
                 Ok(text) => {
-                    if push_chars(&mut out, text, limit) {
-                        return Some(out);
-                    }
+                    emit_translated(text, &mut pending_cr, &mut out, &mut emitted, limit);
                     break;
                 }
                 Err(error) => {
                     let valid = error.valid_up_to();
                     let text = std::str::from_utf8(&data[start..start + valid])
                         .expect("valid_up_to marks valid UTF-8");
-                    if push_chars(&mut out, text, limit) {
+                    emit_translated(text, &mut pending_cr, &mut out, &mut emitted, limit);
+                    if emitted >= limit {
                         return Some(out);
                     }
                     match error.error_len() {
                         Some(length) => {
-                            if push_chars(&mut out, "\u{fffd}", limit) {
-                                return Some(out);
-                            }
+                            emit_translated(
+                                "\u{fffd}",
+                                &mut pending_cr,
+                                &mut out,
+                                &mut emitted,
+                                limit,
+                            );
                             start += valid + length;
                         }
                         None => {
@@ -548,29 +560,56 @@ pub fn read_text_limit(path: &Path, limit: usize) -> Option<String> {
                 }
             }
         }
+        if emitted >= limit {
+            return Some(out);
+        }
     }
     if !pending.is_empty() {
-        push_chars(&mut out, &String::from_utf8_lossy(&pending), limit);
+        emit_translated(
+            &String::from_utf8_lossy(&pending),
+            &mut pending_cr,
+            &mut out,
+            &mut emitted,
+            limit,
+        );
+    }
+    if pending_cr && emitted < limit {
+        out.push('\n');
     }
     Some(out)
 }
 
-/// Append up to the remaining character budget; returns true when it is spent.
-fn push_chars(out: &mut String, text: &str, limit: usize) -> bool {
-    let used = out.chars().count();
-    if used >= limit {
-        return true;
-    }
-    let remaining = limit - used;
-    let mut taken = 0usize;
+/// Feed decoded text through CPython's universal-newline translation while
+/// enforcing the character budget of `read(limit)`.
+fn emit_translated(
+    text: &str,
+    pending_cr: &mut bool,
+    out: &mut String,
+    emitted: &mut usize,
+    limit: usize,
+) {
     for letter in text.chars() {
-        if taken == remaining {
-            break;
+        if *pending_cr {
+            if *emitted >= limit {
+                return;
+            }
+            out.push('\n');
+            *emitted += 1;
+            *pending_cr = false;
+            if letter == '\n' {
+                continue;
+            }
         }
-        out.push(letter);
-        taken += 1;
+        if letter == '\r' {
+            *pending_cr = true;
+        } else {
+            if *emitted >= limit {
+                return;
+            }
+            out.push(letter);
+            *emitted += 1;
+        }
     }
-    taken == remaining && text.chars().nth(taken).is_some()
 }
 
 /// Read one JSON document; returns `(value, error)` like the Python helper.
@@ -824,9 +863,29 @@ fn user_home(user: &str) -> Option<PathBuf> {
 
 // ------------------------------------------------------------------ python text
 
-// `py_strip` (and the `str.isspace()` set it trims) is shared with the helper
-// ports through [`crate::pytext`], so CPython's whitespace rule exists once.
-use crate::pytext::py_strip;
+/// Python's `str.isspace()`: Unicode whitespace, including `\x1c`-`\x1f`, which
+/// Rust's `char::is_whitespace` leaves out.
+pub fn py_is_space(letter: char) -> bool {
+    matches!(
+        letter,
+        '\u{9}'..='\u{d}'
+            | '\u{1c}'..='\u{20}'
+            | '\u{85}'
+            | '\u{a0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200a}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202f}'
+            | '\u{205f}'
+            | '\u{3000}'
+    )
+}
+
+/// Python's `str.strip()`.
+pub fn py_strip(text: &str) -> &str {
+    text.trim_matches(py_is_space)
+}
 
 /// Regex class body matching exactly Python's `\s`.
 const PY_SPACE_CLASS: &str = r"\x09-\x0d\x1c-\x1f \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}";
@@ -834,6 +893,102 @@ const PY_SPACE_CLASS: &str = r"\x09-\x0d\x1c-\x1f \x{85}\x{a0}\x{1680}\x{2000}-\
 /// Python's `(?i)[a-z]` as a class body: the 52 ASCII letters plus the four
 /// characters CPython's case-insensitive fixes map onto `i`, `s` and `k`.
 const PY_ICASE_ALPHA: &str = r"a-zA-Z\u{130}\u{131}\u{17f}\u{212a}";
+
+/// Code-point ranges where Python's `str.isdecimal()` is true.
+///
+/// Dumped from the interpreter the differential tests run against. Every range
+/// is a whole number of decades, so `int()` reads a character as
+/// `(code - range_start) % 10`; Rust has no equivalent look-up.
+const PY_DECIMAL_RANGES: &[(u32, u32)] = &[
+    (0x30, 0x39),
+    (0x660, 0x669),
+    (0x6f0, 0x6f9),
+    (0x7c0, 0x7c9),
+    (0x966, 0x96f),
+    (0x9e6, 0x9ef),
+    (0xa66, 0xa6f),
+    (0xae6, 0xaef),
+    (0xb66, 0xb6f),
+    (0xbe6, 0xbef),
+    (0xc66, 0xc6f),
+    (0xce6, 0xcef),
+    (0xd66, 0xd6f),
+    (0xde6, 0xdef),
+    (0xe50, 0xe59),
+    (0xed0, 0xed9),
+    (0xf20, 0xf29),
+    (0x1040, 0x1049),
+    (0x1090, 0x1099),
+    (0x17e0, 0x17e9),
+    (0x1810, 0x1819),
+    (0x1946, 0x194f),
+    (0x19d0, 0x19d9),
+    (0x1a80, 0x1a89),
+    (0x1a90, 0x1a99),
+    (0x1b50, 0x1b59),
+    (0x1bb0, 0x1bb9),
+    (0x1c40, 0x1c49),
+    (0x1c50, 0x1c59),
+    (0xa620, 0xa629),
+    (0xa8d0, 0xa8d9),
+    (0xa900, 0xa909),
+    (0xa9d0, 0xa9d9),
+    (0xa9f0, 0xa9f9),
+    (0xaa50, 0xaa59),
+    (0xabf0, 0xabf9),
+    (0xff10, 0xff19),
+    (0x104a0, 0x104a9),
+    (0x10d30, 0x10d39),
+    (0x10d40, 0x10d49),
+    (0x11066, 0x1106f),
+    (0x110f0, 0x110f9),
+    (0x11136, 0x1113f),
+    (0x111d0, 0x111d9),
+    (0x112f0, 0x112f9),
+    (0x11450, 0x11459),
+    (0x114d0, 0x114d9),
+    (0x11650, 0x11659),
+    (0x116c0, 0x116c9),
+    (0x116d0, 0x116e3),
+    (0x11730, 0x11739),
+    (0x118e0, 0x118e9),
+    (0x11950, 0x11959),
+    (0x11bf0, 0x11bf9),
+    (0x11c50, 0x11c59),
+    (0x11d50, 0x11d59),
+    (0x11da0, 0x11da9),
+    (0x11de0, 0x11de9),
+    (0x11f50, 0x11f59),
+    (0x16130, 0x16139),
+    (0x16a60, 0x16a69),
+    (0x16ac0, 0x16ac9),
+    (0x16b50, 0x16b59),
+    (0x16d70, 0x16d79),
+    (0x1ccf0, 0x1ccf9),
+    (0x1d7ce, 0x1d7ff),
+    (0x1e140, 0x1e149),
+    (0x1e2f0, 0x1e2f9),
+    (0x1e4f0, 0x1e4f9),
+    (0x1e5f1, 0x1e5fa),
+    (0x1e950, 0x1e959),
+    (0x1fbf0, 0x1fbf9),
+];
+
+/// Python's `str.isdecimal()` value of one character.
+pub fn py_decimal_value(letter: char) -> Option<u32> {
+    let code = letter as u32;
+    let index = PY_DECIMAL_RANGES.binary_search_by(|(start, end)| {
+        if code < *start {
+            std::cmp::Ordering::Greater
+        } else if code > *end {
+            std::cmp::Ordering::Less
+        } else {
+            std::cmp::Ordering::Equal
+        }
+    });
+    let (start, _) = PY_DECIMAL_RANGES[index.ok()?];
+    Some((code - start) % 10)
+}
 
 /// Regex class body for Python's `\w`: alphanumerics plus the underscore.
 ///
@@ -857,6 +1012,140 @@ static PY_WORD_CLASS: LazyLock<String> = LazyLock::new(|| {
 /// Regex matching exactly Python's `\W`.
 static PY_NONWORD_CLASS: LazyLock<String> = LazyLock::new(|| format!("[^{}]", *PY_WORD_CLASS));
 
+/// The `regex` class body that matches exactly Python's `\w`, for patterns that
+/// must reproduce a CPython match. Never hand-roll this: Rust's `\w` also
+/// accepts marks and join controls, and `char::is_alphanumeric` follows a
+/// different Unicode property.
+pub fn py_word_class() -> &'static str {
+    PY_WORD_CLASS.as_str()
+}
+
+/// The `regex` class body that matches exactly Python's `\W`.
+pub fn py_nonword_class() -> &'static str {
+    PY_NONWORD_CLASS.as_str()
+}
+
+/// The `regex` class body that matches exactly Python's `(?i)[a-z]`.
+pub fn py_icase_alpha() -> &'static str {
+    PY_ICASE_ALPHA
+}
+
+/// Python's `\s` as a `regex` class body.
+pub fn py_space_class() -> &'static str {
+    PY_SPACE_CLASS
+}
+
+/// Python's `str.isalnum()`, the basis of `\w`.
+pub fn py_isalnum(letter: char) -> bool {
+    let code = letter as u32;
+    crate::wordtable::ALNUM
+        .binary_search_by(|(start, end)| {
+            if code < *start {
+                std::cmp::Ordering::Greater
+            } else if code > *end {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+/// Python's `\w`: `str.isalnum() or letter == '_'`.
+pub fn py_is_word(letter: char) -> bool {
+    letter == '_' || py_isalnum(letter)
+}
+
+/// Python `int(text)`: optional surrounding whitespace, an optional sign, and
+/// decimal digits separated by single underscores (Unicode decimal digits are
+/// read by value), saturating at the `i64` range.
+///
+/// `int()` strips Unicode `White_Space` only. That is Rust's `char::is_whitespace`
+/// exactly, and it is narrower than `str.strip()`: CPython's `str.isspace()` also
+/// accepts the four separators `\x1c`-`\x1f`, which `int()` rejects.
+pub fn py_int_i64(value: &str) -> Option<i64> {
+    let text = value.trim_matches(char::is_whitespace);
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    if digits.is_empty() || digits.starts_with('_') || digits.ends_with('_') {
+        return None;
+    }
+    let mut total: i64 = 0;
+    let mut previous_underscore = false;
+    for letter in digits.chars() {
+        if letter == '_' {
+            if previous_underscore {
+                return None;
+            }
+            previous_underscore = true;
+            continue;
+        }
+        let digit = py_decimal_value(letter)?;
+        previous_underscore = false;
+        total = total.saturating_mul(10).saturating_add(i64::from(digit));
+    }
+    if previous_underscore {
+        return None;
+    }
+    Some(if negative { -total } else { total })
+}
+
+/// Python's `$` without `re.MULTILINE`: end of text, or just before one final
+/// `\n`. Rust's `regex` `$` never matches before a trailing newline.
+pub const PY_DOLLAR: &str = r"\n?$";
+
+/// Python's `str.splitlines()`.
+///
+/// Splits on every line boundary CPython recognises, not just `\n`: `\r`,
+/// `\r\n`, `\v`, `\f`, `\x1c`-`\x1e`, `\x85`, `\u{2028}` and `\u{2029}`.
+pub fn py_splitlines(value: &str) -> Vec<String> {
+    let letters: Vec<char> = value.chars().collect();
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut index = 0;
+    while index < letters.len() {
+        let letter = letters[index];
+        index += 1;
+        match letter {
+            '\r' => {
+                if index < letters.len() && letters[index] == '\n' {
+                    index += 1;
+                }
+                lines.push(std::mem::take(&mut current));
+            }
+            '\n' | '\u{b}' | '\u{c}' | '\u{1c}' | '\u{1d}' | '\u{1e}' | '\u{85}' | '\u{2028}'
+            | '\u{2029}' => lines.push(std::mem::take(&mut current)),
+            other => current.push(other),
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+/// Python's `re.I` folding of two characters, i.e. whether `re.fullmatch`
+/// against a literal `right` matches `left`.
+///
+/// CPython 3.15 folds a fourth ASCII range (`\u{130}`, `\u{131}`, `\u{17f}`,
+/// `\u{212a}`) so `K` matches U+212A, `s` matches U+017F and `i` matches
+/// U+0130/U+0131. `char::eq_ignore_ascii_case` misses all four.
+pub fn py_icase_eq(left: char, right: char) -> bool {
+    py_fold(left) == py_fold(right)
+}
+
+/// The canonical form CPython's `re.I` compares.
+pub fn py_fold(letter: char) -> char {
+    match letter {
+        '\u{212a}' => 'k',
+        '\u{17f}' => 's',
+        '\u{130}' | '\u{131}' => 'i',
+        other => other.to_ascii_lowercase(),
+    }
+}
+
 /// One ASCII letter as Python's `(?i)` matches it.
 fn icase_letter(letter: char) -> String {
     if !letter.is_ascii_lowercase() {
@@ -873,6 +1162,11 @@ fn icase_letter(letter: char) -> String {
     }
     class.push(']');
     class
+}
+
+/// Rewrite an ASCII keyword so no `(?i)` is needed and Python's folding is kept.
+pub fn py_icase_pattern(text: &str) -> String {
+    icase(text)
 }
 
 /// Rewrite an ASCII keyword so no `(?i)` is needed and Python's folding is kept.
@@ -2067,6 +2361,10 @@ struct JsonSyntaxError {
 ///
 /// Returns `None` when the text is valid for Python, which only happens for the
 /// documents `serde_json` rejects but CPython accepts (a lone surrogate escape).
+pub fn json_error_message(text: &str) -> Option<String> {
+    python_json_error(text)
+}
+
 fn python_json_error(text: &str) -> Option<String> {
     let chars: Vec<char> = text.chars().collect();
     match scan_document(&chars) {
@@ -2545,14 +2843,117 @@ mod tests {
     }
 
     #[test]
-    fn push_chars_respects_the_limit() {
+    fn emit_translated_respects_the_limit_and_newlines() {
         let mut out = String::new();
-        assert!(!push_chars(&mut out, "abc", 5));
+        let mut emitted = 0;
+        let mut pending_cr = false;
+        emit_translated("abc", &mut pending_cr, &mut out, &mut emitted, 5);
         assert_eq!(out, "abc");
-        assert!(push_chars(&mut out, "defg", 5));
+        assert_eq!(emitted, 3);
+        emit_translated("defg", &mut pending_cr, &mut out, &mut emitted, 5);
         assert_eq!(out, "abcde");
-        let mut empty = String::new();
-        assert!(push_chars(&mut empty, "abc", 0));
-        assert_eq!(empty, "");
+        assert_eq!(emitted, 5);
+
+        let mut translated = String::new();
+        let mut count = 0;
+        let mut cr = false;
+        emit_translated("a\r\nb\rc", &mut cr, &mut translated, &mut count, 10);
+        assert_eq!(translated, "a\nb\nc");
+        assert!(!cr);
+        assert_eq!(count, 5);
+    }
+
+    #[test]
+    fn emit_translated_flushes_a_pending_carriage_return_at_the_limit() {
+        let mut out = String::new();
+        let mut emitted = 0;
+        let mut pending_cr = false;
+        emit_translated("a\r", &mut pending_cr, &mut out, &mut emitted, 2);
+        assert_eq!(out, "a");
+        assert!(pending_cr);
+        emit_translated("b", &mut pending_cr, &mut out, &mut emitted, 2);
+        assert_eq!(out, "a\n");
+        assert_eq!(emitted, 2);
+    }
+
+    #[test]
+    fn py_decimal_value_reads_unicode_decimal_digits() {
+        assert_eq!(py_decimal_value('0'), Some(0));
+        assert_eq!(py_decimal_value('9'), Some(9));
+        assert_eq!(py_decimal_value('\u{665}'), Some(5));
+        assert_eq!(py_decimal_value('\u{ff15}'), Some(5));
+        assert_eq!(py_decimal_value('\u{1d7ce}'), Some(0));
+        assert_eq!(py_decimal_value('a'), None);
+        assert_eq!(py_decimal_value('\u{bd}'), None);
+    }
+
+    #[test]
+    fn py_int_i64_matches_python_int_parsing() {
+        assert_eq!(py_int_i64("0"), Some(0));
+        assert_eq!(py_int_i64("+7"), Some(7));
+        assert_eq!(py_int_i64("-42"), Some(-42));
+        assert_eq!(py_int_i64("1_000"), Some(1000));
+        assert_eq!(py_int_i64(" 42 "), Some(42));
+        assert_eq!(py_int_i64("\u{663}_\u{664}"), Some(34));
+        assert_eq!(py_int_i64(""), None);
+        assert_eq!(py_int_i64("+"), None);
+        assert_eq!(py_int_i64("_1"), None);
+        assert_eq!(py_int_i64("1_"), None);
+        assert_eq!(py_int_i64("1__2"), None);
+        assert_eq!(py_int_i64("12a"), None);
+        assert_eq!(py_int_i64("\u{1c}1"), None);
+    }
+
+    #[test]
+    fn py_isalnum_and_py_is_word_follow_cpython() {
+        assert!(py_isalnum('a'));
+        assert!(py_isalnum('A'));
+        assert!(py_isalnum('0'));
+        assert!(py_isalnum('\u{e9}'));
+        assert!(!py_isalnum('_'));
+        assert!(!py_isalnum(' '));
+        assert!(!py_isalnum('\u{1f600}'));
+        assert!(py_is_word('_'));
+        assert!(py_is_word('a'));
+        assert!(!py_is_word('-'));
+        assert_eq!(py_word_class(), py_word_class());
+        assert!(py_nonword_class().starts_with("[^"));
+        assert!(py_icase_alpha().contains("212a"));
+        assert!(py_space_class().contains("2000"));
+    }
+
+    #[test]
+    fn py_splitlines_splits_on_every_cpython_boundary() {
+        assert_eq!(py_splitlines("a\r\nb\rc\nd"), ["a", "b", "c", "d"]);
+        assert_eq!(py_splitlines("a\n"), ["a"]);
+        assert!(py_splitlines("").is_empty());
+        assert_eq!(py_splitlines("\n"), [""]);
+        assert_eq!(
+            py_splitlines("a\u{b}b\u{c}c\u{85}d\u{2028}e\u{2029}f"),
+            ["a", "b", "c", "d", "e", "f"]
+        );
+    }
+
+    #[test]
+    fn py_icase_eq_folds_like_cpython_regex() {
+        assert!(py_icase_eq('k', '\u{212a}'));
+        assert!(py_icase_eq('K', '\u{212a}'));
+        assert!(py_icase_eq('s', '\u{17f}'));
+        assert!(py_icase_eq('i', '\u{130}'));
+        assert!(py_icase_eq('i', '\u{131}'));
+        assert!(py_icase_eq('A', 'a'));
+        assert!(!py_icase_eq('a', 'b'));
+        assert_eq!(py_icase_pattern("ab"), "[aA][bB]");
+        assert_eq!(PY_DOLLAR, r"\n?$");
+    }
+
+    #[test]
+    fn json_error_message_formats_like_cpython() {
+        assert_eq!(json_error_message("{\"a\": 1}"), None);
+        let message = json_error_message("{\"a\": }").expect("syntax error");
+        assert!(
+            message.starts_with("Expecting value: line 1 column 7"),
+            "{message}"
+        );
     }
 }

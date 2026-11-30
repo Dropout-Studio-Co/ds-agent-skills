@@ -632,6 +632,13 @@ fn non_finite(spelling: &str) -> Value {
     ))
 }
 
+/// A number carrying CPython's spelling of a non-finite float (`Infinity`,
+/// `-Infinity` or `NaN`), for callers outside this module that need the same
+/// `arbitrary_precision` representation [`loads_cpython`] produces.
+pub fn non_finite_number(spelling: &str) -> Value {
+    non_finite(spelling)
+}
+
 /// Python's default separators depend on whether output is indented.
 fn separators(opts: &DumpOpts) -> (&str, &str) {
     match &opts.separators {

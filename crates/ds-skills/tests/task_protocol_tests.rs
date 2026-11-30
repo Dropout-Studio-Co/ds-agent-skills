@@ -690,6 +690,13 @@ fn read_text_and_read_json_match_python_semantics() {
     assert_eq!(read_text_limit(&text, 0).as_deref(), Some(""));
     assert_eq!(read_text(&temp.join("missing.txt")), None);
 
+    let windows = temp.join("windows.txt");
+    write_file(&windows, "a\r\nb\rc\r");
+    assert_eq!(read_text(&windows).as_deref(), Some("a\nb\nc\n"));
+    assert_eq!(read_text_limit(&windows, 4).as_deref(), Some("a\nb\n"));
+    assert_eq!(read_text_limit(&windows, 5).as_deref(), Some("a\nb\nc"));
+    assert_eq!(read_text_limit(&windows, 6).as_deref(), Some("a\nb\nc\n"));
+
     let invalid = temp.join("invalid.bin");
     fs::write(&invalid, b"a\xffb\xe2\x82A\xe0\x80\x80\xf0\x9f").expect("binary fixture");
     assert_eq!(
