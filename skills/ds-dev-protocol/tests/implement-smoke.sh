@@ -2,13 +2,11 @@
 # tests/implement-smoke.sh - fakes-only tests for the routing-driven scripts/implement.sh; temp HOME, no model call, no network.
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P); IM=$ROOT/scripts/implement.sh
-T=$(mktemp -d "${TMPDIR:-/tmp}/impl-smoke.XXXXXX"); T=$(cd "$T" && pwd -P); FAILED=0 OUTSIDE=0
-trap '[ "$OUTSIDE" = 0 ] || kill "$OUTSIDE" 2>/dev/null; rm -rf "$T"' EXIT
+T=$(mktemp -d "${TMPDIR:-/tmp}/impl-smoke.XXXXXX"); T=$(cd "$T" && pwd -P); FAILED=0 OUTSIDE=0; trap '[ "$OUTSIDE" = 0 ] || kill "$OUTSIDE" 2>/dev/null; rm -rf "$T"' EXIT
 ok() { printf 'ok   impl: %s\n' "$1"; }; bad() { printf 'FAIL impl: %s\n' "$1"; FAILED=1; [ -z "${CI:-}" ] || [ ! -f "$T/out" ] || sed 's/^/  | /' "$T/out" | tail -n 20; }
 chk() { local d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
 . "$(dirname "$0")/ds-skills-env.sh"; rt() { ds_skills routing --skill-dir "$ROOT" "$@"; }; IFS=$'\t' read -r IR IP IMDL ID IE IPIN IDK ICM <<< "$(rt impl-tsv)"; IFS=$'\t' read -r PN PR PM PO PDK <<< "$(rt gate-tsv plan)"
-export T HOME=$T/home; EVR=$HOME/.local/state/dev-evidence; E=$EVR/task
-PLANEFF=$(rt effort plan medium); PA0=neon-a; PMODEL=$PM
+export T HOME=$T/home; EVR=$HOME/.local/state/dev-evidence; E=$EVR/task; PLANEFF=$(rt effort plan medium); PA0=neon-a; PMODEL=$PM
 export DEF_PROVIDER="$IP" DEF_ID="$ID" DEF_VARIANT="$IE" PM PR PA0 PDK PLANEFF
 mkdir -p "$E" "$T/bin" "$T/oc" "$T/sys"; ln -s "$(command -v python3)" "$T/sys/python3"; TO=$(command -v timeout) || { echo "implement-smoke: timeout(1) not on PATH" >&2; exit 1; }; case $TO in /usr/bin/timeout|/bin/timeout) ;; *) ln -s "$TO" "$T/sys/timeout" ;; esac
 cat > "$T/oc/opencode" <<'FAKE'
@@ -34,7 +32,7 @@ elif [ "$resume" = 1 ]; then c=${FAKE_RESUME_COST:-0}; [ -z "${FAKE_RESUME_ACTIO
 else [ -z "${FAKE_ACTION:-}" ] || eval "$FAKE_ACTION"; fi
 case $n in
   1) [ -z "${FAKE_PROBE_LEAK:-}" ] || leak=1 ;;
-  3) [ -z "${FAKE_LEAK_RESUME:-}" ] || leak=1; [ -z "${FAKE_RESUME_SLEEP:-}" ] || exec sleep "$FAKE_RESUME_SLEEP" ;;
+  3) [ -z "${FAKE_LEAK_RESUME:-}" ] || leak=1; [ -z "${FAKE_RESUME_SLEEP:-}" ] || exec sleep "$FAKE_RESUME_SLEEP"; [ -z "${FAKE_DEEP_RESUME:-}" ] || python3 -c 'print("{\"type\": \"tool\", \"part\": {\"input\": " + "[" * 600 + "]" * 600 + "}}")' ;;
   *) [ -z "${FAKE_LEAK:-}" ] || leak=1 ;;
 esac
 # A leak is the delimiter in THIS turn's own assistant text; a tool output quoting it is not.
@@ -44,15 +42,15 @@ printf '{"type": "step_finish", "sessionID": "%s", "part": {"cost": %s}}\n' "$id
 FAKE
 REAL_LSOF=$(command -v lsof) || { echo "implement-smoke: lsof not on PATH" >&2; exit 1; }; export REAL_LSOF; cat > "$T/bin/lsof" <<'FAKE'
 #!/bin/bash
-# Claim one process that can never be signalled (above the PID ceiling, not ours), so the reaper must fail closed.
-[ -e "$T/taint" ] && printf 'p999999\nn%s\n' "$W"; exec "$REAL_LSOF" "$@"
+# Claim one process that can never be signalled (above the PID ceiling, not ours), so the reaper must fail closed; $T/nolsof makes it fail with no list at all.
+[ -e "$T/nolsof" ] && exit 127; [ -e "$T/taint" ] && printf 'p999999\nn%s\n' "$W"; exec "$REAL_LSOF" "$@"
 FAKE
+printf '#!/bin/bash\n[ -e "$T/nops" ] && exit 127\nexec "%s" "$@"\n' "$(command -v ps)" > "$T/bin/ps"
 chmod +x "$T/bin"/* "$T/oc"/*
-export W=$T/wt; R=$T/repo; git init -q -b main "$R"; mkdir -p "$R/src" "$R/tests"
-printf 'a\n' > "$R/src/a.txt"; printf "it('x', () => {})\n" > "$R/tests/a.test.js"; printf '{"devDependencies": {}}\n' > "$R/package.json"
-printf 'lock\n' > "$R/bun.lock"; printf '*.ok\nignored.txt\n' > "$R/.gitignore"
-git -C "$R" add -A; git -C "$R" -c user.name=t -c user.email=t@e commit -qm base; git -C "$R" worktree add -q --detach "$W"
-# mkplan NAME [field=value ...]: a T3-verified Neon plan row (route/model/provenance/engine) that implement_lib.py accepts.
+export W=$T/wt; R=$T/repo; git init -q -b main "$R"; mkdir -p "$R/src" "$R/tests"; printf 'a\n' > "$R/src/a.txt"
+printf "it('x', () => {})\n" > "$R/tests/a.test.js"; printf '{"devDependencies": {}}\n' > "$R/package.json"; printf 'lock\n' > "$R/bun.lock"
+printf '*.ok\nignored.txt\n' > "$R/.gitignore"; git -C "$R" add -A; git -C "$R" -c user.name=t -c user.email=t@e commit -qm base; git -C "$R" worktree add -q --detach "$W"
+# mkplan NAME [field=value ...]: a T3-verified Neon plan row (route/model/provenance/engine) that `ds-skills implement plan` accepts.
 mkplan() { local f=plan-$1.json; shift; local fs fld
   printf '{"structured_output": {"gate": "plan", "tier": "medium", "acceptance_criteria": ["ac"], "design": "d-%s", "files": ["src/a.txt", "src/b.txt", "tests/", "docs/", "package.json", "bun.lock", ".github/"], "tests": ["t"]}}\n' "${f%.json}" > "$E/$f"; fs=$(shasum -a 256 "$E/$f" | awk '{print $1}')
   python3 - "$E/gates.log" "$f" "$fs" "$@" <<'PY'
@@ -65,11 +63,10 @@ for kv in sys.argv[4:]:
 open(p, "a").write(json.dumps(d) + "\n")
 PY
 }
-fresh() { rm -f "$T/taint" "$T/runseq"; git -C "$W" reset -q --hard; git -C "$W" clean -qffdx; rm -rf "$E"; mkdir -p "$E"; mkplan p1; : > "$T/calls.log"; unset FAKE_ACTION FAKE_RESUME_ACTION FAKE_COST FAKE_RESUME_COST FAKE_ERR FAKE_ERR_RESUME FAKE_PROBE_MODEL FAKE_PROBE_LEAK FAKE_LEAK FAKE_LEAK_RESUME FAKE_TIN FAKE_TOOLQUOTE FAKE_RESUME_SLEEP IMPL_DEADLINE NOOC NOEV CWD XDG_CACHE_HOME XDG_STATE_HOME; }
+fresh() { rm -f "$T/taint" "$T/nolsof" "$T/nops" "$T/runseq"; git -C "$W" reset -q --hard; git -C "$W" clean -qffdx; rm -rf "$E"; mkdir -p "$E"; mkplan p1; : > "$T/calls.log"; unset FAKE_ACTION FAKE_RESUME_ACTION FAKE_COST FAKE_RESUME_COST FAKE_ERR FAKE_ERR_RESUME FAKE_PROBE_MODEL FAKE_PROBE_LEAK FAKE_LEAK FAKE_LEAK_RESUME FAKE_DEEP_RESUME FAKE_TIN FAKE_TOOLQUOTE FAKE_RESUME_SLEEP IMPL_DEADLINE NOOC NOEV CWD XDG_CACHE_HOME XDG_STATE_HOME; }
 im() { local p="$T/bin:$T/sys:/usr/bin:/bin:/usr/sbin:/sbin"; [ -n "${NOOC:-}" ] || p="$T/oc:$p"
   ( cd "${CWD:-$W}" && if [ -z "${NOEV:-}" ]; then export EVID=$E; else unset EVID; fi; PATH=$p bash "$IM" "$@" ) > "$T/out" 2>&1; IRC=$?; }
 nmodel() { grep -cE '^(opencode|claude) ' "$T/calls.log"; }
-runs() { grep -c '^opencode run ' "$T/calls.log"; }
 clean() { [ -z "$(git -C "$W" status --porcelain --untracked-files=all)" ]; }
 RES='printf "{\"status\": \"done\", \"tests_run\": [\"t\"], \"not_checked\": []}" > .impl/result.json'; SK=it.sk
 # --- preconditions: exit 2, no opencode call ---
@@ -106,7 +103,7 @@ MR=$(grep -- '--agent implementer ' "$T/calls.log")
 chk "happy: env inherited (XDG/TMPDIR not redirected)" bash -c "printf '%s' \"\$1\" | grep -qF -- 'cfg=$ROOT/opencode free=1 cc=1 xdg=$T/xc state=$T/xs tmp=$T/tmpx'" _ "$MR"
 chk "happy: export cwd is not the worktree" bash -c "! grep '^opencode session export' '$T/calls.log' | grep -q 'pwd=$W\$'"
 chk "happy: log start then implementer done" bash -c "head -1 '$E/impl.log' | grep -q '\"status\": \"start\"' && tail -1 '$E/impl.log' | grep -q '\"route\": \"$IR\", \"model\": \"$IMDL\", \"effort\": \"$IE\", \"status\": \"done\"'"
-chk "happy: result in EVID, .impl gone, ignored gone, change kept" bash -c "ls '$E'/impl-main-r1-*-result.json && test ! -e '$W/.impl' && test ! -e '$W/ignored.txt' && grep -q b '$W/src/a.txt'"; chk "no other DeepSeek variant in the scripts" bash -c "! grep -qE '#(medium|low|max)' '$IM' '$ROOT/scripts/implement_lib.py'"
+chk "happy: result in EVID, .impl gone, ignored gone, change kept" bash -c "ls '$E'/impl-main-r1-*-result.json && test ! -e '$W/.impl' && test ! -e '$W/ignored.txt' && grep -q b '$W/src/a.txt'"; chk "no other DeepSeek variant in the scripts" bash -c "! grep -qE '#(medium|low|max)' '$IM' '$CRATE/src/implement.rs'"
 # --- DeepSeek High only: unavailability exits 3 with zero claude calls ---
 unavail() { local d=$1; shift; im medium --bootstrap none; if [ "$IRC" = 3 ] && ! grep -q '^claude' "$T/calls.log" && tail -1 "$E/impl.log" | grep -q "\"route\": \"$IR\".*\"model\": \"$IMDL\".*\"effort\": \"$IE\".*\"status\": \"unavailable\""; then ok "unavailable: $d"; else bad "unavailable: $d (rc $IRC)"; fi; }
 fresh; NOOC=1 unavail "opencode not on PATH"
@@ -127,6 +124,7 @@ fresh; FAKE_TOOLQUOTE=1 FAKE_ACTION="$RES" im medium --bootstrap none
 chk "leak: a tool output quoting the delimiter does not trigger a resume" bash -c "[ $IRC = 0 ] && [ \$(grep -c '^opencode run ' '$T/calls.log') = 2 ] && tail -1 '$E/impl.log' | grep -q '\"status\": \"done\"' && ! grep -q '\"status\": \"failed\"' '$E/impl.log'"
 fresh; FAKE_ACTION="echo b > src/a.txt" FAKE_ERR_RESUME=provider.go-limit im medium --bootstrap none
 chk "resume unavailable: exit 3, cost 0, no failed row" bash -c "[ $IRC = 3 ] && tail -1 '$E/impl.log' | grep -q '\"status\": \"unavailable\"' && tail -1 '$E/impl.log' | grep -q '\"cost_usd\": 0' && ! grep -q '\"status\": \"failed\"' '$E/impl.log' && ls '$E'/impl-*-discarded.patch >/dev/null"
+for d in "provider error:FAKE_ERR_RESUME=provider.go-limit" "cost 99:FAKE_RESUME_COST=99"; do fresh; export "${d#*:}"; FAKE_ACTION="echo b > src/a.txt" FAKE_DEEP_RESUME=1 im medium --bootstrap none; chk "resume: a 600-deep events line cannot hide ${d%%:*}" bash -c "[ $IRC = 3 ] && tail -1 '$E/impl.log' | grep -q '\"status\": \"unavailable\"' && ! grep -q '\"status\": \"done\"' '$E/impl.log'"; done
 fresh; IMPL_DEADLINE=20 FAKE_ACTION="echo b > src/a.txt; sleep 1" FAKE_RESUME_SLEEP=600 im medium --bootstrap none
 chk "resume timeout keeps its own timeout reason" bash -c "[ $IRC = 1 ] && tail -1 '$E/impl.log' | grep -qE '\"status\": \"failed\", \"reason\": \"timeout after ([1-9]|1[0-9])s\"' && [ \$(grep -c '^opencode run ' '$T/calls.log') = 3 ] && [ -z \"\$(git -C '$W' status --porcelain --untracked-files=all)\" ]"
 # --- not_checked is copied into EVID/impl-<tag>.json ---
@@ -135,8 +133,7 @@ chk "not_checked copied to EVID/impl-<tag>.json" bash -c "[ $IRC = 0 ] && grep -
 fresh; FAKE_ACTION='printf "{\"status\": \"done\", \"not_checked\": \"none\"}" > .impl/result.json' im medium --bootstrap none
 chk "not_checked must be a list" bash -c "[ $IRC = 1 ] && tail -1 '$E/impl.log' | grep -q 'not_checked'"
 # --- outcome checks: exit 1, failed, clean tree, patch saved ---
-fcase() { fresh; FAKE_ACTION=$2 im medium --bootstrap none
-  if [ "$IRC" = 1 ] && tail -1 "$E/impl.log" | grep -q '"status": "failed"' && clean && ls "$E"/impl-*-discarded.patch >/dev/null 2>&1; then ok "fail: $1"; else bad "fail: $1 (rc $IRC)"; fi; }
+fcase() { fresh; FAKE_ACTION=$2 im medium --bootstrap none; if [ "$IRC" = 1 ] && tail -1 "$E/impl.log" | grep -q '"status": "failed"' && clean && ls "$E"/impl-*-discarded.patch >/dev/null 2>&1; then ok "fail: $1"; else bad "fail: $1 (rc $IRC)"; fi; }
 fcase "no result.json" "echo b > src/a.txt; :"
 fcase "path outside the plan files" "echo b > other.txt; $RES"
 fcase ".github file matched only by a directory entry" "mkdir -p .github/workflows; echo x > .github/workflows/x.yml; $RES"
@@ -165,6 +162,10 @@ fresh; FAKE_ACTION="echo planted > src/a.txt; touch '$T/taint'; $RES" im medium 
 chk "survivor after the main run: exit 6, failed row, no result copy, no patch, no bootstrap" bash -c "[ $IRC = 6 ] && tail -1 '$E/impl.log' | grep -q '\"route\": \"deepseek\".*\"status\": \"failed\", \"reason\": \"worktree processes survived' && ! ls '$E'/impl-*-result.json '$E'/*discarded.patch && test ! -e '$T/boot3' && grep -q planted '$W/src/a.txt'"
 fresh; echo '{"status": "start", "step": "main"}' >> "$E/impl.log"; echo junk > "$W/junk.txt"; touch "$T/taint"; im --discard --bootstrap "touch $T/boot4"
 chk "survivor on --discard: exit 6, no reset, no bootstrap" bash -c "[ $IRC = 6 ] && test -e '$W/junk.txt' && test ! -e '$T/boot4'"
+fresh; touch "$T/nolsof"; FAKE_ACTION="$RES" im medium --bootstrap none
+chk "reaper: an lsof that cannot list processes taints the worktree" bash -c "[ $IRC = 6 ] && grep -q 'lsof cannot list processes' '$T/out' && tail -1 '$E/impl.log' | grep -q '\"reason\": \"the process reaper could not confirm'"
+fresh; touch "$T/nops"; FAKE_ACTION="$RES" im medium --bootstrap none
+chk "reaper: a ps that cannot report the parent chain taints the worktree" bash -c "[ $IRC = 6 ] && grep -q 'ps cannot report the parent chain' '$T/out' && tail -1 '$E/impl.log' | grep -q '\"reason\": \"the process reaper could not confirm'"
 # --- rounds, discard, check ---
 fresh; PS=$(shasum -a 256 "$E/plan-p1.json" | awk '{print $1}'); for i in 1 2 3; do printf '{"step": "main", "round": %s, "plan_sha256": "%s", "route": "deepseek", "status": "failed"}\n' "$i" "$PS" >> "$E/impl.log"; done
 im medium --bootstrap none; chk "round cap: exit 4, no model call, no do-it-yourself" bash -c "[ $IRC = 4 ] && [ \$(grep -cE '^(opencode|claude) ' '$T/calls.log') = 0 ] && ! grep -q 'implement the step yourself' '$IM'"
@@ -186,15 +187,14 @@ TDH="## tdd skill (reference for writing the Tests; the rules above, the plan an
 mkdir -p "$T/sk/ds-dev-protocol" "$T/sk/tdd"; cp "$ROOT/implementer-brief.md" "$T/sk/ds-dev-protocol/implementer-brief.md"
 { printf -- '---\nname: tdd\ndescription: x\n---\n'; echo TDD-BODY-MARK; } > "$T/sk/tdd/SKILL.md"
 echo TESTS-MARK > "$T/sk/tdd/tests.md"; echo MOCK-MARK > "$T/sk/tdd/mocking.md"; echo NOTE-MARK > "$T/notes.md"
-fresh; python3 -I "$ROOT/scripts/implement_lib.py" brief "$T/sk/ds-dev-protocol/implementer-brief.md" "$E/plan-p1.json" "$W" "$T/notes.md" "$T/b1.md"
+fresh; ds_skills implement --skill-dir "$ROOT" brief "$T/sk/ds-dev-protocol/implementer-brief.md" "$E/plan-p1.json" "$W" "$T/notes.md" "$T/b1.md"
 chk "brief: installed tdd appended without frontmatter, between Tests and notes" bash -c 'f=$1; h=$2
   for m in "$h" TDD-BODY-MARK TESTS-MARK MOCK-MARK "### SKILL.md" "### tests.md" "### mocking.md"; do grep -qF -- "$m" "$f" || exit 1; done
   ! grep -qE "^name: tdd$" "$f" || exit 1
   a=$(grep -n "^## Tests" "$f" | head -1 | cut -d: -f1); b=$(grep -n "^## tdd skill" "$f" | head -1 | cut -d: -f1); c=$(grep -n "^## Notes from the conductor" "$f" | head -1 | cut -d: -f1)
   [ -n "$a" ] && [ -n "$b" ] && [ -n "$c" ] && [ "$a" -lt "$b" ] && [ "$b" -lt "$c" ]' _ "$T/b1.md" "$TDH"
 mkdir -p "$T/sk2/ds-dev-protocol"; cp "$ROOT/implementer-brief.md" "$T/sk2/ds-dev-protocol/implementer-brief.md"
-fresh; python3 -I "$ROOT/scripts/implement_lib.py" brief "$T/sk2/ds-dev-protocol/implementer-brief.md" "$E/plan-p1.json" "$W" - "$T/b2.md"
+fresh; ds_skills implement --skill-dir "$ROOT" brief "$T/sk2/ds-dev-protocol/implementer-brief.md" "$E/plan-p1.json" "$W" - "$T/b2.md"
 chk "brief: no tdd section without an installed tdd" bash -c "grep -qF '## Tests (one at a time: write it, see it fail, make it pass)' '$T/b2.md' && ! grep -qF '## tdd skill' '$T/b2.md'"
-chk "brief: one test at a time, not all first" bash -c "grep -qF 'one at a time' '$ROOT/scripts/implement_lib.py' && ! grep -qF 'write them first' '$ROOT/implementer-brief.md' && ! grep -qF 'write them first' '$ROOT/scripts/implement_lib.py'"
-printf '\n%s\n' "$([ $FAILED = 0 ] && echo 'IMPLEMENT TESTS PASSED' || echo 'IMPLEMENT TESTS FAILED')"
-exit $FAILED
+chk "brief: one test at a time, not all first" bash -c "grep -qF 'one at a time' '$CRATE/src/implement.rs' && ! grep -qF 'write them first' '$ROOT/implementer-brief.md' && ! grep -qF 'write them first' '$CRATE/src/implement.rs'"
+printf '\n%s\n' "$([ $FAILED = 0 ] && echo 'IMPLEMENT TESTS PASSED' || echo 'IMPLEMENT TESTS FAILED')"; exit $FAILED

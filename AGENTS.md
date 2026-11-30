@@ -83,9 +83,9 @@ skills/ds-consolidate/    SKILL.md, task-profile.json (plan/review prompt profil
 skills/ds-deps-upgrade/           SKILL.md, README.md, scripts/, references/, tests/
 skills/ds-dev-protocol/       SKILL.md, routing.json, reference.md, review-gate-brief.md, plan-gate-brief.md,
                           implementer-brief.md, plan-schema.json, review-schema.json, opencode/,
-                          scripts/ (gate.sh, gate_lib.py, implement.sh, implement_lib.py, ds-skills.sh,
-                          routing_lib.py (reference, removed later), build-packet.sh, premerge-and-merge.sh,
-                          premerge_lib.py),
+                          scripts/ (gate.sh, implement.sh, ds-skills.sh, build-packet.sh,
+                          premerge-and-merge.sh; gate_lib.py, implement_lib.py, premerge_lib.py and
+                          routing_lib.py are the reference ports, removed later),
                           evals/ (fixtures/, build_fixtures.py, fixture-check.sh, run.sh, score.py,
                           rubric.json, answer-key.md, keys.txt, inputs.sha256, README.md),
                           tests/ (smoke.sh, gate-smoke.sh, implement-smoke.sh, premerge-smoke.sh,
@@ -100,9 +100,10 @@ skills/ds-media-cleanup/           SKILL.md, references/ (naming-and-jargon.md)
 skills/ds-storage-audit/           SKILL.md, references/ (os-locations.md, safety-classification.md)
 crates/ds-agent-docs/             Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, audit/, collect/,
                           git.rs, redact.rs, repo.rs)
-crates/ds-skills/                Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, pyjson.rs, routing.rs,
-                          task_protocol.rs, review_task.rs, depup.rs, gate.rs, implement.rs,
-                          premerge.rs, evals.rs), tests/ (pyjson_tests.rs, routing_diff.rs, fixtures/)
+crates/ds-skills/                Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, pyjson.rs, pytext.rs,
+                          routing.rs, task_protocol.rs, review_task.rs, depup.rs, gate.rs, implement.rs,
+                          premerge.rs, evals.rs), tests/ (pyjson_tests.rs, routing_diff.rs,
+                          protocol_diff.rs, fixtures/)
 ```
 
 `.githooks/pre-commit` (executable 0755) builds `crates/ds-skills` and keeps `routing.json`, its derived
@@ -127,9 +128,11 @@ crates/ds-skills/                Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, 
   `scripts/routing_lib.py`) validates it, fails closed, and renders the `model` field of `opencode/opencode.json`
   plus the frontmatter `description` and the single `<!-- routing:start -->..<!-- routing:end -->` block of
   `SKILL.md`. `scripts/ds-skills.sh` resolves the binary for the shell runners; `scripts/routing_lib.py` stays only
-  as the reference implementation until its deletion step. Never hand-edit those derived regions or hardcode a
-  model, instance or driver kind in a runtime script: change `routing.json`, then run
-  `ds-skills routing --skill-dir skills/ds-dev-protocol sync`.
+  as the reference implementation until its deletion step. The three runtime helpers are ports too: the runners call
+  `ds-skills gate|implement|premerge` (`crates/ds-skills/src/{gate,implement,premerge}.rs`, ports of `gate_lib.py`,
+  `implement_lib.py` and `premerge_lib.py`), and those `.py` files stay reference-only until the same deletion step.
+  Never hand-edit those derived regions or hardcode a model, instance or driver kind in a runtime script: change
+  `routing.json`, then run `ds-skills routing --skill-dir skills/ds-dev-protocol sync`.
   `.githooks/pre-commit` (0755) enforces the same sync and is enabled with `git config core.hooksPath .githooks`.
 - Scripts keep their executable bit (`scripts/depup.py`, `scripts/review_task.py`,
   `scripts/collect_sessions.py`, `scripts/check_instructions.py`, `ds-dev-protocol`

@@ -23,11 +23,10 @@ if [ "${1:-}" = --help ]; then usage; exit 0; fi
 [ -n "${EVID:-}" ] && [ -d "$EVID" ] || die "EVID must name an existing directory"
 [ $# -ge 2 ] || { usage >&2; exit 2; }
 SKILL=${SKILL:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
-LIB=$SKILL/scripts/gate_lib.py
 . "$SKILL/scripts/ds-skills.sh"
 gate=$1; tier=$2; shift 2
 key=""
-refuse() { [ "$preflight" = 0 ] || die "$*"; python3 -I "$LIB" --log-invalid --evid "$EVID" --gate "$gate" --tier "$tier" --key "${key:-}" --ui "${ui:-0}" --trigger "${trigger:-0}" --high-effort "${high_effort:-}" --effort "${effort:-}" --child-thread "${child:-}" --parent-thread "${parent:-}" --reason "$*" >/dev/null 2>&1 || true; die "$*"; }
+refuse() { [ "$preflight" = 0 ] || die "$*"; ( ds_skills gate --skill-dir "$SKILL" --log-invalid --evid "$EVID" --gate "$gate" --tier "$tier" --key "${key:-}" --ui "${ui:-0}" --trigger "${trigger:-0}" --high-effort "${high_effort:-}" --effort "${effort:-}" --child-thread "${child:-}" --parent-thread "${parent:-}" --reason "$*" ) >/dev/null 2>&1 || true; die "$*"; }
 record=""; child=""; parent=""; trigger=0; ui=0; diff=""; base=""; preflight=0; effort=""; high_effort=""
 while [ $# -gt 0 ]; do case $1 in
   --record|--child-thread|--parent-thread|--diff|--base)
@@ -64,7 +63,11 @@ if [ -n "$high_effort" ]; then
   ds_skills routing --skill-dir "$SKILL" check-triggers "$gate" "$high_effort" >/dev/null || die "invalid --high-effort tags: $high_effort"
 fi
 etrig=$trigger; [ -z "$high_effort" ] || etrig=1; cmd=effort; [ "$ui" = 0 ] || cmd=ui-effort
-if effout=$(ds_skills routing --skill-dir "$SKILL" "$cmd" "$gate" "$tier" "$etrig" 2>&1); then effort=$effout; else rc=$?; if [ "$rc" = 127 ]; then die "$effout"; fi; effort=""; fi
+# The verified effort is a precondition: a helper that fails (any exit but 127, handled
+# above) or prints no tier is a refusal, never an empty expected effort that the later
+# checks compare against an unverified value.
+if effout=$(ds_skills routing --skill-dir "$SKILL" "$cmd" "$gate" "$tier" "$etrig" 2>&1); then effort=$effout; else rc=$?; if [ "$rc" = 127 ]; then die "$effout"; fi; refuse "routing $cmd gave no verified effort (exit $rc)"; fi
+case $effort in low|medium|high) ;; *) refuse "routing $cmd printed no verified tier effort: ${effort:-<empty>}" ;; esac
 repo=0; git rev-parse --git-dir >/dev/null 2>&1 && repo=1 || true
 reponame=outside; head=""; base_ref=""; mb=""; dsha=""; repocheck=0
 tmpd=$(mktemp -d "${TMPDIR:-/tmp}/gate.XXXXXX"); trap 'rm -rf "$tmpd"' EXIT; want=$tmpd/source
@@ -86,18 +89,7 @@ else
   if grep -Eiq '(^|/)(opencode\.jsonc?$|\.opencode/|\.claude/|\.agents/|AGENTS\.md$|CLAUDE\.md$)' "$tmpd/names"; then
     [ "$tier" = low ] && refuse "agent config changed: tier must be at least medium"
   fi
-  python3 -I - "$mb" <<'PY' || refuse "a text file reads as 'Binary files differ' (.gitattributes -diff/binary); drop the attribute before gating"
-import subprocess, sys
-def blob(rev, path):
-    out = subprocess.run(["git", "cat-file", "blob", rev + ":" + path], capture_output=True)
-    return out.stdout[:8000] if out.returncode == 0 else None
-for entry in subprocess.run(["git", "diff", "--no-renames", "--numstat", "-z", sys.argv[1], "HEAD"], capture_output=True, check=True).stdout.split(b"\0"):
-    if entry.startswith(b"-\t-\t"):
-        path = entry[4:].decode("utf-8", "surrogateescape")
-        sides = [side for side in (blob(sys.argv[1], path), blob("HEAD", path)) if side is not None]
-        if sides and all(b"\0" not in side for side in sides):
-            sys.exit(1)
-PY
+  ds_skills gate --skill-dir "$SKILL" binary-check "$mb" || refuse "a text file reads as 'Binary files differ' (.gitattributes -diff/binary); drop the attribute before gating"
 fi
 if { [ "$gate" = plan ] || [ "$gate" = epoch ]; } && [ "$repo" = 1 ]; then repocheck=1; fi
 if { [ "$gate" = review ] || [ "$gate" = security ]; } && [ -z "$diff" ]; then repocheck=1; fi
@@ -111,26 +103,17 @@ packet=$EVID/packet-$gate.md
 [ -s "$packet" ] || refuse "missing $packet"
 pkt_reason="packet must bind the key, 'Gate: $gate', 'Tier: $tier', the merge-base, the HEAD and the exact gate source"
 [ "$ui" = 1 ] && pkt_reason="$pkt_reason plus 'Scope: ui'"
-python3 -I - "$packet" "$gate" "$key" "$want" "$mb" "$tier" "$head" "$ui" <<'PY' || refuse "$pkt_reason"
-import sys
-path, gate, key, source, base, tier, head, ui = sys.argv[1:9]
-text = open(path, encoding="utf-8", errors="replace").read()
-body = open(source, encoding="utf-8", errors="replace").read().strip()
-ok = bool(body) and key in text and "Gate: " + gate in text and "Tier: " + tier in text and body in text
-if ui == "1":
-    ok = ok and "Scope: ui" in text
-if gate in ("review", "security") and base:
-    ok = ok and base in text
-if gate in ("plan", "epoch") and len(head) == 40:
-    ok = ok and head in text
-sys.exit(0 if ok else 1)
-PY
+ds_skills gate --skill-dir "$SKILL" packet-check "$packet" "$gate" "$key" "$want" "$mb" "$tier" "$head" "$ui" || refuse "$pkt_reason"
 [ "$preflight" = 0 ] || exit 0
 fsha=""
 if [ -f "$EVID/facts.md" ]; then fsha=$(sha "$EVID/facts.md"); fi
 rc=0
-python3 -I "$SKILL/scripts/gate_lib.py" --evid "$EVID" --gate "$gate" --tier "$tier" \
+gout=$(ds_skills gate --skill-dir "$SKILL" --evid "$EVID" --gate "$gate" --tier "$tier" \
   --record "$record" --child-thread "$child" --parent-thread "$parent" --trigger "$trigger" --ui "$ui" --high-effort "$high_effort" \
   --key "$key" --expected-head "$head" --facts-sha "$fsha" --base-ref "$base_ref" --base-sha "$mb" --source "$want" \
-  --diff-sha "$dsha" --repo "$reponame" --skill "$SKILL" --effort "$effort" || rc=$?
+  --diff-sha "$dsha" --repo "$reponame" --skill "$SKILL" --effort "$effort") || rc=$?
+[ -z "$gout" ] || printf '%s\n' "$gout"
+# A helper that exits 0 must also report the verified row it wrote; an empty or
+# unrelated answer is a refusal, never a pass.
+if [ "$rc" = 0 ]; then case $gout in "$gate $key "*) ;; *) printf 'gate.sh: the gate helper reported success without a verified %s row for %s\n' "$gate" "$key" >&2; rc=2 ;; esac; fi
 exit "$rc"
