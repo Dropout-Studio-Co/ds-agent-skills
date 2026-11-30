@@ -138,7 +138,7 @@ def main():
     if any(row.get("session_id") == args.child_thread and row.get("status") == "ok" for row in rows): return stop(2, reason="child thread id was already recorded on an ok gate row")
     if args.gate in ("review", "security") and epochs and not any(index > epochs[-1] and row.get("gate") == "plan" and row.get("status") == "ok" for index, row in enumerate(rows)): return stop(2, reason="a passing epoch requires a fresh plan before %s" % args.gate)
     def locate(ptext, body, key):
-        k = ptext.find(key) if key else -1; begin = k + len(key) + 1 if k >= 0 and ptext[k + len(key):k + len(key) + 1] == "\n" else 0
+        k = ptext.find(key) if key else -1; eol = re.match(r"[ \t]*(?:\r\n|\n|\r)", ptext[k + len(key):]) if k >= 0 else None; begin = k + len(key) + eol.end() if eol else 0
         pattern = re.compile(r"(?m)^[^\S\n]*%s[^\S\n]*$" % re.escape(body))
         return next((m.start() for start in ([begin, 0] if begin else [0]) for m in pattern.finditer(ptext, start)), -1) if body else -1
     def effort_problem(expect):

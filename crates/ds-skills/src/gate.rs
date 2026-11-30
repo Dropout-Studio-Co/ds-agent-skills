@@ -1238,8 +1238,13 @@ fn locate_body(ptext: &str, body: &str, key: &str) -> Option<usize> {
     if !key.is_empty()
         && let Some(index) = ptext.find(key)
     {
-        let end = index + key.len();
-        if ptext[end..].starts_with('\n') {
+        let mut end = index + key.len();
+        while matches!(ptext.as_bytes().get(end), Some(b' ' | b'\t')) {
+            end += 1;
+        }
+        if ptext[end..].starts_with("\r\n") {
+            starts.push(end + 2);
+        } else if ptext[end..].starts_with('\n') || ptext[end..].starts_with('\r') {
             starts.push(end + 1);
         }
     }
@@ -1302,8 +1307,8 @@ fn check_packet_effort(
         Some(index) => &packet_text[..index],
         None => packet_text.as_str(),
     };
-    let headers: Vec<String> = header_area
-        .lines()
+    let headers: Vec<String> = pytext::splitlines(header_area)
+        .into_iter()
         .filter(|line| line.starts_with("Effort:"))
         .map(|line| {
             line.split_once(':')
@@ -2601,6 +2606,49 @@ mod tests {
                     .to_string()
             )
         );
+    }
+
+    #[test]
+    fn header_scanning_matches_splitlines_and_key_boundaries() {
+        let temp = Temp::new("header-scan");
+        let packet = temp.path.join("packet-plan.md");
+        let source = temp.path.join("facts.md");
+        fs::write(&source, "plan\n").expect("source");
+
+        let check = |text: &str| {
+            fs::write(&packet, text).expect("packet");
+            check_packet_effort(&packet, &source, "k1", &strings(&["medium"]), &strings(&[]))
+        };
+
+        let problem = check(
+            "Gate: plan\rTier: medium\rEffort: high (attack-surface)\rkey: k1\nhead: h\nplan\n",
+        )
+        .expect_err("a bare CR separator must not hide the header");
+        assert!(problem.starts_with("packet Effort header"), "{problem}");
+
+        assert_eq!(
+            check(
+                "Gate: plan\rTier: medium\rEffort: medium\rEffort: high (attack-surface)\rkey: k1\nhead: h\nplan\n"
+            ),
+            Err("duplicate Effort header in packet".to_string())
+        );
+
+        fs::write(&source, "Gate: plan\n").expect("source");
+        for text in [
+            "Gate: plan\nTier: medium\nEffort: high (arch-trust-state)\nkey: k1 \nhead: h\nGate: plan\n",
+            "Gate: plan\r\nTier: medium\r\nEffort: high (arch-trust-state)\r\nkey: k1\r\nhead: h\r\nGate: plan\r\n",
+        ] {
+            fs::write(&packet, text).expect("packet");
+            let problem = check_packet_effort(
+                &packet,
+                &source,
+                "k1",
+                &strings(&["medium"]),
+                &strings(&["arch-trust-state"]),
+            )
+            .expect_err("a trailing space or CRLF key line must still locate the body");
+            assert!(problem.starts_with("packet Effort header"), "{problem}");
+        }
     }
 
     #[test]
