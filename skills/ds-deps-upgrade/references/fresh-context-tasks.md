@@ -72,14 +72,15 @@ override effort, probe providers or invoke an external model CLI.
      entry from disk into `planning`; planner output is advisory data validated by the main session.
 4. **Unavailable:** `depup.py planning unavailable <run_ref> --plan-id <id> --reason "<why>"`
 
-## Sibling skills (`scripts/review_task.py`)
+## Sibling skills (`ds-skills review-task`)
 
-`scripts/review_task.py` gives skills without a depup run journal the same fresh-context
-prepare/record/unavailable workflow, candidate binding, reuse and required-review gate. Each
-sibling skill ships `<skill>/task-profile.json` (role, binding rules, `plan_kinds`, `review_kinds`
-with focus text; `evidence: git-inventory` adds helper-collected Git facts; `rendered_evidence:
-required` needs `--rendered-evidence` or `--no-rendered-evidence`). Profiles declare no model,
-harness or effort overrides.
+`ds-skills review-task` (crates/ds-skills/src/review_task.rs) gives skills without a depup run
+journal the same fresh-context prepare/record/unavailable workflow, candidate binding, reuse and
+required-review gate; `scripts/review_task.py` is the stdlib reference and fallback with the same
+commands, run layout and gate. Each sibling skill ships `<skill>/task-profile.json` (role, binding
+rules, `plan_kinds`, `review_kinds` with focus text; `evidence: git-inventory` adds helper-collected
+Git facts; `rendered_evidence: required` needs `--rendered-evidence` or `--no-rendered-evidence`).
+Profiles declare no model, harness or effort overrides.
 
 - Runs live in `~/.local/state/agent-tasks/<skill>/<repo-key>/<run-id>/` (`AGENT_TASK_STATE_DIR`).
 - `start --skill <name> --repo . [--base REF]` fixes the review base (default `HEAD`).

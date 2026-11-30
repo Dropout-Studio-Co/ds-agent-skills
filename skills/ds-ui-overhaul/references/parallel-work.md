@@ -19,8 +19,9 @@ on the same components, and never parallelize shared design-system work.
     in workers);
   - unchanged session harness, model, and effort level;
   - "no push/merge".
-- Keep `review_task.py start` at the original pre-edit base recorded before the first edit (including the
-  shared-DS/shell foundation commit); never re-run `start` after integrating workers.
+- Keep `ds-skills review-task start` (or the `review_task.py` fallback) at the original pre-edit base
+  recorded before the first edit (including the shared-DS/shell foundation commit); never re-run `start`
+  after integrating workers.
 - Integrate worker branches serially in the lead session (one cherry-pick or merge at a time, then verify),
   remove clean integrated worker worktrees without `--force` (keeping dirty or unintegrated ones), then run
   the serial Phase 3 combined motion/rendering-performance review, final polish, and Phase 4 rendered

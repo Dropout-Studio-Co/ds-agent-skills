@@ -9,6 +9,7 @@ use clap::{Args, CommandFactory, Parser, Subcommand};
 use ds_skills::CONTRACT;
 use ds_skills::evals;
 use ds_skills::pyjson::{self, DumpOpts};
+use ds_skills::review_task::{self, ReviewTaskArgs};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -36,6 +37,8 @@ enum Commands {
     Implement(LibArgs),
     /// premerge-and-merge.sh helper (port of premerge_lib.py).
     Premerge(LibArgs),
+    /// Fresh-context plan/review task helper (port of review_task.py).
+    ReviewTask(ReviewTaskArgs),
     /// Development-only helpers; not part of the supported surface.
     #[command(hide = true)]
     Dev {
@@ -189,6 +192,17 @@ fn main() -> ExitCode {
         }
         Some(Commands::Premerge(args)) => {
             ExitCode::from(ds_skills::premerge::cli(&args.skill_dir, &args.args))
+        }
+        Some(Commands::ReviewTask(args)) => {
+            if args.command.is_none() {
+                let mut command = Cli::command();
+                if let Some(subcommand) = command.find_subcommand_mut("review-task") {
+                    let _ = subcommand.print_help();
+                    println!();
+                }
+                return ExitCode::from(2);
+            }
+            ExitCode::from(review_task::run(args) as u8)
         }
         Some(Commands::Dev { command }) => match command {
             DevCommands::JsonDumps(args) => json_dumps(&args),
