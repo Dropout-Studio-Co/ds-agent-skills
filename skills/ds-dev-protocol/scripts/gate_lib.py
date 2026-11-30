@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """gate_lib.py - T3-verified provenance, schema, round-cap, epoch and logging for gate.sh (stdlib only)."""
-import argparse, hashlib, json, os, subprocess, sys, time
+import argparse, hashlib, json, os, re, subprocess, sys, time
 sys.dont_write_bytecode = True; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import routing_lib as routing
 RANK = {"low": 0, "medium": 1, "high": 2}; SEVERITY = {"important": "Important", "nit": "Nit", "pre-existing": "Pre-existing"}; ERR_KEYS = ("stopReason", "stop_reason", "error", "errorCode", "errorMessage", "code", "type", "reason", "status", "message", "detail", "details")
 USAGE_PAT = ("usage_limit", "rate_limit", "rate limit", "usage limit", "quota", "429")
 STOP_KEYS = ("stop_reason", "stopReason", "finish_reason", "finishReason"); REFUSALS = {"refusal", "safety", "prohibited_content", "blocklist", "spii", "recitation"}; MARKS = ("[cyber]", "prohibited_content", "safety_block")
-def now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-def same(left, right): return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+now = lambda: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 def parse(text):
     try: return json.loads(text)
     except (TypeError, ValueError, RecursionError): return None
@@ -28,10 +27,9 @@ def unwrap(value):
     return unwrap(nested) if nested is not None else value
 def t3(tool, payload):
     node = os.environ.get("T3_ACP_MCP_NODE", "").strip(); entry = os.environ.get("T3_ACP_MCP_ENTRYPOINT", "").strip()
-    if not node: return None
-    try: done = subprocess.run([node] + ([entry] if entry else []) + ["acp-mcp-call", tool, json.dumps(payload)], capture_output=True, text=True, env=dict(os.environ, ELECTRON_RUN_AS_NODE="1"), timeout=120)
+    try: done = subprocess.run([node] + ([entry] if entry else []) + ["acp-mcp-call", tool, json.dumps(payload)], capture_output=True, text=True, env=dict(os.environ, ELECTRON_RUN_AS_NODE="1"), timeout=120) if node else None
     except (OSError, ValueError, subprocess.SubprocessError): return None
-    return unwrap(parse(done.stdout)) if done.returncode == 0 else None
+    return unwrap(parse(done.stdout)) if done and done.returncode == 0 else None
 def items_of(read):
     thread = read.get("thread") if isinstance(read.get("thread"), dict) else {}; return next((source if isinstance(source, list) else source["items"] for source in (read, thread, read.get("activity"), thread.get("activity")) if (isinstance(source, list) and source) or (isinstance(source, dict) and isinstance(source.get("items"), list) and source["items"])), [])
 def parse_json(text):
@@ -47,8 +45,7 @@ def parse_json(text):
         except (ValueError, RecursionError): return None
         if isinstance(found, dict): last = found
         while pos < len(text) and text[pos].isspace(): pos += 1
-        if pos >= len(text): return last
-        if text[pos] != "{": return None
+        if pos >= len(text) or text[pos] != "{": return last if pos >= len(text) else None
     return None
 def full_text(thread, item):
     text = item.get("text") if isinstance(item.get("text"), str) else ""
@@ -83,9 +80,7 @@ def thread_info(read, cfg, keys):
     latest = thread.get("latestRunId") or read.get("latestRunId")
     run = next((entry for entry in runs if latest and (entry.get("runId") or entry.get("id")) == latest), runs[0] if runs else {})
     meta = " ".join(str(node[key]) for node in (read, thread, run) if isinstance(node, dict) for key in ERR_KEYS if isinstance(node.get(key), (str, int, float)) and not isinstance(node.get(key), bool)).lower(); notice = " ".join(item.get("text") for item in items_of(read) if isinstance(item, dict) and item.get("type") == "system_notice" and isinstance(item.get("text"), str)).lower()
-    options = {}
-    for source in (selection.get("options"), thread.get("options"), (thread.get("target") or {}).get("options")):
-        options.update(source if isinstance(source, dict) else {entry["id"]: entry.get("value") for entry in source or [] if isinstance(entry, dict) and entry.get("id")})
+    options = {key: value for source in (selection.get("options"), thread.get("options"), (thread.get("target") or {}).get("options")) for key, value in (source.items() if isinstance(source, dict) else [(entry.get("id"), entry.get("value")) for entry in source or [] if isinstance(entry, dict) and entry.get("id")])}
     seen = []
     for source in [node for node in [selection, thread, read] + runs if isinstance(node, dict)]:
         opts = source.get("options"); prior = any(source is entry for entry in runs) and source is not run and (not latest or (source.get("runId") or source.get("id")) != latest) and source.get("status") in ("failed", "cancelled", "interrupted")
@@ -103,8 +98,7 @@ def live_instances(caps, driver_kind, model):
 def validate(schema, value, path="$"):
     if schema.get("type") == "object" or schema.get("required"):
         if not isinstance(value, dict): return path + " must be an object"
-        problems = [path + " missing " + name for name in schema.get("required", []) if name not in value]; problems += ["%s unexpected key %s" % (path, name) for name in value if schema.get("additionalProperties") is False and name not in (schema.get("properties") or {})]
-        problems += [validate(sub, value[key], path + "." + key) for key, sub in (schema.get("properties") or {}).items() if key in value]; return next((problem for problem in problems if problem), "")
+        problems = [path + " missing " + name for name in schema.get("required", []) if name not in value]; problems += ["%s unexpected key %s" % (path, name) for name in value if schema.get("additionalProperties") is False and name not in (schema.get("properties") or {})]; problems += [validate(sub, value[key], path + "." + key) for key, sub in (schema.get("properties") or {}).items() if key in value]; return next((problem for problem in problems if problem), "")
     if schema.get("type") == "array": return path + " must be an array" if not isinstance(value, list) else next((problem for problem in (validate(schema.get("items") or {}, item, "%s[%d]" % (path, index)) for index, item in enumerate(value)) if problem), "")
     if schema.get("type") == "string": return path + " must be a string" if not isinstance(value, str) else ("%s must be one of %s" % (path, schema["enum"]) if "enum" in schema and value not in schema["enum"] else "")
     return ""
@@ -123,8 +117,7 @@ def main():
     used = sum(1 for index, row in enumerate(rows) if index >= plan_start and row.get("gate") == args.gate and row.get("status") == "ok"); total = sum(1 for index, row in enumerate(rows) if index >= epoch_start and row.get("gate") == args.gate and row.get("status") == "ok")
     round_no = len(plans) + 1 if args.gate == "plan" else used + 1; prior_fail = any(r.get("gate") == args.gate and r.get("status") == "ok" and r.get("verdict") == "fail" for r in rows[plan_start:]); reactive = args.gate in ("review", "security") and (bool(epochs) or (round_no >= 2 and prior_fail))
     def emit(**fields):
-        row = dict(ts=now(), task_id=os.path.basename(os.path.abspath(args.evid)), gate=args.gate, tier=args.tier, round=round_no, key=args.key, facts_sha256=args.facts_sha, base_ref=args.base_ref, base_sha=args.base_sha, diff_sha256=args.diff_sha, head_sha=args.expected_head, status="invalid", provenance_mode="", engine="t3-delegate", provider="", route="", model="", effort=args.effort, effort_triggers=triggers, driver_kind="", ui=ui, session_id=args.child_thread, parent_thread_id=args.parent_thread, account="", input_tokens=0, output_tokens=0, cost_usd=0, verdict="", reason="", file="", file_sha256="")
-        row.update(fields); open(os.path.join(args.evid, "gates.log"), "a").write(json.dumps(row, sort_keys=True) + "\n")
+        row = dict(ts=now(), task_id=os.path.basename(os.path.abspath(args.evid)), gate=args.gate, tier=args.tier, round=round_no, key=args.key, facts_sha256=args.facts_sha, base_ref=args.base_ref, base_sha=args.base_sha, diff_sha256=args.diff_sha, head_sha=args.expected_head, status="invalid", provenance_mode="", engine="t3-delegate", provider="", route="", model="", effort=args.effort, effort_triggers=triggers, driver_kind="", ui=ui, session_id=args.child_thread, parent_thread_id=args.parent_thread, account="", input_tokens=0, output_tokens=0, cost_usd=0, verdict="", reason="", file="", file_sha256=""); row.update(fields); open(os.path.join(args.evid, "gates.log"), "a").write(json.dumps(row, sort_keys=True) + "\n")
     def stop(code, **fields): emit(**fields); return code
     if args.log_invalid:
         try: triggers = routing.parse_triggers(args.gate, args.high_effort, legacy=trigger); triggers += ["reactive-round"] if reactive and "reactive-round" not in triggers else []; logged = routing.effort_for(routing.load(), args.gate, args.tier, bool(triggers), ui=ui)
@@ -144,21 +137,28 @@ def main():
     if args.child_thread == args.parent_thread: return stop(2, reason="child thread id equals the parent thread id")
     if any(row.get("session_id") == args.child_thread and row.get("status") == "ok" for row in rows): return stop(2, reason="child thread id was already recorded on an ok gate row")
     if args.gate in ("review", "security") and epochs and not any(index > epochs[-1] and row.get("gate") == "plan" and row.get("status") == "ok" for index, row in enumerate(rows)): return stop(2, reason="a passing epoch requires a fresh plan before %s" % args.gate)
+    def locate(ptext, body, key):
+        k = ptext.find(key) if key else -1; begin = k + len(key) + 1 if k >= 0 and ptext[k + len(key):k + len(key) + 1] == "\n" else 0
+        pattern = re.compile(r"(?m)^[^\S\n]*%s[^\S\n]*$" % re.escape(body))
+        return next((m.start() for start in ([begin, 0] if begin else [0]) for m in pattern.finditer(ptext, start)), -1) if body else -1
+    def effort_problem(expect):
+        try: ptext = open(os.path.join(args.evid, "packet-%s.md" % args.gate), encoding="utf-8", errors="replace").read(); body = open(args.source, encoding="utf-8", errors="replace").read().strip() if args.source else ""
+        except OSError: return "cannot read packet or source for Effort header check"
+        at = locate(ptext, body, args.key)
+        if args.source and at < 0: return "cannot locate the gate source in the packet for the Effort header check"
+        effs = [line.split(":", 1)[1].strip() for line in (ptext[:at] if at >= 0 else ptext).splitlines() if line.startswith("Effort:")]; tags = [t.strip() for t in effs[0][6:-1].split(",") if t.strip()] if len(effs) == 1 and effs[0].startswith("high (") and effs[0].endswith(")") else []
+        return "duplicate Effort header in packet" if len(effs) > 1 else ("" if not effs or effs[0] in expect or ("high" in expect and tags and all(t in triggers for t in tags)) else "packet Effort header %r does not match verified effort %s" % (effs[0], expect[0] if expect else ""))
+    try: contracts = routing.gate_contracts(RCFG, args.gate, ui=ui); expect = list(dict.fromkeys(routing.effort_for(RCFG, args.gate, args.tier, bool(triggers), ui=ui, route=c[1]) for c in contracts))
+    except ValueError as problem: return stop(2, reason="invalid routing.json or effort triggers: %s" % problem)
+    if (problem := effort_problem(expect)): return stop(2, reason=problem)
     read = t3("t3_thread_read", {"threadId": args.child_thread, "view": "activity", "maxCharsPerItem": 20000}); cfg = t3("t3_thread_configure", {"threadId": args.child_thread}); caps = t3("orchestrator_capabilities", {})
     if not isinstance(read, dict) or not isinstance(cfg, dict): return stop(2, reason="T3 MCP verification unavailable (t3_thread_read/t3_thread_configure)")
     if not isinstance(caps, dict) or not isinstance(caps.get("providers"), list): return stop(2, reason="T3 MCP verification unavailable (orchestrator_capabilities)")
-    info = thread_info(read, cfg, routing.option_keys(RCFG)); contracts = routing.gate_contracts(RCFG, args.gate, ui=ui)
+    info = thread_info(read, cfg, routing.option_keys(RCFG))
     live_map = {c[1]: live_instances(caps, c[4], c[2]) for c in contracts}; inst_dk = {p["providerInstanceId"]: p["driverKind"] for p in caps["providers"] if isinstance(p, dict) and isinstance(p.get("providerInstanceId"), str) and isinstance(p.get("driverKind"), str)}
     hit = next((c for c in contracts if c[2] == info["model"] and info["instance"] in live_map[c[1]]), None) or next((c for c in contracts if c[2] == info["model"]), None) or next((c for c in contracts if live_map[c[1]]), contracts[0]); provider, route, model, option, dk = hit; live = live_map[route]; suffix = (RCFG["routes"].get(route) or {}).get("executed_model_suffix") or ""
     effort = routing.effort_for(RCFG, args.gate, args.tier, bool(triggers), ui=ui, route=route); chosen = info["options"].get(option) or ""; obs = dict(model=info["model"], effort=chosen, account=info["instance"], driver_kind=inst_dk.get(info["instance"], ""))
-    try: ptext = open(os.path.join(args.evid, "packet-%s.md" % args.gate), encoding="utf-8", errors="replace").read(); body = open(args.source, encoding="utf-8", errors="replace").read().strip() if args.source else ""
-    except OSError: return stop(2, reason="cannot read packet or source for Effort header check", **obs)
-    pos = ptext.find(body) if body else -1
-    if args.source and pos < 0: return stop(2, reason="cannot locate the gate source in the packet for the Effort header check", **obs)
-    effs = [line.split(":", 1)[1].strip() for line in (ptext[:pos] if pos >= 0 else ptext).splitlines() if line.startswith("Effort:")]
-    if len(effs) > 1: return stop(2, reason="duplicate Effort header in packet", **obs)
-    tags = [t.strip() for t in effs[0][6:-1].split(",") if t.strip()] if effs and effs[0].startswith("high (") and effs[0].endswith(")") else []
-    if effs and ((effort == "high" and not (effs[0] == "high" or (tags and all(t in triggers for t in tags)))) or (effort == "medium" and effs[0] != "medium")): return stop(2, reason="packet Effort header %r does not match verified effort %s" % (effs[0], effort), **obs)
+    if len(expect) > 1 and (problem := effort_problem([effort])): return stop(2, reason=problem, **obs)
     def bad(reason): prior = any(row.get("gate") == args.gate and row.get("key") == args.key and row.get("status") == "invalid" and str(row.get("reason", "")).startswith("invalid output") for row in rows[last_ok + 1:]); return stop(3, status="blocked", reason="invalid output after retry", **obs) if prior else stop(2, reason="invalid output: " + reason, **obs)
     if not info["parent"] or info["parent"] != args.parent_thread: return stop(2, reason="child thread parent %r does not match --parent-thread" % (info["parent"],), **obs)
     if info["refusal"]: return stop(3, status="blocked", reason="safety refusal", **obs)
@@ -191,7 +191,7 @@ def main():
     if args.gate == "plan" and payload.get("tier") != args.tier: return bad("record tier %r does not match %s" % (payload.get("tier"), args.tier))
     if args.gate != "plan" and payload.get("head_sha") != args.key: return bad("record head_sha %r does not match key %s" % (payload.get("head_sha"), args.key))
     final = output_of(read, args.child_thread)
-    if not isinstance(final, dict) or not same(payload, final): return bad("record payload does not match the child thread output (final submission only)")
+    if not isinstance(final, dict) or json.dumps(payload, sort_keys=True) != json.dumps(final, sort_keys=True): return bad("record payload does not match the child thread output (final submission only)")
     verdict = payload.get("verdict", "pass")
     if verdict == "pass" and any(isinstance(item, dict) and item.get("severity") == "important" for item in payload.get("findings") or []): return bad("verdict pass is invalid alongside an Important finding")
     name = "%s-%s.json" % (args.gate, args.key); provenance = dict(provenance_mode="t3-verified", engine="t3-delegate", provider=provider, route=route, model=model, effort=effort, effort_triggers=triggers, driver_kind=dk, ui=ui, session_id=args.child_thread, parent_thread_id=args.parent_thread, account=info["instance"], verified_at=now()); target = os.path.join(args.evid, name); open(target, "w").write(json.dumps({"structured_output": payload, "provenance": provenance}, indent=2, sort_keys=True) + "\n")

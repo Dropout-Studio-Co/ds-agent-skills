@@ -104,6 +104,9 @@ packet=$EVID/packet-$gate.md
 pkt_reason="packet must bind the key, 'Gate: $gate', 'Tier: $tier', the merge-base, the HEAD and the exact gate source"
 [ "$ui" = 1 ] && pkt_reason="$pkt_reason plus 'Scope: ui'"
 ds_skills gate --skill-dir "$SKILL" packet-check "$packet" "$gate" "$key" "$want" "$mb" "$tier" "$head" "$ui" || refuse "$pkt_reason"
+if ! eff_reason=$(ds_skills gate --skill-dir "$SKILL" effort-check "$EVID" "$packet" "$gate" "$tier" "$key" "$want" "$ui" "$trigger" "$high_effort" 2>&1); then
+  refuse "${eff_reason:-packet Effort header check failed}"
+fi
 [ "$preflight" = 0 ] || exit 0
 fsha=""
 if [ -f "$EVID/facts.md" ]; then fsha=$(sha "$EVID/facts.md"); fi
