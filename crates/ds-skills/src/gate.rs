@@ -1464,7 +1464,7 @@ fn run_efforts(
 
 /// `ds-skills gate --skill-dir DIR packet-effort EVID GATE TIER UI HIGH_EFFORT`.
 fn packet_effort_cli(skill_dir: &Path, argv: &[String]) -> u8 {
-    let Some([evid, gate, tier, ui, high_effort]) = argv.get(..5) else {
+    let [evid, gate, tier, ui, high_effort] = argv else {
         eprintln!("gate packet-effort: EVID GATE TIER UI HIGH_EFFORT");
         return 2;
     };
@@ -1483,7 +1483,7 @@ fn packet_effort_cli(skill_dir: &Path, argv: &[String]) -> u8 {
 
 /// `ds-skills gate --skill-dir DIR effort-check EVID PACKET GATE TIER KEY SOURCE UI HIGH_EFFORT`.
 fn effort_check_cli(skill_dir: &Path, argv: &[String]) -> u8 {
-    let Some([evid, packet, gate, tier, key, source, ui, high_effort]) = argv.get(..8) else {
+    let [evid, packet, gate, tier, key, source, ui, high_effort] = argv else {
         eprintln!("gate effort-check: EVID PACKET GATE TIER KEY SOURCE UI HIGH_EFFORT");
         return 2;
     };
@@ -2556,7 +2556,7 @@ mod tests {
         assert_eq!(
             packet_effort_cli(
                 &skill(),
-                &strings(&[evid.as_str(), "plan", "medium", "0", "0", ""])
+                &strings(&[evid.as_str(), "plan", "medium", "0", "", ""])
             ),
             2
         );
@@ -2603,7 +2603,7 @@ mod tests {
                     "k",
                     source.as_str(),
                     "0",
-                    "0",
+                    "",
                     ""
                 ])
             ),
