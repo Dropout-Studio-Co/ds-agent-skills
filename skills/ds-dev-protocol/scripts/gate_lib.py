@@ -137,14 +137,13 @@ def main():
     if args.child_thread == args.parent_thread: return stop(2, reason="child thread id equals the parent thread id")
     if any(row.get("session_id") == args.child_thread and row.get("status") == "ok" for row in rows): return stop(2, reason="child thread id was already recorded on an ok gate row")
     if args.gate in ("review", "security") and epochs and not any(index > epochs[-1] and row.get("gate") == "plan" and row.get("status") == "ok" for index, row in enumerate(rows)): return stop(2, reason="a passing epoch requires a fresh plan before %s" % args.gate)
-    def locate(ptext, body, key):
-        k = ptext.find(key) if key else -1; eol = re.match(r"[ \t]*(?:\r\n|\n|\r)", ptext[k + len(key):]) if k >= 0 else None; begin = k + len(key) + eol.end() if eol else 0
-        pattern = re.compile(r"(?m)^[^\S\n]*%s[^\S\n]*$" % re.escape(body))
-        return next((m.start() for start in ([begin, 0] if begin else [0]) for m in pattern.finditer(ptext, start)), -1) if body else -1
+    def locate(ptext, body):
+        pattern = re.compile(r"(?m)^[^\S\n]*%s[^\S\n]*$" % re.escape(body)) if body else None
+        return max((m.start() for m in pattern.finditer(ptext)), default=-1) if pattern else -1
     def effort_problem(expect):
         try: ptext = open(os.path.join(args.evid, "packet-%s.md" % args.gate), encoding="utf-8", errors="replace").read(); body = open(args.source, encoding="utf-8", errors="replace").read().strip() if args.source else ""
         except OSError: return "cannot read packet or source for Effort header check"
-        at = locate(ptext, body, args.key)
+        at = locate(ptext, body)
         if args.source and at < 0: return "cannot locate the gate source in the packet for the Effort header check"
         effs = [line.split(":", 1)[1].strip() for line in (ptext[:at] if at >= 0 else ptext).splitlines() if line.startswith("Effort:")]; tags = [t.strip() for t in effs[0][6:-1].split(",") if t.strip()] if len(effs) == 1 and effs[0].startswith("high (") and effs[0].endswith(")") else []
         return "duplicate Effort header in packet" if len(effs) > 1 else ("" if not effs or effs[0] in expect or ("high" in expect and tags and all(t in triggers for t in tags)) else "packet Effort header %r does not match verified effort %s" % (effs[0], expect[0] if expect else ""))

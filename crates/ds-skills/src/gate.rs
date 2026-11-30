@@ -1223,51 +1223,30 @@ fn expected_efforts(
     Ok(expected)
 }
 
-/// Locate the gate source body on a whole-line boundary.
+/// Locate the gate source body on its last whole-line boundary.
 ///
-/// The first start offset is the byte after the newline that ends the first
-/// occurrence of `key`; offset 0 is the fallback for legacy packets whose key
-/// line comes later. A match is accepted only when the text on its own line
-/// before it and after it is Python whitespace, so a short body such as `plan`
-/// cannot match inside an earlier `Gate: plan` header.
-fn locate_body(ptext: &str, body: &str, key: &str) -> Option<usize> {
+/// The scan walks backwards, so every metadata header above the real body stays
+/// inside the `Effort:` header area: a short body such as `plan` cannot match
+/// inside an earlier `Gate: plan`, and the body appended last always wins over
+/// an identical line in the headers. Both texts are newline-normalised before
+/// this runs, so a bare CR cannot hide a header either.
+fn locate_body(ptext: &str, body: &str) -> Option<usize> {
     if body.is_empty() {
         return None;
     }
-    let mut starts: Vec<usize> = Vec::new();
-    if !key.is_empty()
-        && let Some(index) = ptext.find(key)
-    {
-        let mut end = index + key.len();
-        while matches!(ptext.as_bytes().get(end), Some(b' ' | b'\t')) {
-            end += 1;
+    let mut end = ptext.len();
+    while let Some(position) = ptext[..end].rfind(body) {
+        let line_start = ptext[..position].rfind('\n').map_or(0, |index| index + 1);
+        let after = position + body.len();
+        let line_end = ptext[after..]
+            .find('\n')
+            .map_or(ptext.len(), |index| after + index);
+        if pytext::py_strip(&ptext[line_start..position]).is_empty()
+            && pytext::py_strip(&ptext[after..line_end]).is_empty()
+        {
+            return Some(line_start);
         }
-        if ptext[end..].starts_with("\r\n") {
-            starts.push(end + 2);
-        } else if ptext[end..].starts_with('\n') || ptext[end..].starts_with('\r') {
-            starts.push(end + 1);
-        }
-    }
-    starts.push(0);
-    for start in starts {
-        let mut offset = start;
-        while offset <= ptext.len() {
-            let Some(found) = ptext[offset..].find(body) else {
-                break;
-            };
-            let position = offset + found;
-            let line_start = ptext[..position].rfind('\n').map_or(0, |index| index + 1);
-            let after = position + body.len();
-            let line_end = ptext[after..]
-                .find('\n')
-                .map_or(ptext.len(), |index| after + index);
-            if pytext::py_strip(&ptext[line_start..position]).is_empty()
-                && pytext::py_strip(&ptext[after..line_end]).is_empty()
-            {
-                return Some(line_start);
-            }
-            offset = position + ptext[position..].chars().next().map_or(1, char::len_utf8);
-        }
+        end = position;
     }
     None
 }
@@ -1280,24 +1259,27 @@ fn locate_body(ptext: &str, body: &str, key: &str) -> Option<usize> {
 fn check_packet_effort(
     packet: &Path,
     source: &Path,
-    key: &str,
     expected: &[String],
     triggers: &[String],
 ) -> Result<(), String> {
     let Some(packet_text) = pytext::read_text(packet) else {
         return Err("cannot read packet or source for Effort header check".to_string());
     };
+    let packet_text = packet_text.replace("\r\n", "\n").replace('\r', "\n");
     let body = if source.as_os_str().is_empty() {
         String::new()
     } else {
         match pytext::read_text(source) {
-            Some(text) => pytext::py_strip(&text).to_string(),
+            Some(text) => {
+                let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                pytext::py_strip(&text).to_string()
+            }
             None => {
                 return Err("cannot read packet or source for Effort header check".to_string());
             }
         }
     };
-    let position = locate_body(&packet_text, &body, key);
+    let position = locate_body(&packet_text, &body);
     if !source.as_os_str().is_empty() && position.is_none() {
         return Err(
             "cannot locate the gate source in the packet for the Effort header check".to_string(),
@@ -1429,7 +1411,7 @@ fn effort_check_cli(skill_dir: &Path, argv: &[String]) -> u8 {
             packet,
             gate,
             tier,
-            key,
+            _key,
             source,
             ui,
             trigger,
@@ -1457,13 +1439,7 @@ fn effort_check_cli(skill_dir: &Path, argv: &[String]) -> u8 {
             return 2;
         }
     };
-    match check_packet_effort(
-        Path::new(packet),
-        Path::new(source),
-        key,
-        &expected,
-        &triggers,
-    ) {
+    match check_packet_effort(Path::new(packet), Path::new(source), &expected, &triggers) {
         Ok(()) => 0,
         Err(reason) => {
             eprintln!("{reason}");
@@ -1716,7 +1692,6 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
     if let Err(problem) = check_packet_effort(
         &packet_path,
         Path::new(&log.args.source),
-        &log.args.key,
         &expected,
         &triggers,
     ) {
@@ -1854,7 +1829,6 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
         && let Err(problem) = check_packet_effort(
             &packet_path,
             Path::new(&log.args.source),
-            &log.args.key,
             std::slice::from_ref(&effort),
             &triggers,
         )
@@ -2406,23 +2380,23 @@ mod tests {
     #[test]
     fn locate_body_ignores_short_matches_inside_headers() {
         let packet = "Gate: plan\nTier: medium\nkey: k1\nhead: h\nplan\n";
-        let found = locate_body(packet, "plan", "k1").expect("body located");
+        let found = locate_body(packet, "plan").expect("body located");
         assert!(found > 0);
         assert_eq!(found, packet.rfind("plan").expect("body"));
         assert!(packet[found..].starts_with("plan\n"));
-        assert_eq!(locate_body("Gate: plan\nkey: k1\n", "plan", "k1"), None);
+        assert_eq!(locate_body("Gate: plan\nkey: k1\n", "plan"), None);
 
         let packet = "Gate: plan\nTier: medium\nkey: k1\nhead: h\nGate: plan\n";
-        let found = locate_body(packet, "Gate: plan", "k1").expect("body located");
+        let found = locate_body(packet, "Gate: plan").expect("body located");
         assert_eq!(found, packet.rfind("Gate: plan").expect("body"));
         assert_ne!(found, 0);
 
         let packet = "Gate: plan\nkey: k1\nhead: h\n\x1cbody\x1c\n";
-        let found = locate_body(packet, "body", "k1").expect("separator body");
+        let found = locate_body(packet, "body").expect("separator body");
         assert!(packet[found..].starts_with("\x1cbody\x1c"));
 
-        assert_eq!(locate_body("Gate: plan\nbody\n", "body", ""), Some(11));
-        assert_eq!(locate_body("Gate: plan\n", "", "k1"), None);
+        assert_eq!(locate_body("Gate: plan\nbody\n", "body"), Some(11));
+        assert_eq!(locate_body("Gate: plan\n", ""), None);
     }
 
     #[test]
@@ -2526,7 +2500,6 @@ mod tests {
             check_packet_effort(
                 &packet,
                 &source,
-                "k1",
                 &strings(&["high"]),
                 &strings(&["diff-large"])
             ),
@@ -2537,7 +2510,6 @@ mod tests {
         let problem = check_packet_effort(
             &packet,
             &source,
-            "k1",
             &strings(&["high"]),
             &strings(&["diff-large"]),
         )
@@ -2549,7 +2521,6 @@ mod tests {
             check_packet_effort(
                 &packet,
                 &source,
-                "k1",
                 &strings(&["medium", "high"]),
                 &strings(&["diff-large"])
             ),
@@ -2558,7 +2529,7 @@ mod tests {
 
         write("");
         assert_eq!(
-            check_packet_effort(&packet, &source, "k1", &strings(&["medium"]), &strings(&[])),
+            check_packet_effort(&packet, &source, &strings(&["medium"]), &strings(&[])),
             Ok(())
         );
 
@@ -2567,7 +2538,6 @@ mod tests {
             check_packet_effort(
                 &packet,
                 &source,
-                "k1",
                 &strings(&["high"]),
                 &strings(&["reactive-round"])
             ),
@@ -2580,7 +2550,7 @@ mod tests {
         )
         .expect("packet");
         assert_eq!(
-            check_packet_effort(&packet, &source, "k1", &strings(&["medium"]), &strings(&[])),
+            check_packet_effort(&packet, &source, &strings(&["medium"]), &strings(&[])),
             Ok(())
         );
 
@@ -2590,8 +2560,7 @@ mod tests {
         )
         .expect("packet");
         assert!(
-            check_packet_effort(&packet, &source, "k1", &strings(&["medium"]), &strings(&[]))
-                .is_err()
+            check_packet_effort(&packet, &source, &strings(&["medium"]), &strings(&[])).is_err()
         );
 
         fs::write(
@@ -2600,7 +2569,7 @@ mod tests {
         )
         .expect("packet");
         assert_eq!(
-            check_packet_effort(&packet, &source, "k1", &strings(&["medium"]), &strings(&[])),
+            check_packet_effort(&packet, &source, &strings(&["medium"]), &strings(&[])),
             Err(
                 "cannot locate the gate source in the packet for the Effort header check"
                     .to_string()
@@ -2617,7 +2586,7 @@ mod tests {
 
         let check = |text: &str| {
             fs::write(&packet, text).expect("packet");
-            check_packet_effort(&packet, &source, "k1", &strings(&["medium"]), &strings(&[]))
+            check_packet_effort(&packet, &source, &strings(&["medium"]), &strings(&[]))
         };
 
         let problem = check(
@@ -2642,12 +2611,50 @@ mod tests {
             let problem = check_packet_effort(
                 &packet,
                 &source,
-                "k1",
                 &strings(&["medium"]),
                 &strings(&["arch-trust-state"]),
             )
             .expect_err("a trailing space or CRLF key line must still locate the body");
             assert!(problem.starts_with("packet Effort header"), "{problem}");
+        }
+    }
+
+    #[test]
+    fn round_two_packets_cannot_hide_a_mismatched_header() {
+        let temp = Temp::new("round-two");
+        let packet = temp.path.join("packet-plan.md");
+        let source = temp.path.join("facts.md");
+        fs::write(&source, "Gate: plan\n").expect("source");
+        for (label, text) in [
+            (
+                "a bare CR before the body",
+                "Gate: plan\nTier: medium\nEffort: high (arch-trust-state)\nkey: k1\rGate: plan\n",
+            ),
+            (
+                "a bare CR after the head line",
+                "Gate: plan\nTier: medium\nEffort: high (arch-trust-state)\nkey: k1\nhead: h\rGate: plan\n",
+            ),
+            (
+                "extra tokens on the key line",
+                "Gate: plan\nTier: medium\nEffort: high (arch-trust-state)\nkey: k1 head: h\nGate: plan\n",
+            ),
+            (
+                "a non-ASCII space after the key",
+                "Gate: plan\nTier: medium\nEffort: high (arch-trust-state)\nkey: k1\u{00a0}\nhead: h\nGate: plan\n",
+            ),
+            (
+                "the key line first",
+                "key: k1\nGate: plan\nTier: medium\nEffort: high (arch-trust-state)\nGate: plan\n",
+            ),
+        ] {
+            fs::write(&packet, text).expect("packet");
+            let problem =
+                check_packet_effort(&packet, &source, &strings(&["medium"]), &strings(&[]))
+                    .expect_err(label);
+            assert!(
+                problem.starts_with("packet Effort header"),
+                "{label}: {problem}"
+            );
         }
     }
 
@@ -2666,7 +2673,6 @@ mod tests {
             let problem = check_packet_effort(
                 &packet,
                 &source,
-                "k1",
                 &strings(&["high"]),
                 &strings(&["arch-trust-state"]),
             )

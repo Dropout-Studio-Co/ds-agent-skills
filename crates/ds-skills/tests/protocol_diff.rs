@@ -1304,6 +1304,93 @@ fn gate_effort_header_boundaries_match_the_python_helper() {
     );
 }
 
+/// Round 2 bypasses: a bare CR beside the body, junk on the `key:` line, or the
+/// `key:` line first must not stop the packet `Effort:` header from being
+/// checked. Both ports refuse before any T3 call, so `fake/calls.log` is absent.
+#[test]
+fn gate_round_two_effort_bypasses_match_the_python_helper() {
+    if !require_python() {
+        return;
+    }
+    let mut failures: Vec<String> = Vec::new();
+    let cases = [
+        (
+            "a bare CR before the body",
+            "Gate: plan\nTier: medium\nEffort: high (arch-trust-state)\nkey: {key}\rGate: plan\n",
+        ),
+        (
+            "a bare CR after the head line",
+            "Gate: plan\nTier: medium\nEffort: high (arch-trust-state)\nkey: {key}\nhead: {head}\rGate: plan\n",
+        ),
+        (
+            "extra tokens on the key line",
+            "Gate: plan\nTier: medium\nEffort: high (arch-trust-state)\nkey: {key} head: {head}\nGate: plan\n",
+        ),
+        (
+            "a non-ASCII space after the key",
+            "Gate: plan\nTier: medium\nEffort: high (arch-trust-state)\nkey: {key}\u{a0}\nhead: {head}\nGate: plan\n",
+        ),
+        (
+            "the key line first",
+            "key: {key}\nGate: plan\nTier: medium\nEffort: high (arch-trust-state)\nGate: plan\n",
+        ),
+    ];
+    for (index, (label, template)) in cases.iter().enumerate() {
+        let sandbox = new_sandbox(&format!("gate-round-two-{index}"));
+        let pristine = sandbox.pristine();
+        let evid = pristine.join("evid");
+        fs::write(evid.join("facts.md"), "Gate: plan\n").expect("facts");
+        let key = sha(&evid.join("facts.md"));
+        let head = git_stdout(&pristine.join("repo"), &["rev-parse", "HEAD"]);
+        fs::write(
+            evid.join("packet-plan.md"),
+            template.replace("{key}", &key).replace("{head}", &head),
+        )
+        .expect("packet");
+        let built = gate_args(
+            &sandbox,
+            "plan",
+            "medium",
+            &key,
+            &[(
+                "--source",
+                sandbox.work().join("evid/facts.md").display().to_string(),
+            )],
+        );
+        let python = compare(
+            &sandbox,
+            label,
+            "gate_lib.py",
+            "gate",
+            &built,
+            true,
+            &mut failures,
+        );
+        assert_eq!(python.code, Some(2), "{label}: {}", python.stderr);
+        assert!(
+            python
+                .files
+                .iter()
+                .any(|(name, text)| name == "evid/gates.log"
+                    && text.contains("packet Effort header")),
+            "{label}: the Effort refusal must be logged"
+        );
+        assert!(
+            !python
+                .files
+                .iter()
+                .any(|(name, _)| name == "fake/calls.log"),
+            "{label}: the check must run before any T3 call"
+        );
+    }
+    failures.sort();
+    assert!(
+        failures.is_empty(),
+        "differential mismatches:\n{}",
+        failures.join("\n")
+    );
+}
+
 #[test]
 fn gate_record_matches_the_python_helper() {
     if !require_python() {
