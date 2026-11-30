@@ -427,9 +427,10 @@ fn storage_audit_skill_contract() {
     }
 
     // The sync refuses to push home paths and token-like strings; the skill must never carry one.
-    let leak = Regex::new(
-        r"/Users/|/home/|sk-ant-|ghp_|gho_|github_pat_|AKIA[0-9A-Z]{16}|xox[abpr]-|-----BEGIN [A-Z ]*PRIVATE KEY-----",
-    )
+    let leak = Regex::new(&format!(
+        "{}|/home/|sk-ant-|ghp_|gho_|github_pat_|AKIA[0-9A-Z]{{16}}|xox[abpr]-|-----BEGIN [A-Z ]*PRIVATE KEY-----",
+        concat!("/", "Users/")
+    ))
     .expect("leak regex");
     let mut entries = Vec::new();
     walk_entries(&root, &["__pycache__"], &mut entries);

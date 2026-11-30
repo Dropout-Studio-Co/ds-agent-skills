@@ -33,10 +33,15 @@ const app = require('./index.js');\ntest('welcome', () => assert.strictEqual(app
 test('leave', () => assert.strictEqual(app.leave('Ada'), 'Bye, Ada.'));\n";
 
 fn find_program(program: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
     let paths = env::var_os("PATH")?;
     for directory in env::split_paths(&paths) {
         let candidate = directory.join(program);
-        if candidate.is_file() {
+        let executable = fs::metadata(&candidate)
+            .map(|metadata| metadata.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false);
+        if candidate.is_file() && executable {
             return Some(candidate);
         }
     }

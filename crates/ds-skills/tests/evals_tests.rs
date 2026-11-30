@@ -530,10 +530,15 @@ fn fixture_check() {
 
 #[test]
 fn help_in_bash_and_zsh() {
-    assert_eq!(bash_evals(&["--help"], &evals_dir(), &[]).code, 0);
+    let done = bash_evals(&["--help"], &evals_dir(), &[]);
+    assert_eq!(done.code, 0, "{}", done.stderr);
+    assert!(done.stdout.contains("usage:"), "{}", done.stdout);
     assert_eq!(rust_evals(&["score", "--help"], &evals_dir(), &[]).code, 0);
     if which("zsh").is_some() {
-        assert_eq!(bash_evals(&["--help"], &evals_dir(), &[]).code, 0);
+        let run_sh = evals_dir().join("run.sh").to_string_lossy().into_owned();
+        let done = run("zsh", &[run_sh, "--help".to_string()], &evals_dir(), &[]);
+        assert_eq!(done.code, 0, "zsh: {}", done.stderr);
+        assert!(done.stdout.contains("usage:"), "zsh: {}", done.stdout);
     }
 }
 
