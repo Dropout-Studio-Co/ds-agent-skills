@@ -60,7 +60,7 @@ def evidence(ev, key, tier, base, mode):
         if not isinstance(acct, str) or not acct.strip() or any(ch.isspace() or ord(ch) < 32 for ch in acct): return "%s account is missing or invalid" % g
         if "driver_kind" in d and d.get("driver_kind") != hit[4]: return "%s driver_kind is not %s" % (g, hit[4])
         if "effort_triggers" in d:
-            et = d.get("effort_triggers"); allowed = set(routing.TRIGGERS[g]) | {"legacy-trigger"} if g != "epoch" else ()
+            et = d.get("effort_triggers"); allowed = set(routing.TRIGGERS[g]) if g != "epoch" else ()
             if not isinstance(et, list) or not all(isinstance(x, str) and x in allowed for x in et): return "%s effort_triggers is malformed" % g
             if et and g != "epoch" and d.get("effort") != routing.effort_for(RCFG, g, tr, True, ui=ui, route=hit[1]): return "%s effort_triggers require the trigger effort" % g
         if g == "epoch":

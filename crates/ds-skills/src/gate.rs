@@ -162,7 +162,6 @@ struct Args {
     diff_sha: String,
     repo: String,
     skill: String,
-    trigger: String,
     ui: String,
     high_effort: String,
     reason: String,
@@ -216,7 +215,6 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--diff-sha" => parsed.diff_sha = value(&mut index)?,
             "--repo" => parsed.repo = value(&mut index)?,
             "--skill" => parsed.skill = value(&mut index)?,
-            "--trigger" => parsed.trigger = value(&mut index)?,
             "--ui" => parsed.ui = value(&mut index)?,
             "--high-effort" => parsed.high_effort = value(&mut index)?,
             "--reason" => parsed.reason = value(&mut index)?,
@@ -1429,11 +1427,10 @@ fn packet_effort_value(
     gate: &str,
     tier: &str,
     ui: bool,
-    trigger: bool,
     high_effort: &str,
 ) -> Result<String, String> {
     let rcfg = routing::load(skill_dir)?;
-    let mut triggers = routing::parse_triggers(gate, high_effort, trigger)?;
+    let mut triggers = routing::parse_triggers(gate, high_effort)?;
     if load_gate_state(evid, gate).reactive && !triggers.iter().any(|tag| tag == "reactive-round") {
         triggers.push("reactive-round".to_string());
     }
@@ -1454,11 +1451,10 @@ fn run_efforts(
     gate: &str,
     tier: &str,
     ui: bool,
-    trigger: bool,
     high_effort: &str,
 ) -> Result<(Value, Vec<String>, Vec<String>), String> {
     let rcfg = routing::load(skill_dir)?;
-    let mut triggers = routing::parse_triggers(gate, high_effort, trigger)?;
+    let mut triggers = routing::parse_triggers(gate, high_effort)?;
     if load_gate_state(evid, gate).reactive && !triggers.iter().any(|tag| tag == "reactive-round") {
         triggers.push("reactive-round".to_string());
     }
@@ -1466,23 +1462,14 @@ fn run_efforts(
     Ok((rcfg, triggers, expected))
 }
 
-/// `ds-skills gate --skill-dir DIR packet-effort EVID GATE TIER UI TRIGGER HIGH_EFFORT`.
+/// `ds-skills gate --skill-dir DIR packet-effort EVID GATE TIER UI HIGH_EFFORT`.
 fn packet_effort_cli(skill_dir: &Path, argv: &[String]) -> u8 {
-    let Some([evid, gate, tier, ui, trigger, high_effort]) = argv.get(..6) else {
-        eprintln!("gate packet-effort: EVID GATE TIER UI TRIGGER HIGH_EFFORT");
+    let [evid, gate, tier, ui, high_effort] = argv else {
+        eprintln!("gate packet-effort: EVID GATE TIER UI HIGH_EFFORT");
         return 2;
     };
     let ui = !matches!(pytext::py_strip(ui), "" | "0");
-    let trigger = !matches!(pytext::py_strip(trigger), "" | "0");
-    match packet_effort_value(
-        skill_dir,
-        Path::new(evid),
-        gate,
-        tier,
-        ui,
-        trigger,
-        high_effort,
-    ) {
+    match packet_effort_value(skill_dir, Path::new(evid), gate, tier, ui, high_effort) {
         Ok(header) => {
             println!("{header}");
             0
@@ -1494,42 +1481,21 @@ fn packet_effort_cli(skill_dir: &Path, argv: &[String]) -> u8 {
     }
 }
 
-/// `ds-skills gate --skill-dir DIR effort-check EVID PACKET GATE TIER KEY SOURCE UI TRIGGER HIGH_EFFORT`.
+/// `ds-skills gate --skill-dir DIR effort-check EVID PACKET GATE TIER KEY SOURCE UI HIGH_EFFORT`.
 fn effort_check_cli(skill_dir: &Path, argv: &[String]) -> u8 {
-    let Some(
-        [
-            evid,
-            packet,
-            gate,
-            tier,
-            key,
-            source,
-            ui,
-            trigger,
-            high_effort,
-        ],
-    ) = argv.get(..9)
-    else {
-        eprintln!("gate effort-check: EVID PACKET GATE TIER KEY SOURCE UI TRIGGER HIGH_EFFORT");
+    let [evid, packet, gate, tier, key, source, ui, high_effort] = argv else {
+        eprintln!("gate effort-check: EVID PACKET GATE TIER KEY SOURCE UI HIGH_EFFORT");
         return 2;
     };
     let ui = !matches!(pytext::py_strip(ui), "" | "0");
-    let trigger = !matches!(pytext::py_strip(trigger), "" | "0");
-    let (_, triggers, expected) = match run_efforts(
-        skill_dir,
-        Path::new(evid),
-        gate,
-        tier,
-        ui,
-        trigger,
-        high_effort,
-    ) {
-        Ok(state) => state,
-        Err(problem) => {
-            eprintln!("gate effort-check: {problem}");
-            return 2;
-        }
-    };
+    let (_, triggers, expected) =
+        match run_efforts(skill_dir, Path::new(evid), gate, tier, ui, high_effort) {
+            Ok(state) => state,
+            Err(problem) => {
+                eprintln!("gate effort-check: {problem}");
+                return 2;
+            }
+        };
     match check_packet_effort(
         Path::new(packet),
         Path::new(source),
@@ -1639,7 +1605,6 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
     let evid = PathBuf::from(&args.evid);
     let gate = args.gate.clone();
     let tier = args.tier.clone();
-    let trigger = !matches!(pytext::py_strip(&args.trigger), "" | "0");
     let ui = !matches!(pytext::py_strip(&args.ui), "" | "0");
 
     let state = load_gate_state(&evid, &gate);
@@ -1665,7 +1630,7 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
 
     if log.args.log_invalid {
         let parsed = routing::load(skill_dir).and_then(|cfg| {
-            let tags = routing::parse_triggers(&log.args.gate, &log.args.high_effort, trigger)?;
+            let tags = routing::parse_triggers(&log.args.gate, &log.args.high_effort)?;
             Ok((cfg, tags))
         });
         let logged = match parsed {
@@ -1703,7 +1668,7 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
             stop!(2, "reason" => format!("invalid routing.json or effort triggers: {problem}"));
         }
     };
-    match routing::parse_triggers(&gate, &log.args.high_effort, trigger) {
+    match routing::parse_triggers(&gate, &log.args.high_effort) {
         Ok(tags) => triggers = tags,
         Err(problem) => {
             stop!(2, "reason" => format!("invalid routing.json or effort triggers: {problem}"));
@@ -2531,12 +2496,15 @@ mod tests {
     fn packet_effort_resolves_headers_and_triggers() {
         let temp = Temp::new("packet-effort");
         assert_eq!(
-            packet_effort_value(&skill(), &temp.path, "plan", "medium", false, false, ""),
+            packet_effort_value(&skill(), &temp.path, "plan", "medium", false, ""),
             Ok("medium".to_string())
         );
-        assert_eq!(
-            packet_effort_value(&skill(), &temp.path, "plan", "medium", false, true, ""),
-            Ok("high (legacy-trigger)".to_string())
+        assert!(
+            packet_effort_value(&skill(), &temp.path, "plan", "medium", false, "diff-large")
+                .is_err()
+        );
+        assert!(
+            packet_effort_value(&skill(), &temp.path, "plan", "medium", false, "bogus").is_err()
         );
         assert_eq!(
             packet_effort_value(
@@ -2545,25 +2513,101 @@ mod tests {
                 "plan",
                 "medium",
                 false,
-                false,
                 "arch-trust-state"
             ),
             Ok("high (arch-trust-state)".to_string())
         );
         assert_eq!(
-            packet_effort_value(&skill(), &temp.path, "review", "medium", false, false, ""),
+            packet_effort_value(&skill(), &temp.path, "review", "medium", false, ""),
             Ok("medium".to_string())
         );
         assert_eq!(
-            packet_effort_value(&skill(), &temp.path, "security", "high", false, false, ""),
+            packet_effort_value(&skill(), &temp.path, "security", "high", false, ""),
             Ok("medium".to_string())
         );
         assert_eq!(
-            packet_effort_value(&skill(), &temp.path, "epoch", "high", false, false, ""),
+            packet_effort_value(&skill(), &temp.path, "epoch", "high", false, ""),
             Ok("high".to_string())
         );
         assert!(
-            packet_effort_value(&skill(), &temp.path, "epoch", "high", false, true, "").is_err()
+            packet_effort_value(
+                &skill(),
+                &temp.path,
+                "epoch",
+                "high",
+                false,
+                "attack-surface"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn packet_effort_cli_requires_exactly_five_arguments() {
+        let temp = Temp::new("packet-effort-arity");
+        let evid = temp.path.display().to_string();
+        assert_eq!(
+            packet_effort_cli(
+                &skill(),
+                &strings(&[evid.as_str(), "plan", "medium", "0", ""])
+            ),
+            0
+        );
+        assert_eq!(
+            packet_effort_cli(
+                &skill(),
+                &strings(&[evid.as_str(), "plan", "medium", "0", "", ""])
+            ),
+            2
+        );
+    }
+
+    #[test]
+    fn packet_effort_cli_effort_check_requires_exactly_eight_arguments() {
+        let temp = Temp::new("effort-check-arity");
+        let evid = temp.path.display().to_string();
+        let facts = temp.path.join("facts.md");
+        fs::write(&facts, "body\n").expect("facts");
+        let source = facts.display().to_string();
+        let packet = temp.path.join("packet-plan.md");
+        fs::write(
+            &packet,
+            "Gate: plan\nTier: medium\nEffort: medium\nkey: k\nbody\n",
+        )
+        .expect("packet");
+        let packet = packet.display().to_string();
+        assert_eq!(
+            effort_check_cli(
+                &skill(),
+                &strings(&[
+                    evid.as_str(),
+                    packet.as_str(),
+                    "plan",
+                    "medium",
+                    "k",
+                    source.as_str(),
+                    "0",
+                    ""
+                ])
+            ),
+            0
+        );
+        assert_eq!(
+            effort_check_cli(
+                &skill(),
+                &strings(&[
+                    evid.as_str(),
+                    packet.as_str(),
+                    "plan",
+                    "medium",
+                    "k",
+                    source.as_str(),
+                    "0",
+                    "",
+                    ""
+                ])
+            ),
+            2
         );
     }
 
@@ -2575,7 +2619,7 @@ mod tests {
             &[row("plan", "ok", "pass"), row("review", "ok", "fail")],
         );
         assert_eq!(
-            packet_effort_value(&skill(), &temp.path, "review", "medium", false, false, ""),
+            packet_effort_value(&skill(), &temp.path, "review", "medium", false, ""),
             Ok("high (reactive-round)".to_string())
         );
 
@@ -2591,7 +2635,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            packet_effort_value(&skill(), &temp.path, "security", "high", false, false, ""),
+            packet_effort_value(&skill(), &temp.path, "security", "high", false, ""),
             Ok("high (reactive-round)".to_string())
         );
 
@@ -2603,7 +2647,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            packet_effort_value(&skill(), &temp.path, "review", "medium", false, false, ""),
+            packet_effort_value(&skill(), &temp.path, "review", "medium", false, ""),
             Ok("medium".to_string())
         );
     }

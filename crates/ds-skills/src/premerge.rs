@@ -1260,20 +1260,17 @@ impl Evidence {
     }
 }
 
-/// `isinstance(x, str) and (x in routing.TRIGGERS[g] | {"legacy-trigger"})`:
-/// every entry of a logged `effort_triggers` list names a trigger this gate
-/// accepts (`epoch` accepts none).
+/// `isinstance(x, str) and x in routing.TRIGGERS[g]`: every entry of a logged
+/// `effort_triggers` list names a trigger this gate accepts (`epoch` accepts
+/// none).
 fn trigger_tag_ok(gate: &str, tag: &str) -> bool {
     if gate == "epoch" {
         return false;
     }
-    if tag == "legacy-trigger" {
-        return true;
-    }
     if tag.is_empty() || tag.contains(',') {
         return false;
     }
-    routing::parse_triggers(gate, tag, false).is_ok()
+    routing::parse_triggers(gate, tag).is_ok()
 }
 
 /// One `carry` row: the Python helper's key order, with `effort_triggers`

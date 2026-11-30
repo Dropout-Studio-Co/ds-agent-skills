@@ -2,7 +2,7 @@
 # build-packet.sh - atomically assemble EVID/packet-<gate>.md for gate.sh --record (no model, no network).
 set -euo pipefail
 usage() { cat <<'EOF'
-usage: EVID=<dir> build-packet.sh <plan|review|security|epoch> <low|medium|high> [--high-effort <tags>] [--trigger] [--ui] [--base REF] [--diff FILE]
+usage: EVID=<dir> build-packet.sh <plan|review|security|epoch> <low|medium|high> [--high-effort <tags>] [--ui] [--base REF] [--diff FILE]
   plan/epoch: body EVID/facts.md or EVID/epoch.md
   review/security: git diff against origin/<base> (default origin/HEAD or origin/main), or --diff FILE
   writes EVID/packet-<gate>.md; gate.sh binds its key, Gate:, Tier:, optional Effort:, merge-base, HEAD and exact source
@@ -17,10 +17,9 @@ SKILL=${SKILL:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}; . "$SKILL/scri
 gate=$1 tier=$2; shift 2
 case $gate in plan|review|security|epoch) ;; *) die "bad gate: $gate" ;; esac
 case $tier in low|medium|high) ;; *) die "bad tier: $tier" ;; esac
-ui=0 base="" diff="" high_effort="" trigger=0
+ui=0 base="" diff="" high_effort=""
 while [ $# -gt 0 ]; do case $1 in
   --ui) ui=1 ;;
-  --trigger) trigger=1 ;;
   --base|--diff) [ $# -ge 2 ] && [ -n "$2" ] || die "$1 needs a value"; if [ "$1" = --base ]; then base=$2; else diff=$2; fi; shift ;;
   --high-effort) [ $# -ge 2 ] && [ -n "$2" ] || die "--high-effort needs a value"; high_effort=${high_effort:+$high_effort,}$2; shift ;;
   *) die "unknown argument: $1" ;;
@@ -29,7 +28,7 @@ esac; shift; done
 [ "$gate" = security ] && [ "$tier" != high ] && die "security gate requires tier high"
 { [ "$gate" = security ] || [ "$gate" = epoch ]; } && [ "$tier" = low ] && die "low tier is not valid with $gate"
 case $gate in plan|epoch) [ -z "$diff$base" ] || die "$gate reads EVID/facts.md or EVID/epoch.md; no --diff or --base" ;; esac
-effort_hdr=$(ds_skills gate --skill-dir "$SKILL" packet-effort "$EVID" "$gate" "$tier" "$ui" "$trigger" "$high_effort") || die "invalid --trigger/--high-effort tags for $gate: ${high_effort:-<none>}"
+effort_hdr=$(ds_skills gate --skill-dir "$SKILL" packet-effort "$EVID" "$gate" "$tier" "$ui" "$high_effort") || { rc=$?; if [ "$rc" = 127 ]; then die "$effort_hdr"; fi; die "invalid --high-effort tags for $gate: ${high_effort:-<none>}"; }
 repo=0; git rev-parse --git-dir >/dev/null 2>&1 && repo=1
 top=""; [ "$repo" = 0 ] || top=$(git rev-parse --show-toplevel)
 if [ "$repo" = 1 ] && { [ "$gate" = plan ] || [ "$gate" = epoch ] || [ -z "$diff" ]; }; then

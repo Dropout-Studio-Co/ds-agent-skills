@@ -294,6 +294,16 @@ class RunScriptTests(NeedsBinary, unittest.TestCase):
             self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
             self.assertIn("--high-effort needs a value", done.stderr)
 
+    def test_record_rejects_removed_trigger_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "evid").mkdir()
+            done = run("bash", EVALS / "run.sh", "record", "--evid", "evid", "--tier", "medium",
+                       "--record", "record.json", "--child-thread", "c1", "--parent-thread", "p1",
+                       "--trigger", cwd=root)
+            self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+            self.assertIn("unknown record argument: --trigger", done.stderr)
+
     def test_record_keeps_gate_exit_codes(self):
         with tempfile.TemporaryDirectory() as tmp:
             stub = Path(tmp) / "stub.sh"

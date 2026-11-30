@@ -4628,3 +4628,101 @@ fn premerge_body_helpers_match_the_python_helper() {
         failures.join("\n")
     );
 }
+
+/// `--trigger` was removed from the gate contract: both the Python helper and
+/// the Rust binary refuse it before any evidence is written.
+#[test]
+fn gate_refuses_the_removed_trigger_flag() {
+    if !require_python() {
+        return;
+    }
+    let sandbox = new_sandbox("gate-removed-trigger");
+    fs::create_dir_all(sandbox.pristine().join("evid")).expect("evid");
+    let evid = sandbox.work().join("evid").display().to_string();
+    let argv = args(&[
+        "--evid",
+        &evid,
+        "--gate",
+        "plan",
+        "--tier",
+        "medium",
+        "--trigger",
+        "1",
+    ]);
+    sandbox.reset();
+    let python = sandbox.run(Some("gate_lib.py"), None, &argv, None, true);
+    sandbox.reset();
+    let rust = sandbox.run(None, Some("gate"), &argv, None, true);
+    for (label, outcome) in [("python", &python), ("rust", &rust)] {
+        assert_eq!(outcome.code, Some(2), "{label}: {}", outcome.stderr);
+        assert!(
+            outcome.stderr.contains("unrecognized arguments: --trigger"),
+            "{label}: {}",
+            outcome.stderr
+        );
+        assert!(
+            !outcome
+                .files
+                .iter()
+                .any(|(name, _)| name == "evid/gates.log"),
+            "{label}: a refused --trigger must not write a gates.log row"
+        );
+    }
+}
+
+/// A logged `effort_triggers` list naming the removed `legacy-trigger` alias is
+/// malformed on both sides, even when the recorded effort is the trigger effort.
+#[test]
+fn premerge_rejects_legacy_trigger_rows() {
+    if !require_python() {
+        return;
+    }
+    let contracts = Contracts::load();
+    let mut failures: Vec<String> = Vec::new();
+    let key = "a".repeat(40);
+    let sandbox = new_sandbox("premerge-legacy-trigger");
+    let evid = sandbox.pristine().join("evid");
+    let facts = evid.join("facts.md");
+    fs::write(&facts, "facts\n").expect("facts");
+    let facts_sha = sha(&facts);
+    let plan_file = format!("plan-{facts_sha}.json");
+    let plan_payload = json!({"gate": "plan", "tier": "medium", "acceptance_criteria": ["a"], "design": "d", "files": ["f"], "tests": ["t"], "risks": [], "rollback": "r"});
+    let plan_sha = write_gate_file(&evid, &plan_file, plan_payload);
+    let review_file = format!("review-{key}.json");
+    let review_payload = json!({"gate": "review", "head_sha": key, "verdict": "pass", "summary": "ok", "findings": []});
+    let review_sha = write_gate_file(&evid, &review_file, review_payload);
+    let files = EvidenceFiles {
+        facts_sha,
+        plan_file,
+        plan_sha,
+        review_file,
+        review_sha,
+    };
+    let (plan, mut review) =
+        evidence_rows(&contracts, &key, &files, "2026-11-11T00:00:00Z", "medium");
+    review["effort"] = json!("high");
+    review["effort_triggers"] = json!(["legacy-trigger"]);
+    write_rows(&evid, "gates.log", &[plan, review]);
+    let evid_text = sandbox.work().join("evid").display().to_string();
+    let outcome = compare(
+        &sandbox,
+        "premerge rejects a legacy-trigger row",
+        "premerge_lib.py",
+        "premerge",
+        &args(&["evidence", &evid_text, &key, "medium", "", "diff"]),
+        false,
+        &mut failures,
+    );
+    assert!(
+        outcome
+            .stdout
+            .contains("FAIL review provenance: review effort_triggers is malformed"),
+        "{}",
+        outcome.stdout
+    );
+    assert!(
+        failures.is_empty(),
+        "differential mismatches:\n{}",
+        failures.join("\n")
+    );
+}
