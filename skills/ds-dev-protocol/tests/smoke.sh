@@ -12,7 +12,7 @@ chk() { local d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d";
 SCRIPT=$ROOT/scripts; TESTS=$ROOT/tests
 IFS=$'\t' read -r NPROV NROUTE NMODEL NOPT NDK <<< "$(rt gate-tsv plan)"; IFS=$'\t' read -r OPROV OROUTE OMODEL OOPT ODK <<< "$(rt gate-tsv review)"
 IFS=$'\t' read -r IROUTE IPROV IMODEL IMODELID IEFF IPIN IDK IMAX <<< "$(rt impl-tsv)"; CE=$(rt conductor-tsv | cut -f5); CLABEL=$(rt conductor-tsv | cut -f6)
-NEON_INST=(neon-a neon-b neon-c); OPUS_INST=(opus-a opus-b); NEON_ACCT=${NEON_INST[0]}; OPUS_ACCT=${OPUS_INST[0]}
+NEON_INST=(neon-a neon-b neon-c); NEON_ACCT=${NEON_INST[0]}
 export NMODEL CE CLABEL NDK ODK
 # --- syntax: every shell script parses; every Python helper compiles with both interpreters, bytecode under $T ---
 for f in "$SCRIPT"/*.sh "$TESTS"/*.sh; do chk "bash -n ${f#$ROOT/}" bash -n "$f"; done
@@ -60,7 +60,7 @@ chk "all 12 workflow skills in SKILL.md" bash -c "f='$ROOT/SKILL.md'; bt=\$(prin
 chk "P27 shortcuts in SKILL.md" bash -c "grep -qF 'Shortcuts' '$ROOT/SKILL.md' && grep -qF 'shortcut:' '$ROOT/SKILL.md'"
 chk "routing/policy stays High" grep -qF 'routing/policy' "$ROOT/SKILL.md"; chk "dynamic ds-* skill discovery in SKILL.md" bash -c "f='$ROOT/SKILL.md'; grep -qF '~/.agents/skills/ds-*/SKILL.md' \"\$f\" && grep -qF 'disable-model-invocation: true' \"\$f\" && grep -qF 'names it explicitly' \"\$f\" && grep -qF 'newly added or updated skill is picked up automatically' \"\$f\""
 chk "zero hardcoded sibling ds-* skill names in SKILL.md" bash -c "! grep -oE 'ds-[a-z0-9-]+' '$ROOT/SKILL.md' | grep -vx 'ds-dev-protocol'"
-chk "UI 2-tier plan/review routing in SKILL.md" bash -c "f='$ROOT/SKILL.md'; grep -qF '2-tier chain' \"\$f\" && grep -qF 'Scope: ui' \"\$f\" && grep -qF 'UI review' \"\$f\" && ! grep -qF '3-tier' \"\$f\""
+chk "UI 1-tier plan/review routing in SKILL.md" bash -c "f='$ROOT/SKILL.md'; grep -qF '1-tier chain' \"\$f\" && grep -qF 'Scope: ui' \"\$f\" && grep -qF 'UI review' \"\$f\" && ! grep -qF '2-tier' \"\$f\" && ! grep -qF '3-tier' \"\$f\""
 chk "reference.md documents the UI gates" bash -c "f='$ROOT/reference.md'; grep -qF 'ui_gates' \"\$f\" && grep -qF 'catalog-pending' \"\$f\" && grep -qF -- '--ui' \"\$f\" && grep -qF '(model, providerInstanceId)' \"\$f\" && grep -qF '25600' \"\$f\" && grep -qF 'ds-*/SKILL.md' \"\$f\""
 chk "reference.md documents Trail blast" grep -qF 'trail blast --no-owners' "$ROOT/reference.md"
 chk "decoupled effort docs and briefs" bash -c "grep -qF 'Effort-Triggers:' '$ROOT/SKILL.md' && grep -qF -- '--high-effort' '$ROOT/SKILL.md' && grep -qF 'target.options.<option_key>' '$ROOT/SKILL.md' && grep -qF 'A new effort trigger raises only that gate' '$ROOT/SKILL.md' && grep -qF -- '--high-effort' '$ROOT/reference.md' && grep -qF 'high-effort trigger' '$ROOT/review-gate-brief.md' && grep -qF 'Effort: high (<tags>)' '$ROOT/review-gate-brief.md' && grep -qF 'high-effort review or security trigger' '$ROOT/plan-gate-brief.md'"
@@ -82,7 +82,7 @@ chk "gate.sh never runs a model itself" bash -c "! grep -qE 'claude -p|opencode 
 chk "src/gate.rs defines log_metrics" grep -qF 'fn log_metrics' "$CRATE/src/gate.rs"
 chk "gate-smoke drives the real ACP node path" bash -c "grep -qF 'T3_ACP_MCP_NODE' '$TESTS/gate-smoke.sh' && grep -qF 'acp-mcp-call' '$TESTS/gate-smoke.sh'"
 chk "implement.sh reads routing.json and carries no model literal" bash -c "grep -qF 'ds_skills routing' '$SCRIPT/implement.sh' && grep -qF 'impl-tsv' '$SCRIPT/implement.sh' && ! grep -qE 'claude -p|claude-sonnet|--model claude|cswap|sonnetcfg|snclass|SNM' '$SCRIPT/implement.sh' '$CRATE/src/implement.rs'"
-chk "no home paths in the skill" bash -c "! grep -rqE '/Use[r]s/' '$ROOT' --exclude-dir=__pycache__ --exclude-dir=graft"
+chk "no home paths or retired route tokens in the skill" bash -c "! grep -rqE '/Use[r]s/' '$ROOT' --exclude-dir=__pycache__ --exclude-dir=graft && ! grep -rqiE 'op[u]s' '$ROOT'"
 # --- behaviour eval set: fixtures, scripts and tests (off the gate path) ---
 EVALS=$ROOT/evals; chk "evals line limits" bash -c "for pair in build_fixtures.py:180 fixture-check.sh:90 run.sh:140 score.py:200; do n=\${pair%%:*}; l=\${pair##*:}; [ \$(wc -l < '$EVALS'/\$n) -le \$l ] || exit 1; done"
 chk "evals scripts executable" bash -c "[ -x '$EVALS/run.sh' ] && [ -x '$EVALS/fixture-check.sh' ] && [ -x '$EVALS/score.py' ]"
@@ -108,7 +108,7 @@ chk "routing.json exists" test -s "$ROOT/routing.json"
 chk "routing_lib.py is not executable" bash -c "[ ! -x '$RLIB' ]"
 chk "routing_lib.py check (python3)" python3 -I "$RLIB" check
 if [ -x /usr/bin/python3 ]; then chk "routing_lib.py check (system /usr/bin/python3)" /usr/bin/python3 -I "$RLIB" check; fi
-chk "routing.json contract" bash -c "python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); r=d[\"routes\"]; assert d[\"schema_version\"]==1 and d[\"allowed_efforts\"]==[\"medium\",\"high\"] and set(r)=={\"neon\",\"opus\",\"deepseek\"} and not any(\"accounts\" in v for v in r.values()) and {k: v[\"driver_kind\"] for k,v in r.items()}=={\"neon\":\"\u0061ntigravity\",\"opus\":\"claude\u0041gent\",\"deepseek\":\"opencode\"} and r[\"deepseek\"][\"max_cost_usd\"]==0 and set(d[\"gates\"])=={\"plan\",\"review\",\"security\",\"epoch\"} and d[\"gates\"][\"plan\"][\"efforts\"]=={\"low\":\"medium\",\"medium\":\"medium\",\"high\":\"medium\"} and d[\"gates\"][\"plan\"][\"trigger_effort\"]==\"high\" and d[\"gates\"][\"review\"][\"efforts\"]=={\"low\":\"medium\",\"medium\":\"medium\",\"high\":\"medium\"} and d[\"gates\"][\"review\"][\"trigger_effort\"]==\"high\" and d[\"gates\"][\"security\"][\"efforts\"]=={\"high\":\"medium\"} and d[\"gates\"][\"security\"][\"trigger_effort\"]==\"high\" and d[\"gates\"][\"epoch\"][\"efforts\"]=={\"medium\":\"high\",\"high\":\"high\"} and \"trigger_effort\" not in d[\"gates\"][\"epoch\"] and d[\"conductor\"]=={\"route\":\"neon\",\"effort\":\"medium\"} and d[\"implementer\"]=={\"route\":\"deepseek\",\"effort\":\"high\"} and set(d[\"ui_gates\"])=={\"plan\",\"review\"} and [s[\"route\"] for s in d[\"ui_gates\"][\"plan\"]]==[\"opus\",\"neon\"] and d[\"ui_gates\"][\"plan\"][0][\"efforts\"]=={\"low\":\"medium\",\"medium\":\"medium\",\"high\":\"medium\"} and d[\"ui_gates\"][\"plan\"][0][\"trigger_effort\"]==\"high\" and d[\"ui_gates\"][\"plan\"][1][\"efforts\"]=={\"low\":\"medium\",\"medium\":\"medium\",\"high\":\"medium\"} and d[\"ui_gates\"][\"plan\"][1][\"trigger_effort\"]==\"high\" and [s[\"route\"] for s in d[\"ui_gates\"][\"review\"]]==[\"opus\",\"neon\"] and d[\"ui_gates\"][\"review\"][0][\"efforts\"]=={\"low\":\"medium\",\"medium\":\"medium\",\"high\":\"medium\"} and d[\"ui_gates\"][\"review\"][0][\"trigger_effort\"]==\"high\" and d[\"ui_gates\"][\"review\"][1][\"efforts\"]=={\"low\":\"medium\",\"medium\":\"medium\",\"high\":\"medium\"} and d[\"ui_gates\"][\"review\"][1][\"trigger_effort\"]==\"high\" and r[\"neon\"][\"executed_model_suffix\"]==\"-{effort}\" and \"executed_model_suffix\" not in r[\"opus\"]' '$ROOT/routing.json'"
+chk "routing.json contract" bash -c "python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); r=d[\"routes\"]; assert d[\"schema_version\"]==1 and d[\"allowed_efforts\"]==[\"medium\",\"high\"] and set(r)=={\"neon\",\"deepseek\"} and not any(\"accounts\" in v for v in r.values()) and {k: v[\"driver_kind\"] for k,v in r.items()}=={\"neon\":\"\u0061ntigravity\",\"deepseek\":\"opencode\"} and r[\"deepseek\"][\"max_cost_usd\"]==0 and set(d[\"gates\"])=={\"plan\",\"review\",\"security\",\"epoch\"} and d[\"gates\"][\"plan\"][\"efforts\"]=={\"low\":\"medium\",\"medium\":\"medium\",\"high\":\"medium\"} and d[\"gates\"][\"plan\"][\"trigger_effort\"]==\"high\" and d[\"gates\"][\"review\"][\"efforts\"]=={\"low\":\"medium\",\"medium\":\"medium\",\"high\":\"medium\"} and d[\"gates\"][\"review\"][\"trigger_effort\"]==\"high\" and d[\"gates\"][\"security\"][\"efforts\"]=={\"high\":\"medium\"} and d[\"gates\"][\"security\"][\"trigger_effort\"]==\"high\" and d[\"gates\"][\"epoch\"][\"efforts\"]=={\"medium\":\"high\",\"high\":\"high\"} and \"trigger_effort\" not in d[\"gates\"][\"epoch\"] and d[\"conductor\"]=={\"route\":\"neon\",\"effort\":\"medium\"} and d[\"implementer\"]=={\"route\":\"deepseek\",\"effort\":\"high\"} and set(d[\"ui_gates\"])=={\"plan\",\"review\"} and [s[\"route\"] for s in d[\"ui_gates\"][\"plan\"]]==[\"neon\"] and len(d[\"ui_gates\"][\"plan\"])==1 and d[\"ui_gates\"][\"plan\"][0][\"efforts\"]=={\"low\":\"medium\",\"medium\":\"medium\",\"high\":\"medium\"} and d[\"ui_gates\"][\"plan\"][0][\"trigger_effort\"]==\"high\" and [s[\"route\"] for s in d[\"ui_gates\"][\"review\"]]==[\"neon\"] and len(d[\"ui_gates\"][\"review\"])==1 and d[\"ui_gates\"][\"review\"][0][\"efforts\"]=={\"low\":\"medium\",\"medium\":\"medium\",\"high\":\"medium\"} and d[\"ui_gates\"][\"review\"][0][\"trigger_effort\"]==\"high\" and r[\"neon\"][\"executed_model_suffix\"]==\"-{effort}\" and \"executed_model_suffix\" not in r[\"deepseek\"]' '$ROOT/routing.json'"
 chk "routing_lib derives roles" bash -c "cd '$SCRIPT' && python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import routing_lib as r; c=r.load(); i=r.implementer(c); d=r.conductor(c); g=r.gate_contract(c,\"plan\"); assert i[\"pinned\"]==i[\"model\"]+\"#\"+i[\"effort\"] and i[\"driver_kind\"]==c[\"routes\"][i[\"route\"]][\"driver_kind\"] and d[\"effort\"]==\"medium\" and g[1:3]==(c[\"gates\"][\"plan\"][\"route\"], c[\"routes\"][c[\"gates\"][\"plan\"][\"route\"]][\"model\"]) and g[4]==c[\"routes\"][c[\"gates\"][\"plan\"][\"route\"]][\"driver_kind\"] and r.option_keys(c) and r.allowed_efforts_for(c,\"review\",\"medium\")=={\"medium\",\"high\"} and r.allowed_efforts_for(c,\"review\",\"low\")=={\"medium\",\"high\"} and r.allowed_efforts_for(c,\"review\",\"high\")=={\"medium\",\"high\"} and r.effort_for(c,\"review\",\"low\",True)==\"high\" and r.effort_for(c,\"review\",\"low\",False)==\"medium\" and r.effort_for(c,\"plan\",\"high\",False)==\"medium\" and r.effort_for(c,\"plan\",\"high\",True)==\"high\" and r.allowed_efforts_for(c,\"security\",\"high\")=={\"medium\",\"high\"} and r.effort_for(c,\"security\",\"high\")==\"medium\" and r.effort_for(c,\"epoch\",\"high\")==\"high\"' '$SCRIPT'"
 chk "check-triggers normalizes tags and rejects empty/omitted/whitespace/unknown/wrong-gate/legacy/epoch" bash -c "python3 -I '$RLIB' check-triggers plan 'arch-trust-state,scope-multi,arch-trust-state' | grep -qx 'arch-trust-state,scope-multi' && ! python3 -I '$RLIB' check-triggers plan '' >/dev/null 2>&1 && ! python3 -I '$RLIB' check-triggers plan >/dev/null 2>&1 && ! python3 -I '$RLIB' check-triggers plan ' ' >/dev/null 2>&1 && ! python3 -I '$RLIB' check-triggers plan bogus >/dev/null 2>&1 && ! python3 -I '$RLIB' check-triggers plan diff-large >/dev/null 2>&1 && ! python3 -I '$RLIB' check-triggers review arch-trust-state >/dev/null 2>&1 && ! python3 -I '$RLIB' check-triggers plan legacy-trigger >/dev/null 2>&1 && ! python3 -I '$RLIB' check-triggers epoch attack-surface >/dev/null 2>&1 && ! python3 -I '$RLIB' check-triggers epoch '' >/dev/null 2>&1"
 cat > "$T/guard.py" <<'PY'
@@ -150,7 +150,7 @@ elif case == "low": d["allowed_efforts"] = ["low"]; save(d)
 elif case == "max": d["allowed_efforts"] = ["max"]; save(d)
 elif case == "tab-model": d["routes"]["neon"]["model"] = "bad\tmodel"; save(d)
 elif case == "hash-model": d["routes"]["neon"]["model"] = "bad#model"; save(d)
-elif case == "legacy-accounts": d["routes"]["opus"]["accounts"] = ["legacy"]; save(d)
+elif case == "legacy-accounts": d["routes"]["neon"]["accounts"] = ["legacy"]; save(d)
 elif case == "suffix": d["routes"]["neon"]["executed_model_suffix"] = "-{thought}"; save(d)
 elif case == "bad-driver": d["routes"]["neon"]["driver_kind"] = "bad\tdriver"; save(d)
 elif case == "empty-driver": del d["routes"]["deepseek"]["driver_kind"]; save(d)
@@ -177,8 +177,8 @@ elif case == "ui-primary": d["ui_gates"]["plan"][0] = {"route": "pt", "efforts":
 elif case == "ui-missing": del d["ui_gates"]["review"]; save(d)
 elif case == "ui-extra": d["ui_gates"]["security"] = []; save(d)
 elif case == "ui-empty": d["ui_gates"]["plan"] = []; save(d)
-elif case == "ui-dup": d["ui_gates"]["plan"][1]["route"] = "opus"; save(d)
-elif case == "ui-model-id": d["ui_gates"]["plan"][1]["route"] = "deepseek"; save(d)
+elif case == "ui-dup": d["ui_gates"]["plan"].append(dict(d["ui_gates"]["plan"][0])); save(d)
+elif case == "ui-model-id": d["ui_gates"]["plan"].append({"route": "deepseek", "efforts": dict(d["ui_gates"]["plan"][0]["efforts"]), "trigger_effort": "high"}); save(d)
 elif case == "ui-effort": d["ui_gates"]["plan"][0]["efforts"]["low"] = "max"; save(d)
 elif case == "gate-nonmono": d["gates"]["plan"]["efforts"]["low"] = "high"; save(d)
 elif case == "ui-nonmono": d["ui_gates"]["review"][0]["efforts"]["low"] = "high"; save(d)
@@ -211,9 +211,9 @@ python3 -I - "$T/skill/routing.json" <<'PY'
 import json, sys
 p = sys.argv[1]; d = json.load(open(p))
 d["routes"]["neon"].update(label="Alt Planner", provider="alt-provider", model="alt-plan-1", driver_kind="alt-plan-driver")
-d["routes"]["opus"].update(label="Alt Reviewer", provider="alt-reviewer", model="alt-review-1", driver_kind="alt-review-driver")
+d["routes"]["alt_review"] = {"label": "Alt Reviewer", "provider": "alt-reviewer", "model": "alt-review-1", "option_key": "effort", "driver_kind": "alt-review-driver"}
 d["routes"]["deepseek"].update(label="Alt Implementer", provider="alt-impl", model_id="alt-code-1", driver_kind="alt-code-driver")
-for g in ("review", "security", "epoch"): d["gates"][g]["route"] = "opus"
+for g in ("review", "security", "epoch"): d["gates"][g]["route"] = "alt_review"
 open(p, "w").write(json.dumps(d, indent=1) + "\n")
 PY
 rt2 sync || bad "alt routing sync"
@@ -356,7 +356,7 @@ D=$T/hook4; hookrepo "$D"; printf '{' > "$D/skills/ds-dev-protocol/routing.json"
 B=$(shasum -a 256 "$D/skills/ds-dev-protocol/opencode/opencode.json" "$D/skills/ds-dev-protocol/SKILL.md"); chk "pre-commit refuses invalid routing.json without touching files" bash -c "[ '$HRC' = 1 ] && [ '$A' = '$B' ]"
 D=$T/hook5; hookrepo "$D"; python3 -I - "$D" <<'PY'
 import json, sys
-p = sys.argv[1] + "/skills/ds-dev-protocol/routing.json"; d = json.load(open(p)); d["routes"]["opus"]["label"] = "Staged Reviewer"; open(p, "w").write(json.dumps(d, indent=1) + "\n")
+p = sys.argv[1] + "/skills/ds-dev-protocol/routing.json"; d = json.load(open(p)); d["routes"]["neon"]["label"] = "Staged Reviewer"; open(p, "w").write(json.dumps(d, indent=1) + "\n")
 PY
 git -C "$D" add skills/ds-dev-protocol/routing.json; printf 'unstaged\n' >> "$D/skills/ds-dev-protocol/SKILL.md"; hrun "$D"; chk "pre-commit refuses unstaged edits in a watched file" test "$HRC" = 1
 D=$T/hook6; hookrepo "$D"; export CARGO_TARGET_DIR=$T/cargo-alt CARGO_BUILD_TARGET=not-a-real-triple; python3 -I - "$D/skills/ds-dev-protocol/routing.json" <<'PY'

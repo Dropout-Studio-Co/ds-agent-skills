@@ -5,8 +5,8 @@ set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P); PM=$ROOT/scripts/premerge-and-merge.sh
 . "$(dirname "$0")/ds-skills-env.sh"; rt() { ds_skills routing --skill-dir "$ROOT" "$@"; }
 IFS=$'\t' read -r NP NR NM NO NDK <<< "$(rt gate-tsv plan)"; IFS=$'\t' read -r OP OR OM OO ODK <<< "$(rt gate-tsv review)"
-IFS=$'\t' read -r IR IP IM ID IE IPIN IDK ICM <<< "$(rt impl-tsv)"; NEON_ACCT=neon-a; OPUS_ACCT=neon-a
-export NR NM NEON_ACCT NDK OR OM OPUS_ACCT ODK IR IM IE
+IFS=$'\t' read -r IR IP IM ID IE IPIN IDK ICM <<< "$(rt impl-tsv)"; NEON_ACCT=neon-a; REV_ACCT=neon-a
+export NR NM NEON_ACCT NDK OR OM REV_ACCT ODK IR IM IE
 T=$(mktemp -d "${TMPDIR:-/tmp}/premerge-smoke.XXXXXX"); T=$(cd "$T" && pwd -P)
 export T HOME="$T/home" XDG_STATE_HOME="$T/state" PATH="$T/bin:$PATH"
 mkdir -p "$HOME" "$XDG_STATE_HOME" "$T/bin"; : > "$T/body.txt"; : > "$T/gh.head"; FAILED=0
@@ -60,7 +60,7 @@ import hashlib, json, os, sys
 ev, gate, key, tier, status, verdict, fname = sys.argv[1:8]
 def sha(p): return hashlib.sha256(open(p, "rb").read()).hexdigest()
 effort = os.environ["EFFORT"]
-route, model, account = (os.environ["NR"], os.environ["NM"], os.environ["NEON_ACCT"]) if gate == "plan" else (os.environ["OR"], os.environ["OM"], os.environ["OPUS_ACCT"])
+route, model, account = (os.environ["NR"], os.environ["NM"], os.environ["NEON_ACCT"]) if gate == "plan" else (os.environ["OR"], os.environ["OM"], os.environ["REV_ACCT"])
 dk = os.environ["NDK"] if gate == "plan" else os.environ["ODK"]
 d = {"ts": "2026-11-11T00:00:00Z", "gate": gate, "tier": tier, "round": 1, "key": key, "base_ref": "", "base_sha": "",
      "diff_sha256": "", "head_sha": key, "facts_sha256": "", "route": route, "model": model, "effort": effort,
@@ -151,7 +151,7 @@ for spec in 'route=wrong-route' 'model=wrong-model' 'account=""' 'driver_kind=wr
 refuse plan-high-effort high 'setrow plan effort max' 'plan provenance'
 for spec in 'route=deepseek-low' 'model=wrong-model' 'account=""' 'driver_kind=wrong-driver' 'driver_kind=""' 'session_id=parent-1' 'effort=low' 'effort=max'; do
   refuse "review-${spec%%=*}" medium "setrow review ${spec%%=*} ${spec#*=}" 'review provenance'; done
-for spec in 'route=fallback' 'provenance_mode=provisional' 'effort=low' 'effort=max' 'model=claude-opus-4-8'; do
+for spec in 'route=fallback' 'provenance_mode=provisional' 'effort=low' 'effort=max' 'model=gemini-4-pro'; do
   refuse "security-${spec%%=*}" high "setrow security ${spec%%=*} ${spec#*=}" 'security provenance'; done
 refuse plan-after-code medium 'setrow plan ts 2026-12-02T00:00:00Z' 'code before plan'
 refuse plan-after-code-low low 'setrow plan ts 2026-12-02T00:00:00Z' 'code before plan'

@@ -10,13 +10,6 @@
    "driver_kind": "antigravity",
    "executed_model_suffix": "-{effort}"
   },
-  "opus": {
-   "label": "Claude Opus 5.5",
-   "provider": "anthropic",
-   "model": "claude-opus-5-5",
-   "option_key": "effort",
-   "driver_kind": "claudeAgent"
-  },
   "deepseek": {
    "label": "DeepSeek V4.1 Flash 1017",
    "provider": "opencode-go",
@@ -35,11 +28,9 @@
  },
  "ui_gates": {
   "plan": [
-   {"route": "opus", "efforts": {"low": "medium", "medium": "medium", "high": "medium"}, "trigger_effort": "high"},
    {"route": "neon", "efforts": {"low": "medium", "medium": "medium", "high": "medium"}, "trigger_effort": "high"}
   ],
   "review": [
-   {"route": "opus", "efforts": {"low": "medium", "medium": "medium", "high": "medium"}, "trigger_effort": "high"},
    {"route": "neon", "efforts": {"low": "medium", "medium": "medium", "high": "medium"}, "trigger_effort": "high"}
   ]
  }

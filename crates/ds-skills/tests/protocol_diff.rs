@@ -2385,7 +2385,7 @@ fn implement_helpers_match_the_python_helper() {
         },
         PlanCase {
             label: "plan on another route",
-            route: "opus",
+            route: "other",
             provenance: "t3-verified",
             delete_file: false,
             no_row: false,
@@ -2416,7 +2416,7 @@ fn implement_helpers_match_the_python_helper() {
             fs::remove_file(evid.join(file_name)).expect("remove the plan file");
         }
         let route = match case.route {
-            "opus" => "opus".to_string(),
+            "other" => "other".to_string(),
             _ => contracts.route.clone(),
         };
         let mut rows = vec![json!({
@@ -3410,7 +3410,7 @@ fn premerge_evidence_matches_the_python_helper() {
         tier: &'static str,
         plan_tier: &'static str,
         plan_ts: &'static str,
-        plan_route_opus: bool,
+        plan_route_other: bool,
         plan_provenance: &'static str,
         review_status: &'static str,
         review_tier: &'static str,
@@ -3427,7 +3427,7 @@ fn premerge_evidence_matches_the_python_helper() {
             tier: "medium",
             plan_tier: "medium",
             plan_ts: "2026-11-11T00:00:00Z",
-            plan_route_opus: false,
+            plan_route_other: false,
             plan_provenance: "t3-verified",
             review_status: "ok",
             review_tier: "medium",
@@ -3443,7 +3443,7 @@ fn premerge_evidence_matches_the_python_helper() {
             tier: "medium",
             plan_tier: "medium",
             plan_ts: "2026-11-11T00:00:00Z",
-            plan_route_opus: true,
+            plan_route_other: true,
             plan_provenance: "t3-verified",
             review_status: "ok",
             review_tier: "medium",
@@ -3459,7 +3459,7 @@ fn premerge_evidence_matches_the_python_helper() {
             tier: "medium",
             plan_tier: "medium",
             plan_ts: "2026-11-11T00:00:00Z",
-            plan_route_opus: false,
+            plan_route_other: false,
             plan_provenance: "provisional",
             review_status: "ok",
             review_tier: "medium",
@@ -3475,7 +3475,7 @@ fn premerge_evidence_matches_the_python_helper() {
             tier: "medium",
             plan_tier: "medium",
             plan_ts: "2026-12-02T00:00:00Z",
-            plan_route_opus: false,
+            plan_route_other: false,
             plan_provenance: "t3-verified",
             review_status: "ok",
             review_tier: "medium",
@@ -3491,7 +3491,7 @@ fn premerge_evidence_matches_the_python_helper() {
             tier: "medium",
             plan_tier: "medium",
             plan_ts: "2026-11-11T00:00:00Z",
-            plan_route_opus: false,
+            plan_route_other: false,
             plan_provenance: "t3-verified",
             review_status: "ok",
             review_tier: "medium",
@@ -3507,7 +3507,7 @@ fn premerge_evidence_matches_the_python_helper() {
             tier: "medium",
             plan_tier: "medium",
             plan_ts: "2026-11-11T00:00:00Z",
-            plan_route_opus: false,
+            plan_route_other: false,
             plan_provenance: "t3-verified",
             review_status: "fail",
             review_tier: "medium",
@@ -3523,7 +3523,7 @@ fn premerge_evidence_matches_the_python_helper() {
             tier: "high",
             plan_tier: "high",
             plan_ts: "2026-11-11T00:00:00Z",
-            plan_route_opus: false,
+            plan_route_other: false,
             plan_provenance: "t3-verified",
             review_status: "ok",
             review_tier: "medium",
@@ -3539,7 +3539,7 @@ fn premerge_evidence_matches_the_python_helper() {
             tier: "medium",
             plan_tier: "medium",
             plan_ts: "2026-11-11T00:00:00Z",
-            plan_route_opus: false,
+            plan_route_other: false,
             plan_provenance: "t3-verified",
             review_status: "ok",
             review_tier: "medium",
@@ -3555,7 +3555,7 @@ fn premerge_evidence_matches_the_python_helper() {
             tier: "medium",
             plan_tier: "medium",
             plan_ts: "2026-11-11T00:00:00Z",
-            plan_route_opus: false,
+            plan_route_other: false,
             plan_provenance: "t3-verified",
             review_status: "ok",
             review_tier: "medium",
@@ -3571,7 +3571,7 @@ fn premerge_evidence_matches_the_python_helper() {
             tier: "medium",
             plan_tier: "medium",
             plan_ts: "2026-11-11T00:00:00Z",
-            plan_route_opus: false,
+            plan_route_other: false,
             plan_provenance: "t3-verified",
             review_status: "ok",
             review_tier: "medium",
@@ -3587,7 +3587,7 @@ fn premerge_evidence_matches_the_python_helper() {
             tier: "medium",
             plan_tier: "medium",
             plan_ts: "2026-11-11T00:00:00Z",
-            plan_route_opus: false,
+            plan_route_other: false,
             plan_provenance: "t3-verified",
             review_status: "ok",
             review_tier: "medium",
@@ -3603,7 +3603,7 @@ fn premerge_evidence_matches_the_python_helper() {
             tier: "medium",
             plan_tier: "medium",
             plan_ts: "2026-11-11T00:00:00Z",
-            plan_route_opus: false,
+            plan_route_other: false,
             plan_provenance: "t3-verified",
             review_status: "ok",
             review_tier: "medium",
@@ -3619,7 +3619,7 @@ fn premerge_evidence_matches_the_python_helper() {
             tier: "medium",
             plan_tier: "medium",
             plan_ts: "2026-11-11T00:00:00Z",
-            plan_route_opus: false,
+            plan_route_other: false,
             plan_provenance: "t3-verified",
             review_status: "ok",
             review_tier: "medium",
@@ -3649,8 +3649,8 @@ fn premerge_evidence_matches_the_python_helper() {
             let plan_file = format!("plan-{facts_sha}.json");
             let plan_payload = json!({"gate": "plan", "tier": case.plan_tier, "acceptance_criteria": ["a"], "design": "d", "files": ["f"], "tests": ["t"], "risks": [], "rollback": "r"});
             let plan_sha = write_gate_file(&evid, &plan_file, plan_payload);
-            let route = if case.plan_route_opus {
-                "opus".to_string()
+            let route = if case.plan_route_other {
+                "other".to_string()
             } else {
                 contracts.route.clone()
             };
