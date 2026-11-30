@@ -690,6 +690,14 @@ fn set_executable(path: &Path) {
     fs::set_permissions(path, permissions).expect("chmod");
 }
 
+/// Make a file unreadable, the way `chmod 000` does for a non-root owner.
+fn deny(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = fs::metadata(path).expect("metadata").permissions();
+    permissions.set_mode(0o000);
+    fs::set_permissions(path, permissions).expect("chmod");
+}
+
 fn git(dir: &Path, args: &[&str], date: &str) {
     let output = Command::new("git")
         .args(args)
@@ -2359,6 +2367,13 @@ fn implement_final_matches_the_python_helper() {
             "a marker with a Unicode word before it",
             "\u{e9}test.todo('y')",
         ),
+        // These three are *not* word characters to CPython's `\b` (a circled A, a
+        // spacing mark and a combining mark), so the marker after them matches.
+        // Rust's `is_alphanumeric` counted all three and missed the marker.
+        ("a marker after a circled A", "\u{24b6}xit(1)"),
+        ("a marker before a circled A", "test.todo\u{24b6}(1)"),
+        ("a marker after a spacing mark", "\u{93e}xit(1)"),
+        ("a marker after a combining mark", "\u{345}xit(1)"),
     ]
     .iter()
     .enumerate()
@@ -2393,6 +2408,63 @@ fn implement_final_matches_the_python_helper() {
         );
     }
 
+    // An unreadable file inside the scope fails the round, exactly as Python's
+    // `open(...).read()` raises: it is never "no new dependency" or "no skip
+    // marker". The content lives in the fixture and the mode is stripped from the
+    // work copy, because `fs::copy` cannot copy a file it may not read. CPython
+    // reports the raise as a traceback, so stderr is left out (`compare_partial`);
+    // the exit code, stdout and the files written are what the shell consumes.
+    for (index, (label, path, mutate)) in [
+        (
+            "an unreadable package.json",
+            "package.json",
+            "printf '{\"devDependencies\": {\"left-pad\": \"1\"}}\\n' > package.json",
+        ),
+        (
+            "an unreadable untracked test file",
+            "tests/b.test.js",
+            "printf \"it.sk%s('y')\\n\" ip > tests/b.test.js",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sandbox = new_sandbox(&format!("implement-final-unreadable-{index}"));
+        let pristine = sandbox.pristine();
+        let repo = pristine.join("repo");
+        fs::create_dir_all(repo.join("src")).expect("src");
+        fs::create_dir_all(repo.join("tests")).expect("tests");
+        fs::write(repo.join("src/base.txt"), "a\n").expect("source");
+        fs::write(repo.join("tests/a.test.js"), "it('x', () => {})\n").expect("test");
+        fs::write(repo.join("package.json"), "{\"devDependencies\": {}}\n").expect("package");
+        git(&repo, &["add", "-A"], DATE);
+        git(&repo, &["commit", "-qm", "base"], DATE);
+        let base = git_stdout(&repo, &["rev-parse", "HEAD"]);
+        let status = Command::new("sh")
+            .args(["-c", mutate])
+            .current_dir(&repo)
+            .status()
+            .expect("mutation runs");
+        assert!(status.success(), "mutation {mutate}");
+        fs::create_dir_all(repo.join(".impl")).expect(".impl");
+        fs::write(
+            repo.join(".impl/result.json"),
+            "{\"status\": \"done\", \"tests_run\": [], \"not_checked\": []}",
+        )
+        .expect("result");
+        let plan_sha = write_final_plan(&pristine, &["src/", "tests/", "package.json"]);
+        let built = final_args(&sandbox, &plan_sha, &base, &contracts);
+        sandbox.reset();
+        deny(&sandbox.work().join("repo").join(path));
+        let python = sandbox.run(Some("implement_lib.py"), None, &built, None, false);
+        sandbox.reset();
+        deny(&sandbox.work().join("repo").join(path));
+        let rust = sandbox.run(None, Some("implement"), &built, None, false);
+        if python.code != rust.code || python.stdout != rust.stdout || python.files != rust.files {
+            failures.push(describe(label, &python, &rust));
+        }
+    }
+
     // `fnmatch` classes: only `!` negates, `^` is a member, a leading `]` is a
     // member, and a closed class never falls back to a literal bracket.
     for (index, (label, pattern, path)) in [
@@ -2412,6 +2484,24 @@ fn implement_final_matches_the_python_helper() {
             "an unclosed class is a literal bracket",
             "src/[ab",
             "src/[ab",
+        ),
+        // A range may start at an escaped atom: `[!--z]` is `[^\--z]`,
+        // `[[-_]` is `[\[-_]` and `[_\-_]` is `[_\\-_]`. Reading them as single
+        // members made the negated class match a path Python rejects.
+        (
+            "a range starts at an escaped bang",
+            "src/[!--z]*",
+            "src/a.txt",
+        ),
+        (
+            "a leading bracket starts a range",
+            "src/[[-_]*",
+            "src/-x.txt",
+        ),
+        (
+            "an escaped dash starts a range",
+            "src/[_\\-_]*",
+            "src/-x.txt",
         ),
     ]
     .iter()
@@ -3109,6 +3199,25 @@ fn premerge_evidence_matches_the_python_helper() {
             "a word character before the keyword",
             "\u{e9}Tier: low\n",
             "Tier: medium\n",
+        ),
+        // The other side of `\b`: a circled A, a spacing mark and a combining mark
+        // are not word characters to CPython, so the keyword after them matches.
+        // Rust's `is_alphanumeric` counted them and dropped the line, which took
+        // the final tier below the plan's (medium here instead of high).
+        (
+            "a circled A before the keyword",
+            "Tier: low\n",
+            "Tier: medium\n\u{24b6}Tier: high\n",
+        ),
+        (
+            "a spacing mark before the keyword",
+            "Tier: low\n",
+            "Tier: medium\n\u{93e}Tier: high\n",
+        ),
+        (
+            "a combining mark after the tier",
+            "Tier: low\n",
+            "Tier: medium\nTier: high\u{345}\n",
         ),
         (
             "the highest of several plan tiers",

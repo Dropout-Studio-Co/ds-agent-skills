@@ -102,23 +102,23 @@ fn file_name_of(row: &Value) -> String {
     pytext::basename(Path::new(&name))
 }
 
-fn rows(path: &Path) -> Vec<Option<Value>> {
-    let Some(text) = pytext::read_text(path) else {
-        return Vec::new();
+fn rows(path: &Path) -> Result<Vec<Option<Value>>, String> {
+    let Some(text) = pytext::read_existing(path)? else {
+        return Ok(Vec::new());
     };
-    pytext::universal_lines(&text)
+    Ok(pytext::universal_lines(&text)
         .into_iter()
         .filter(|line| !pytext::py_strip(line).is_empty())
         .map(pytext::loads)
-        .collect()
+        .collect())
 }
 
-fn dict_rows(path: &Path) -> Vec<Value> {
-    rows(path)
+fn dict_rows(path: &Path) -> Result<Vec<Value>, String> {
+    Ok(rows(path)?
         .into_iter()
         .flatten()
         .filter(Value::is_object)
-        .collect()
+        .collect())
 }
 
 /// One run's routing state: `None` when `routing.json` itself is invalid.
@@ -685,7 +685,15 @@ impl Evidence {
         let tid = pytext::basename(&pytext::abspath(&self.evid));
 
         let mut ids: BTreeMap<String, usize> = BTreeMap::new();
-        for (index, row) in rows(&self.evid.join("gates.log")).iter().enumerate() {
+        let gate_rows = match rows(&self.evid.join("gates.log")) {
+            Ok(rows) => rows,
+            Err(problem) => {
+                // CPython's `open(gates.log)` raises out of the audit.
+                self.record_fatal(problem);
+                return (out, self.fatal.into_inner());
+            }
+        };
+        for (index, row) in gate_rows.iter().enumerate() {
             let number = index + 1;
             let Some(row) = row.as_ref().filter(|row| row.is_object()) else {
                 fail(&mut out, format!("gates.log row {number} is not JSON"));
@@ -990,7 +998,13 @@ impl Evidence {
             })
             .filter_map(|(_, row)| self.ep(row))
             .min();
-        let implementation = dict_rows(&self.evid.join("impl.log"));
+        let implementation = match dict_rows(&self.evid.join("impl.log")) {
+            Ok(rows) => rows,
+            Err(problem) => {
+                self.record_fatal(problem);
+                return (out, self.fatal.into_inner());
+            }
+        };
         let ran: Vec<&Value> = implementation
             .iter()
             .filter(|row| row.get("status").and_then(Value::as_str) != Some("start"))
@@ -1374,8 +1388,15 @@ fn body_block(argv: &[String]) -> u8 {
         eprintln!("premerge body-block SRC CHECKS HEAD DST");
         return 2;
     };
-    let body = pytext::read_text(Path::new(source)).unwrap_or_default();
-    let checks = pytext::read_text(Path::new(checks)).unwrap_or_default();
+    let Some(body) = pytext::read_text(Path::new(source)) else {
+        // An unreadable PR body must not be replaced by a block-only body.
+        eprintln!("premerge_lib.py: cannot read {source}");
+        return 1;
+    };
+    let Some(checks) = pytext::read_text(Path::new(checks)) else {
+        eprintln!("premerge_lib.py: cannot read {checks}");
+        return 1;
+    };
     let block = format!(
         "{BLOCK_START}\n```\n{}\n```\nhead: {head}\n{BLOCK_END}",
         pytext::py_strip(&checks)

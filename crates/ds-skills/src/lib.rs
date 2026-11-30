@@ -24,3 +24,4 @@ pub mod pytext;
 pub mod review_task;
 pub mod routing;
 pub mod task_protocol;
+pub mod wordtable;

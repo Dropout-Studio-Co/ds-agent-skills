@@ -32,11 +32,16 @@ if [ "$mode" = repo ]; then
   if [ -n "$base" ]; then git fetch -q origin "$base" 2>>"$out" || fail_ "cannot fetch origin/$base"; else fail_ "cannot read PR base"; fi
 fi
 recheck=$EVID/tier-recheck-$key.md; if [ -s "$recheck" ]; then pass_ "found $(basename "$recheck")"; else fail_ "missing tier-recheck-$key.md"; fi
-read -r final rt pt lower <<< "$(py tiers "$EVID/PLAN.md" "$recheck")"
+# The tier helper decides the audit level. A failed or empty answer is a failed check,
+# never an empty tier that the evidence check would then have to guess about.
+if tout=$(py tiers "$EVID/PLAN.md" "$recheck"); then :; else trc=$?; fail_ "tier re-check helper failed (exit $trc)"; tout=""; fi
+read -r final rt pt lower <<< "$tout"
+if [ -z "$final" ]; then fail_ "tier re-check helper printed no final tier"; final=none; fi
 if [ "$final" = none ]; then fail_ "PLAN.md and the tier re-check each need a Tier line (re-check: $rt, PLAN.md: $pt)"; else pass_ "final tier $final"; fi
 if [ "$lower" = 1 ]; then fail_ "tier re-check ($rt) is lower than PLAN.md ($pt)"; else pass_ "tier re-check not below PLAN.md"; fi
 if [ "$final" != none ]; then
   evout=$(py evidence "$EVID" "$key" "$final" "$base" "$mode") || { printf 'premerge: evidence check crashed; nothing merged\n' >&2; exit 1; }
+  [ -n "$evout" ] || fail_ "evidence check printed no result"
   while IFS= read -r line; do case $line in
     "PASS "*) pass_ "${line#PASS }" ;;
     "FAIL "*) fail_ "${line#FAIL }" ;;

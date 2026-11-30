@@ -230,11 +230,15 @@ pub fn py_split(text: &str) -> Vec<&str> {
 
 /// Python's `\w` as the `\b` assertion uses it: `str.isalnum()` or `_`.
 ///
-/// CPython's `_sre` tests `Py_UNICODE_ISALNUM(ch) || ch == '_'`, and
-/// [`char::is_alphanumeric`] is the same predicate over the same Unicode
-/// properties (`Alphabetic` together with `Numeric`).
+/// CPython's `_sre` tests `Py_UNICODE_ISALNUM(ch) || ch == '_'`. [`char::is_alphanumeric`]
+/// is *not* that predicate: Rust's derived `Alphabetic` property also holds
+/// `Other_Alphabetic` (combining marks such as U+0345 and U+093E, circled letters
+/// such as U+24B6), and 1510 code points that Python does not count as word
+/// characters would be skipped here. A tier line or skip marker next to one of
+/// them would then be missed, so the set comes from CPython itself
+/// ([`crate::wordtable`]) rather than from Rust's Unicode tables.
 pub fn is_word_char(letter: char) -> bool {
-    letter.is_alphanumeric() || letter == '_'
+    crate::wordtable::is_alnum(letter) || letter == '_'
 }
 
 /// CPython's `re.IGNORECASE` fold for one character.
@@ -409,6 +413,20 @@ pub fn read_text(path: &Path) -> Option<String> {
     fs::read(path)
         .ok()
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// [`read_text`], but only a *missing* path is `Ok(None)`.
+///
+/// Python's `open(p) if os.path.exists(p) else ...` raises `PermissionError` or
+/// `IsADirectoryError` for a path that exists but cannot be read, so a caller
+/// that treats that case as empty reads a helper failure as "nothing found".
+/// `Err` carries the OS error for the caller's exit-1 message.
+pub fn read_existing(path: &Path) -> Result<Option<String>, String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("cannot read {}: {error}", path.display())),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -635,11 +653,98 @@ mod tests {
         // `str.lower()` is not the fold: U+0130 keeps its combining dot.
         assert_eq!('\u{130}'.to_lowercase().collect::<String>(), "i\u{307}");
         assert_eq!(ignore_case('é'), 'é');
-        // `\b` word characters are Unicode alphanumerics plus `_`.
+        // `\b` word characters are `str.isalnum()` plus `_`.
         assert!(is_word_char('é'));
         assert!(is_word_char('_'));
         assert!(is_word_char('7'));
         assert!(!is_word_char('-'));
         assert!(!is_word_char('\u{a0}'));
+        // The code points Rust's derived `Alphabetic` adds and Python does not
+        // count as word characters: a combining mark (Mn), a spacing mark (Mc)
+        // and a circled letter (So). Python sees a `\b` before them.
+        assert!(!is_word_char('\u{345}'));
+        assert!(!is_word_char('\u{903}'));
+        assert!(!is_word_char('\u{24b6}'));
+        assert!(!is_word_char('\u{301}'));
+        // ... while Python's own non-ASCII alnum set stays a word character.
+        assert!(is_word_char('\u{2160}')); // ROMAN NUMERAL ONE (Nl)
+        assert!(is_word_char('\u{b2}')); // SUPERSCRIPT TWO (No)
+        assert!(is_word_char('\u{1d7ce}')); // MATHEMATICAL BOLD DIGIT ZERO (Nd)
+    }
+
+    #[test]
+    fn word_table_covers_every_code_point() {
+        // The table is a sorted, non-overlapping list of inclusive ranges, and
+        // `is_word_char` is exactly a membership test plus `_` over the whole
+        // character range. This is the wiring guard; the table's *contents* are
+        // checked against CPython by `word_table_matches_cpython`.
+        let mut previous: Option<u32> = None;
+        for &(low, high) in crate::wordtable::ALNUM {
+            assert!(low <= high, "range {low:04X}..{high:04X} is empty");
+            if let Some(last) = previous {
+                assert!(last < low, "range {low:04X}..{high:04X} overlaps");
+            }
+            previous = Some(high);
+            assert!(char::from_u32(high).is_some(), "{high:04X} is not a char");
+        }
+        assert_eq!(crate::wordtable::ALNUM.first(), Some(&(0x30, 0x39)));
+        let mut rust_only = 0usize;
+        for letter in (0..=0x10FFFF).filter_map(char::from_u32) {
+            let expected = crate::wordtable::is_alnum(letter) || letter == '_';
+            assert_eq!(is_word_char(letter), expected, "U+{:04X}", letter as u32);
+            if letter.is_alphanumeric() && !crate::wordtable::is_alnum(letter) {
+                rust_only += 1;
+            }
+        }
+        // The whole point of the table: Rust's derived `Alphabetic` counts
+        // `Other_Alphabetic` (combining marks, circled letters) as alphanumeric
+        // and CPython does not. A port that goes back to `is_alphanumeric` fails
+        // here, and `word_table_matches_cpython` pins what the table must hold.
+        assert!(rust_only > 1000, "only {rust_only} code points differ");
+        assert!(!crate::wordtable::is_alnum('\u{345}'));
+        assert!(!crate::wordtable::is_alnum('\u{24b6}'));
+    }
+
+    #[test]
+    fn word_table_matches_cpython() {
+        // Regenerate the committed table with the running CPython and compare it
+        // byte for byte. A different Unicode version would rewrite every range,
+        // so the comparison is only meaningful when the interpreter carries the
+        // version the table was generated from; the all-code-point wiring test
+        // above covers the rest.
+        if std::env::var("DS_SKILLS_SKIP_PYTHON_DIFF").as_deref() == Ok("1") {
+            eprintln!("pytext: DS_SKILLS_SKIP_PYTHON_DIFF=1, skipping the word-table regeneration");
+            return;
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let generator = root.join("tools/gen_word_table.py");
+        let run = |flags: &[&str]| -> Option<String> {
+            let output = std::process::Command::new("python3")
+                .arg("-B")
+                .arg(&generator)
+                .args(flags)
+                .output()
+                .ok()?;
+            assert!(output.status.success(), "gen_word_table.py failed");
+            Some(String::from_utf8(output.stdout).expect("utf-8 generator output"))
+        };
+        let Some(version) = run(&["--version"]) else {
+            eprintln!("pytext: no python3 on PATH, skipping the word-table regeneration");
+            return;
+        };
+        let version = version.trim();
+        if version != crate::wordtable::UNIDATA {
+            eprintln!(
+                "pytext: python3 carries Unicode {version}, the table {}; skipping",
+                crate::wordtable::UNIDATA
+            );
+            return;
+        }
+        let generated = run(&[]).expect("the generator ran for the version probe");
+        let committed = include_str!("wordtable.rs");
+        assert_eq!(
+            generated, committed,
+            "src/wordtable.rs is stale: regenerate it with python3 -B crates/ds-skills/tools/gen_word_table.py"
+        );
     }
 }

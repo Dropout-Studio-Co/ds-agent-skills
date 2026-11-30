@@ -63,7 +63,11 @@ if [ -n "$high_effort" ]; then
   ds_skills routing --skill-dir "$SKILL" check-triggers "$gate" "$high_effort" >/dev/null || die "invalid --high-effort tags: $high_effort"
 fi
 etrig=$trigger; [ -z "$high_effort" ] || etrig=1; cmd=effort; [ "$ui" = 0 ] || cmd=ui-effort
-if effout=$(ds_skills routing --skill-dir "$SKILL" "$cmd" "$gate" "$tier" "$etrig" 2>&1); then effort=$effout; else rc=$?; if [ "$rc" = 127 ]; then die "$effout"; fi; effort=""; fi
+# The verified effort is a precondition: a helper that fails (any exit but 127, handled
+# above) or prints no tier is a refusal, never an empty expected effort that the later
+# checks compare against an unverified value.
+if effout=$(ds_skills routing --skill-dir "$SKILL" "$cmd" "$gate" "$tier" "$etrig" 2>&1); then effort=$effout; else rc=$?; if [ "$rc" = 127 ]; then die "$effout"; fi; refuse "routing $cmd gave no verified effort (exit $rc)"; fi
+case $effort in low|medium|high) ;; *) refuse "routing $cmd printed no verified tier effort: ${effort:-<empty>}" ;; esac
 repo=0; git rev-parse --git-dir >/dev/null 2>&1 && repo=1 || true
 reponame=outside; head=""; base_ref=""; mb=""; dsha=""; repocheck=0
 tmpd=$(mktemp -d "${TMPDIR:-/tmp}/gate.XXXXXX"); trap 'rm -rf "$tmpd"' EXIT; want=$tmpd/source
@@ -104,8 +108,12 @@ ds_skills gate --skill-dir "$SKILL" packet-check "$packet" "$gate" "$key" "$want
 fsha=""
 if [ -f "$EVID/facts.md" ]; then fsha=$(sha "$EVID/facts.md"); fi
 rc=0
-ds_skills gate --skill-dir "$SKILL" --evid "$EVID" --gate "$gate" --tier "$tier" \
+gout=$(ds_skills gate --skill-dir "$SKILL" --evid "$EVID" --gate "$gate" --tier "$tier" \
   --record "$record" --child-thread "$child" --parent-thread "$parent" --trigger "$trigger" --ui "$ui" --high-effort "$high_effort" \
   --key "$key" --expected-head "$head" --facts-sha "$fsha" --base-ref "$base_ref" --base-sha "$mb" --source "$want" \
-  --diff-sha "$dsha" --repo "$reponame" --skill "$SKILL" --effort "$effort" || rc=$?
+  --diff-sha "$dsha" --repo "$reponame" --skill "$SKILL" --effort "$effort") || rc=$?
+[ -z "$gout" ] || printf '%s\n' "$gout"
+# A helper that exits 0 must also report the verified row it wrote; an empty or
+# unrelated answer is a refusal, never a pass.
+if [ "$rc" = 0 ]; then case $gout in "$gate $key "*) ;; *) printf 'gate.sh: the gate helper reported success without a verified %s row for %s\n' "$gate" "$key" >&2; rc=2 ;; esac; fi
 exit "$rc"

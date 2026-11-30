@@ -32,7 +32,7 @@ elif [ "$resume" = 1 ]; then c=${FAKE_RESUME_COST:-0}; [ -z "${FAKE_RESUME_ACTIO
 else [ -z "${FAKE_ACTION:-}" ] || eval "$FAKE_ACTION"; fi
 case $n in
   1) [ -z "${FAKE_PROBE_LEAK:-}" ] || leak=1 ;;
-  3) [ -z "${FAKE_LEAK_RESUME:-}" ] || leak=1; [ -z "${FAKE_RESUME_SLEEP:-}" ] || exec sleep "$FAKE_RESUME_SLEEP" ;;
+  3) [ -z "${FAKE_LEAK_RESUME:-}" ] || leak=1; [ -z "${FAKE_RESUME_SLEEP:-}" ] || exec sleep "$FAKE_RESUME_SLEEP"; [ -z "${FAKE_DEEP_RESUME:-}" ] || python3 -c 'print("{\"type\": \"tool\", \"part\": {\"input\": " + "[" * 600 + "]" * 600 + "}}")' ;;
   *) [ -z "${FAKE_LEAK:-}" ] || leak=1 ;;
 esac
 # A leak is the delimiter in THIS turn's own assistant text; a tool output quoting it is not.
@@ -63,7 +63,7 @@ for kv in sys.argv[4:]:
 open(p, "a").write(json.dumps(d) + "\n")
 PY
 }
-fresh() { rm -f "$T/taint" "$T/nolsof" "$T/nops" "$T/runseq"; git -C "$W" reset -q --hard; git -C "$W" clean -qffdx; rm -rf "$E"; mkdir -p "$E"; mkplan p1; : > "$T/calls.log"; unset FAKE_ACTION FAKE_RESUME_ACTION FAKE_COST FAKE_RESUME_COST FAKE_ERR FAKE_ERR_RESUME FAKE_PROBE_MODEL FAKE_PROBE_LEAK FAKE_LEAK FAKE_LEAK_RESUME FAKE_TIN FAKE_TOOLQUOTE FAKE_RESUME_SLEEP IMPL_DEADLINE NOOC NOEV CWD XDG_CACHE_HOME XDG_STATE_HOME; }
+fresh() { rm -f "$T/taint" "$T/nolsof" "$T/nops" "$T/runseq"; git -C "$W" reset -q --hard; git -C "$W" clean -qffdx; rm -rf "$E"; mkdir -p "$E"; mkplan p1; : > "$T/calls.log"; unset FAKE_ACTION FAKE_RESUME_ACTION FAKE_COST FAKE_RESUME_COST FAKE_ERR FAKE_ERR_RESUME FAKE_PROBE_MODEL FAKE_PROBE_LEAK FAKE_LEAK FAKE_LEAK_RESUME FAKE_DEEP_RESUME FAKE_TIN FAKE_TOOLQUOTE FAKE_RESUME_SLEEP IMPL_DEADLINE NOOC NOEV CWD XDG_CACHE_HOME XDG_STATE_HOME; }
 im() { local p="$T/bin:$T/sys:/usr/bin:/bin:/usr/sbin:/sbin"; [ -n "${NOOC:-}" ] || p="$T/oc:$p"
   ( cd "${CWD:-$W}" && if [ -z "${NOEV:-}" ]; then export EVID=$E; else unset EVID; fi; PATH=$p bash "$IM" "$@" ) > "$T/out" 2>&1; IRC=$?; }
 nmodel() { grep -cE '^(opencode|claude) ' "$T/calls.log"; }
@@ -124,6 +124,7 @@ fresh; FAKE_TOOLQUOTE=1 FAKE_ACTION="$RES" im medium --bootstrap none
 chk "leak: a tool output quoting the delimiter does not trigger a resume" bash -c "[ $IRC = 0 ] && [ \$(grep -c '^opencode run ' '$T/calls.log') = 2 ] && tail -1 '$E/impl.log' | grep -q '\"status\": \"done\"' && ! grep -q '\"status\": \"failed\"' '$E/impl.log'"
 fresh; FAKE_ACTION="echo b > src/a.txt" FAKE_ERR_RESUME=provider.go-limit im medium --bootstrap none
 chk "resume unavailable: exit 3, cost 0, no failed row" bash -c "[ $IRC = 3 ] && tail -1 '$E/impl.log' | grep -q '\"status\": \"unavailable\"' && tail -1 '$E/impl.log' | grep -q '\"cost_usd\": 0' && ! grep -q '\"status\": \"failed\"' '$E/impl.log' && ls '$E'/impl-*-discarded.patch >/dev/null"
+for d in "provider error:FAKE_ERR_RESUME=provider.go-limit" "cost 99:FAKE_RESUME_COST=99"; do fresh; export "${d#*:}"; FAKE_ACTION="echo b > src/a.txt" FAKE_DEEP_RESUME=1 im medium --bootstrap none; chk "resume: a 600-deep events line cannot hide ${d%%:*}" bash -c "[ $IRC = 3 ] && tail -1 '$E/impl.log' | grep -q '\"status\": \"unavailable\"' && ! grep -q '\"status\": \"done\"' '$E/impl.log'"; done
 fresh; IMPL_DEADLINE=20 FAKE_ACTION="echo b > src/a.txt; sleep 1" FAKE_RESUME_SLEEP=600 im medium --bootstrap none
 chk "resume timeout keeps its own timeout reason" bash -c "[ $IRC = 1 ] && tail -1 '$E/impl.log' | grep -qE '\"status\": \"failed\", \"reason\": \"timeout after ([1-9]|1[0-9])s\"' && [ \$(grep -c '^opencode run ' '$T/calls.log') = 3 ] && [ -z \"\$(git -C '$W' status --porcelain --untracked-files=all)\" ]"
 # --- not_checked is copied into EVID/impl-<tag>.json ---
@@ -196,5 +197,4 @@ mkdir -p "$T/sk2/ds-dev-protocol"; cp "$ROOT/implementer-brief.md" "$T/sk2/ds-de
 fresh; ds_skills implement --skill-dir "$ROOT" brief "$T/sk2/ds-dev-protocol/implementer-brief.md" "$E/plan-p1.json" "$W" - "$T/b2.md"
 chk "brief: no tdd section without an installed tdd" bash -c "grep -qF '## Tests (one at a time: write it, see it fail, make it pass)' '$T/b2.md' && ! grep -qF '## tdd skill' '$T/b2.md'"
 chk "brief: one test at a time, not all first" bash -c "grep -qF 'one at a time' '$CRATE/src/implement.rs' && ! grep -qF 'write them first' '$ROOT/implementer-brief.md' && ! grep -qF 'write them first' '$CRATE/src/implement.rs'"
-printf '\n%s\n' "$([ $FAILED = 0 ] && echo 'IMPLEMENT TESTS PASSED' || echo 'IMPLEMENT TESTS FAILED')"
-exit $FAILED
+printf '\n%s\n' "$([ $FAILED = 0 ] && echo 'IMPLEMENT TESTS PASSED' || echo 'IMPLEMENT TESTS FAILED')"; exit $FAILED

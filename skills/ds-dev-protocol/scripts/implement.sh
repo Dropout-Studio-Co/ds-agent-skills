@@ -69,16 +69,23 @@ if [ "$mode" = discard ]; then discard; brc=$?; py row "$EVID" "$step" 0 "" "" "
 # Routing comes from routing.json at runtime; invalid routing.json or opencode/opencode.json fails closed before any model call.
 routing_tsv=$(ds_skills routing --skill-dir "$SKILL" impl-tsv) || die "invalid routing.json: run ds-skills routing --skill-dir $SKILL check"
 IFS=$'\t' read -r RT _ DSM DSID RE PINNED _ MAXCOST <<< "$routing_tsv"
+[ -n "$RT" ] && [ -n "$DSM" ] && [ -n "$PINNED" ] && [ -n "$MAXCOST" ] || die "invalid routing.json: impl-tsv printed no implementer route"
 OCCFG=$(ds_skills routing --skill-dir "$SKILL" opencode-config) || die "invalid opencode/opencode.json"
+[ -n "$OCCFG" ] || die "invalid opencode/opencode.json: the config is empty"
 [ -z "$(git status --porcelain --untracked-files=all)" ] || die "worktree is not clean; commit or discard changes first"
 [ ! -e "$WT/.impl" ] && [ ! -L "$WT/.impl" ] || die "$WT/.impl exists; run implement.sh --discard first"
-if py laststart "$EVID"; then die "the last impl.log row is start: a run was killed; run implement.sh --discard --bootstrap <cmd|none> first"; fi
+# laststart exits 0 (a trailing start), 1 (none) or anything else (the helper failed); only 1 may pass.
+lst=$(py laststart "$EVID"); lrc=$?
+if [ "$lrc" = 0 ]; then die "the last impl.log row is start: a run was killed; run implement.sh --discard --bootstrap <cmd|none> first"; fi
+[ "$lrc" = 1 ] || die "cannot read $EVID/impl.log (laststart exit $lrc): the round cannot be confirmed safe to start"
 pinfo=$(py plan "$EVID" "$step") || die "no logged planner plan in $EVID/gates.log with a matching file (run gate.sh plan first)"
 IFS=$'\t' read -r pf ps round counted <<< "$pinfo"
+case ${round}${counted} in ''|*[!0-9]*) die "impl.log plan lookup printed no round numbers; refusing to guess the round"; esac
+[ -n "$pf" ] && [ -n "$ps" ] || die "impl.log plan lookup printed no plan file; refusing to guess the brief"
 if [ "$counted" -ge 3 ]; then printf 'implement.sh: 3 rounds for step %s on this plan; re-plan through gate.sh plan\n' "$step" >&2; exit 4; fi
 tag=$step-r$round-${ps:0:8}; BASE=$(git rev-parse HEAD)
 # Trusted state stays in this process and EVID; the brief and its result live under .impl/ in the worktree.
-py row "$EVID" "$step" "$round" "$ps" "$tier" "" "" "" start "" "" 0 0 0
+py row "$EVID" "$step" "$round" "$ps" "$tier" "" "" "" start "" "" 0 0 0 || die "cannot append the start row to $EVID/impl.log"
 RUN=$(mktemp -d "${TMPDIR:-/tmp}/implement.XXXXXX"); RUN=$(cd "$RUN" && pwd -P); mkdir -p "$RUN/x"; RM=$DSM
 trap 'rm -rf "$RUN"; [ "$TAINT" = 1 ] || rm -rf "$WT/.impl"' EXIT; trap 'trap - INT TERM HUP; reap || tainted; printf "implement.sh: interrupted; run implement.sh --discard next\n" >&2; exit 130' INT TERM HUP
 brief=$EVID/impl-$tag-brief.md; err=$EVID/impl-$tag.err; : > "$err"; py brief "$SKILL/implementer-brief.md" "$pf" "$WT" "$notes" "$brief" || die "cannot build the brief"
@@ -95,9 +102,19 @@ ds() { local name=$1 agent=$2 msg=$3 evf=$EVID/impl-$tag-$1.events rc; shift 3; 
   if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then KIND=timeout; WHY="timeout after ${TMO}s"; return; fi
   SID=$(py sid "$evf"); SID=${SID:--}; local ex=$EVID/impl-$tag-$name-export.json; : > "$ex"
   [ "$SID" = - ] || { (cd "$RUN/x" && oc opencode session export --standalone "$SID") > "$ex" 2>> "$err" & wait $!; reap || tainted; }
-  IFS=$'\t' read -r KIND WHY TIN TOUT COST <<< "$(py dsclass "$ex" "$evf" "$SID")"; }
+  # dsclass decides the round, so only a clean exit with a known kind and integer input
+  # tokens is accepted. A failed or unparseable helper is `unavailable` (exit 3 on the
+  # probe or the resume), never an empty KIND that a later test reads as a pass.
+  local cls; cls=$(py dsclass "$ex" "$evf" "$SID"); rc=$?
+  if [ "$rc" != 0 ]; then KIND=unavailable; WHY="dsclass failed (exit $rc)"; return; fi
+  KIND=unavailable; IFS=$'\t' read -r KIND WHY TIN TOUT COST <<< "$cls"
+  case $KIND in ok) ;; unavailable|timeout) return ;; *) KIND=unavailable; WHY="dsclass printed no kind"; return ;; esac
+  case ${TIN:-} in ''|*[!0-9]*) KIND=unavailable; WHY="dsclass printed no input tokens"; TIN=0; TOUT=0; COST=0 ;; esac; }
 # outcome ROUTE MODEL EFFORT FORCED: AC13 checks on a verified-model run; done keeps the changes, anything else is saved and discarded.
-outcome() { local st why; IFS=$'\t' read -r st why <<< "$(cd / && py final "$EVID" "$WT" "$pf" "$tag" "$step" "$round" "$ps" "$tier" "$1" "$2" "$3" "$SID" "$TIN" "$TOUT" "$COST" "$4" "$BASE")"
+# A `final` that fails or prints nothing is never `done`: the round fails and the worktree is discarded.
+outcome() { local st why fo rc; fo=$(cd / && py final "$EVID" "$WT" "$pf" "$tag" "$step" "$round" "$ps" "$tier" "$1" "$2" "$3" "$SID" "$TIN" "$TOUT" "$COST" "$4" "$BASE"); rc=$?
+  st=failed; IFS=$'\t' read -r st why <<< "$fo"
+  [ "$rc" = 0 ] || { st=failed; why="final failed (exit $rc)"; }
   printf 'implement %s round %s route=%s status=%s reason=%s\n' "$step" "$round" "$1" "$st" "$why"
   case $st in
     done) rm -rf "$WT/.impl"; git clean -ffdXq
@@ -112,7 +129,9 @@ unavail() { py row "$EVID" "$step" "$round" "$ps" "$tier" "$1" "$2" "$3" unavail
 # tool output or a file the run read can quote the literal string.
 resdone() { [ -f "$WT/.impl/result.json" ] && [ ! -L "$WT/.impl/result.json" ]; }
 samehead() { [ "$(git -C "$WT" rev-parse HEAD)" = "$BASE" ]; }
-leaked() { [ "$(py leak "$EVID/impl-$tag-$1.events")" = leak ]; }
+# Only a clean `leak` run that printed exactly `-` means "no leak": a failed helper, an
+# empty answer or any other text counts as a leak, so the turn is never accepted on it.
+leaked() { local out rc; out=$(py leak "$EVID/impl-$tag-$1.events"); rc=$?; [ "$rc" = 0 ] && [ "$out" = - ] && return 1; return 0; }
 UMSG="implement.sh: the implementer route is unavailable ($PINNED); no fallback model is permitted: log blocked external in PROGRESS.md, finish unaffected work, stop"
 ds probe implementer-probe "Reply with OK only."
 if [ "$KIND" = ok ]; then ds main implementer "Implement the attached brief exactly. Write .impl/result.json last, then stop." -f "$WT/.impl/brief.md"
@@ -124,11 +143,12 @@ if [ "$KIND" = ok ]; then ds main implementer "Implement the attached brief exac
       REM=$((DEADLINE - (SECONDS - T0)))
       if [ "$SID" != - ] && [ "$TIN" -lt 250000 ] && [ "$REM" -gt 0 ]; then
         TMO=$REM; ds resume implementer "Resume and finish the brief. Write .impl/result.json last, then stop." --session "$SID"; TMO=$DEADLINE
-        # The resume's own classification decides: unavailable stops the round at once (no failed or cost row), a timeout
-        # keeps its reason, and only a verified turn is judged on its own events and .impl/result.json.
+        # The resume's own classification decides: only a verified `ok` turn is judged on
+        # its events and .impl/result.json; unavailable stops the round at once (no failed
+        # or cost row), a timeout keeps its reason, and anything unparseable is unavailable.
         if [ "$KIND" = unavailable ]; then unavail "$RT" "$DSM" "$RE"; patch_out "$RT"; discard; printf '%s\n' "$UMSG" >&2; exit 3; fi
         if [ "$KIND" = timeout ]; then outcome "$RT" "$DSM" "$RE" "$WHY"; fi
-        if resdone && ! leaked resume; then outcome "$RT" "$DSM" "$RE" -; fi
+        if [ "$KIND" = ok ] && resdone && ! leaked resume; then outcome "$RT" "$DSM" "$RE" -; fi
         if [ "$LE" = 1 ] || leaked resume; then RSN="tool-call delimiter leak"; else RSN="premature turn termination"; fi
       fi
       outcome "$RT" "$DSM" "$RE" "$RSN"
