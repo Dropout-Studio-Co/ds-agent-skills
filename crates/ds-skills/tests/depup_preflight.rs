@@ -131,6 +131,33 @@ fn preflight_marks_non_git_plan_only() {
 }
 
 #[test]
+fn delivery_facts_probe_gh_through_the_injected_host() {
+    let temp = TempDir::new("preflight-gh");
+    let root = temp.join("repo");
+    write(&root.join("package.json"), "{\"name\":\"ghfacts\"}");
+    git_init(&root);
+
+    let unavailable = depup_support::FakeHost::new(&[], Vec::new(), |_argv, _cwd| ok(""));
+    let out =
+        preflight(&unavailable, Some(root.to_str().expect("utf8")), false).expect("preflight");
+    assert_eq!(
+        out["delivery_facts"]["gh_available"],
+        serde_json::Value::Bool(false)
+    );
+
+    for tools in [&["gh"][..], &["gh-axi"][..]] {
+        let available = depup_support::FakeHost::new(tools, Vec::new(), |_argv, _cwd| ok(""));
+        let out =
+            preflight(&available, Some(root.to_str().expect("utf8")), false).expect("preflight");
+        assert_eq!(
+            out["delivery_facts"]["gh_available"],
+            serde_json::Value::Bool(true),
+            "{tools:?}"
+        );
+    }
+}
+
+#[test]
 fn preflight_reports_dirty_policy_for_a_dirty_checkout() {
     let temp = TempDir::new("preflight-dirty");
     let root = temp.join("repo");

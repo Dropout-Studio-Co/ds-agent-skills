@@ -2,11 +2,13 @@
 
 mod depup_support;
 
+use std::path::Path;
+
 use depup_support::{TempDir, write};
 use ds_skills::depup::constants::NPM_SAFE_ENV;
 use ds_skills::depup::hazard::{
     cargo_config_hazard, config_key, native_query_hazards, pnpm_config_hazard_matches,
-    pnpm_manifest_hazard, rust_toolchain_file_hazard,
+    pnpm_manifest_hazard, rust_toolchain_file_hazard, rust_toolchain_hazard,
 };
 use serde_json::{Value, json};
 
@@ -477,4 +479,14 @@ fn runtime_pin_config_is_not_echoed() {
     for secret in ["BUN-SECRET", "MISE-SECRET", "YARN-SECRET"] {
         assert!(!dumped.contains(secret), "{secret}");
     }
+}
+
+#[test]
+fn directory_outside_root_terminates_cleanly() {
+    let temp = TempDir::new("outside-root");
+    let root = temp.join("repo");
+    write(&root.join("package.json"), "{\"name\":\"outside\"}");
+    let outside = Path::new("outside/relative");
+    let _ = native_query_hazards(outside, &root, Some("pnpm"), &json!({}));
+    assert_eq!(rust_toolchain_hazard(outside, &root), None);
 }

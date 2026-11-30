@@ -60,16 +60,18 @@ pub fn state_root_from(
     xdg_state_home: Option<&OsStr>,
     local_app_data: Option<&OsStr>,
 ) -> PathBuf {
-    if let Some(value) = depup_state_dir {
+    if let Some(value) = depup_state_dir.filter(|value| !value.is_empty()) {
         return abspath(&expanduser(&value.to_string_lossy()));
     }
     if cfg!(windows) {
         let base = local_app_data
+            .filter(|value| !value.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| expanduser("~\\AppData\\Local"));
         return base.join("ds-deps-upgrade").join("state");
     }
     let base = xdg_state_home
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| expanduser("~/.local/state"));
     base.join("ds-deps-upgrade")

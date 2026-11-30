@@ -47,6 +47,23 @@ fn state_root_defaults_to_local_state() {
 }
 
 #[test]
+fn empty_environment_values_fall_back() {
+    if cfg!(windows) {
+        return;
+    }
+    let resolved = state_root_from(
+        Some(OsStr::new("")),
+        Some(OsStr::new("")),
+        Some(OsStr::new("")),
+    );
+    let text = resolved.to_string_lossy().replace('\\', "/");
+    assert!(
+        text.ends_with("/.local/state/ds-deps-upgrade"),
+        "unexpected state root: {text}"
+    );
+}
+
+#[test]
 fn state_root_has_the_upgrade_suffix() {
     if std::env::var_os("DEPUP_STATE_DIR").is_some() {
         return;

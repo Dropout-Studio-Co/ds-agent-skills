@@ -1,6 +1,5 @@
 //! Repository inventory: manifests, lockfiles, managers, runtime pins and CI.
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -15,8 +14,8 @@ use super::constants::{
     RUNTIME_PINS, SKIP_DIRS, SUPPORT,
 };
 use super::util::{
-    array, boolean, get, get_str, int, json_compact, object, opt_text, opt_value, path_string,
-    py_repr_value, relpath, take_chars, text, truthy, uint,
+    array, boolean, get, get_str, object, opt_text, opt_value, path_string, py_repr_value, relpath,
+    take_chars, text, truthy, uint,
 };
 
 /// Python's `\s` as a `regex` class body.
@@ -1157,9 +1156,6 @@ pub fn inventory(root: &Path) -> Value {
             ("warnings", uint(warnings)),
         ]),
     );
-    let _ = int(0);
-    let _ = json_compact;
-    let _ = BTreeSet::<String>::new();
     Value::Object(result)
 }
 

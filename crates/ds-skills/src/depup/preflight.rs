@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use crate::task_protocol::{self, Refusal};
 
 use super::constants::{CAPABILITY_TOOLS, LOCAL_CONFIG_NAMES, SKIP_DIRS};
-use super::host::{self, Host};
+use super::host::Host;
 use super::inventory::inventory;
 use super::state::{holds_repo_lock, list_runs, state_root};
 use super::util::{
@@ -455,7 +455,7 @@ pub fn preflight(
                 ("default_branch", opt_text(upstream.branch.as_deref())),
                 (
                     "gh_available",
-                    boolean(host::which("gh-axi").is_some() || host::which("gh").is_some()),
+                    boolean(host.which("gh-axi").is_some() || host.which("gh").is_some()),
                 ),
             ]),
         );

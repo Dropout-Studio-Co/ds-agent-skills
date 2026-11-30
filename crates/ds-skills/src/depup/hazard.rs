@@ -353,7 +353,7 @@ pub fn native_query_hazards(
 }
 
 fn parent_eq(path: &Path) -> bool {
-    path.parent().is_some_and(|parent| parent == path)
+    path.parent().is_none_or(|parent| parent == path)
 }
 
 fn task_protocol_realpath_eq(left: &Path, right: &Path) -> bool {
