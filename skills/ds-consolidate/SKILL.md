@@ -44,7 +44,7 @@ Every step below says "BLOCKER" to mean exactly this. Never ask the user.
 1. Run these serially first: `git fetch --prune`, resolve `DEFAULT_BRANCH` from `origin/HEAD` or
    the local default branch and update it to latest, then record the task run on `DEFAULT_BRANCH`
    at its pre-consolidation commit:
-   `python3 $T start --skill ds-consolidate --repo . --base <default-branch SHA>` (every review
+   `ds-skills review-task start --skill ds-consolidate --repo . --base <default-branch SHA>` (every review
    compares against this base).
 2. For every branch, worktree, clone, stash, and PR, collect the facts NOT already in
    `DEFAULT_BRANCH`: unmerged commits (`git cherry <default> <ref>`, `git log <default>..<ref>`,
@@ -234,11 +234,11 @@ If planning, a consult or a required review is unavailable, apply BLOCKER (integ
   options, the relevant rules, and the full relevant log, patch, or conflict text: the consultant
   runs in an isolated read-only context scoped to the main repo and cannot inspect other worktrees,
   stashes, or clones. Exclude the contents of ignored and secret files. Then prepare the task with
-  `python3 $T plan <run_dir> --context <handoff> --kind consult --subject consult-<n>`,
+  `ds-skills review-task plan <run_dir> --context <handoff> --kind consult --subject consult-<n>`,
   run the printed `prompt.md` in a fresh, read-only context using this session's current harness,
   model, and effort (or per `ds-dev-protocol` when explicitly invoked alongside this skill), save
   its answer to `output_path`, and bind it with
-  `python3 $T record <run_dir> --task-id <id> --output <output_path> --by "<fresh-context-id>"`.
+  `ds-skills review-task record <run_dir> --task-id <id> --output <output_path> --by "<fresh-context-id>"`.
   `<handoff>` is `<run_dir>/consult-<n>.md`. The subject is always this fixed label: never put a
   branch name, PR title, or other repository text on the command line.
 - STEP 2 conflict: after capturing the conflict in the handoff, abort the merge or cherry-pick
