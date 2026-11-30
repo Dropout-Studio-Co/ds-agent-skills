@@ -28,7 +28,7 @@ esac; shift; done
 [ "$gate" = security ] && [ "$tier" != high ] && die "security gate requires tier high"
 { [ "$gate" = security ] || [ "$gate" = epoch ]; } && [ "$tier" = low ] && die "low tier is not valid with $gate"
 case $gate in plan|epoch) [ -z "$diff$base" ] || die "$gate reads EVID/facts.md or EVID/epoch.md; no --diff or --base" ;; esac
-effort_hdr=$(ds_skills gate --skill-dir "$SKILL" packet-effort "$EVID" "$gate" "$tier" "$ui" "$high_effort") || { rc=$?; if [ "$rc" = 127 ]; then die "$effort_hdr"; fi; die "invalid --high-effort tags for $gate: ${high_effort:-<none>}"; }
+effort_hdr=$(ds_skills gate --skill-dir "$SKILL" packet-effort "$EVID" "$gate" "$tier" "$ui" "$high_effort" 2>&1) || { rc=$?; if [ "$rc" = 127 ]; then die "$effort_hdr"; fi; die "invalid --high-effort tags for $gate: ${high_effort:-<none>}"; }
 repo=0; git rev-parse --git-dir >/dev/null 2>&1 && repo=1
 top=""; [ "$repo" = 0 ] || top=$(git rev-parse --show-toplevel)
 if [ "$repo" = 1 ] && { [ "$gate" = plan ] || [ "$gate" = epoch ] || [ -z "$diff" ]; }; then
