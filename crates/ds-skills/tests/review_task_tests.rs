@@ -740,8 +740,10 @@ fn git_inventory_is_deterministic_and_drift_blocks_the_gate() {
         assert!(inventory.contains(marker), "missing {marker}");
     }
     let read_dirs = first.1["read_dirs"].as_array().expect("read_dirs");
-    assert!(read_dirs.contains(&Value::String(clone.to_string_lossy().into_owned())));
-    assert!(read_dirs.contains(&Value::String(worktree.to_string_lossy().into_owned())));
+    let clone_real = fs::canonicalize(&clone).expect("canonical clone");
+    let worktree_real = fs::canonicalize(&worktree).expect("canonical worktree");
+    assert!(read_dirs.contains(&Value::String(clone_real.to_string_lossy().into_owned())));
+    assert!(read_dirs.contains(&Value::String(worktree_real.to_string_lossy().into_owned())));
 
     let second = prepare_review(
         &harness,
