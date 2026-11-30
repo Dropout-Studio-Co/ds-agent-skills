@@ -1,0 +1,1179 @@
+//! Skill-contract tests ported from `skills/ds-deps-upgrade/tests/test_review_task.py`.
+//!
+//! Every assertion in the Python suite that touches skill files (frontmatter,
+//! model/harness neutrality, the storage-audit presentation contract, the
+//! consolidation safety boundaries and the ds-deps-upgrade documentation rules)
+//! runs here against the same repository layout. No model or external CLI runs.
+
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use regex::Regex;
+use serde_json::Value;
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("repository root")
+}
+
+fn skills_dir() -> PathBuf {
+    repo_root().join("skills")
+}
+
+fn read(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+}
+
+fn read_skill(skill: &str, rel: &str) -> String {
+    read(&skills_dir().join(skill).join(rel))
+}
+
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Every entry below `root`, never following a symlink. `skip` names
+/// directories that are pruned exactly like the Python walker prunes
+/// `__pycache__` (and `tests` in the neutrality scan).
+fn walk_entries(root: &Path, skip: &[&str], out: &mut Vec<PathBuf>) {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|error| panic!("entry in {}: {error}", root.display()));
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if skip.iter().any(|skipped| *skipped == name) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .unwrap_or_else(|error| panic!("metadata {}: {error}", path.display()));
+        if meta.file_type().is_symlink() {
+            out.push(path);
+            continue;
+        }
+        out.push(path.clone());
+        if meta.is_dir() {
+            walk_entries(&path, skip, out);
+        }
+    }
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// `os.path.realpath` for paths that may not exist yet.
+fn realpath(path: &Path) -> PathBuf {
+    if let Ok(resolved) = fs::canonicalize(path) {
+        return resolved;
+    }
+    let mut current = path.to_path_buf();
+    let mut tail: Vec<OsString> = Vec::new();
+    loop {
+        match fs::canonicalize(&current) {
+            Ok(base) => {
+                let mut out = base;
+                for part in tail.iter().rev() {
+                    out.push(part);
+                }
+                return lexical_normalize(&out);
+            }
+            Err(_) => {
+                let Some(name) = current.file_name().map(|name| name.to_os_string()) else {
+                    return lexical_normalize(path);
+                };
+                tail.push(name);
+                if !current.pop() {
+                    return lexical_normalize(path);
+                }
+            }
+        }
+    }
+}
+
+/// The text between `start` and `end`, exactly like
+/// `text.split(start, 1)[1].split(end, 1)[0]`.
+fn segment<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
+    let after = match text.split_once(start) {
+        Some((_, after)) => after,
+        None => panic!("missing section marker: {start:?}"),
+    };
+    after.split(end).next().unwrap_or("")
+}
+
+fn collapse_lower(text: &str) -> String {
+    Regex::new(r"\s+")
+        .expect("whitespace regex")
+        .replace_all(text, " ")
+        .to_lowercase()
+}
+
+fn frontmatter(text: &str) -> Option<&str> {
+    let parts: Vec<&str> = text.splitn(3, "---\n").collect();
+    if parts.len() >= 3 && text.starts_with("---\n") {
+        Some(parts[1])
+    } else {
+        None
+    }
+}
+
+fn profile(skill: &str) -> Value {
+    let path = skills_dir().join(skill).join("task-profile.json");
+    serde_json::from_str(&read(&path))
+        .unwrap_or_else(|error| panic!("profile {}: {error}", path.display()))
+}
+
+fn object_keys(value: &Value) -> BTreeSet<&str> {
+    value
+        .as_object()
+        .unwrap_or_else(|| panic!("expected a JSON object, got {value}"))
+        .keys()
+        .map(String::as_str)
+        .collect()
+}
+
+fn link_targets(text: &str) -> Vec<String> {
+    let links = Regex::new(r"\[[^\]]*\]\(([^)]+)\)").expect("link regex");
+    let external = Regex::new(r"(?i)^(?:[a-z][a-z0-9+.-]*:|#)").expect("scheme regex");
+    links
+        .captures_iter(text)
+        .filter_map(|captures| {
+            let raw = captures.get(1).expect("link target").as_str();
+            let without_anchor = raw.split('#').next().unwrap_or("");
+            let target = without_anchor
+                .split('"')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if target.is_empty() || external.is_match(&target) {
+                None
+            } else {
+                Some(target)
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn both_sibling_skills_ship_model_agnostic_profiles() {
+    let cases: [(&str, &[&str], &[&str]); 2] = [
+        (
+            "ds-consolidate",
+            &["reconciliation", "code"],
+            &["plan", "architecture", "consult"],
+        ),
+        (
+            "ds-ui-overhaul",
+            &["code", "ui-ux", "accessibility"],
+            &["plan", "architecture"],
+        ),
+    ];
+    for (skill, review_kinds, plan_kinds) in cases {
+        let profile = profile(skill);
+        assert_eq!(profile["skill"], Value::String(skill.to_string()));
+        assert_eq!(
+            object_keys(&profile["review_kinds"]),
+            review_kinds.iter().copied().collect::<BTreeSet<_>>(),
+            "{skill} review kinds"
+        );
+        assert_eq!(
+            object_keys(&profile["plan_kinds"]),
+            plan_kinds.iter().copied().collect::<BTreeSet<_>>(),
+            "{skill} plan kinds"
+        );
+        for spec in profile["review_kinds"]
+            .as_object()
+            .expect("review kinds object")
+            .values()
+        {
+            for forbidden in ["effort", "model", "harness"] {
+                assert!(
+                    spec.get(forbidden).is_none(),
+                    "{skill} review kind carries {forbidden}"
+                );
+            }
+        }
+        let text = read_skill(skill, "SKILL.md");
+        for required in ["review_task.py", "ds-dev-protocol", "explicitly invoked"] {
+            assert!(text.contains(required), "{skill} SKILL.md lacks {required}");
+        }
+        for forbidden in [
+            "Opus 5.5",
+            "xhigh",
+            "routed_task.py",
+            "review_router.py",
+            "DeepSeek",
+            "--high",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "{skill} should not contain {forbidden}"
+            );
+        }
+    }
+    assert_eq!(
+        profile("ds-consolidate")["review_kinds"]["reconciliation"]["evidence"],
+        Value::String("git-inventory".to_string())
+    );
+}
+
+#[test]
+fn all_skills_follow_ds_naming_and_valid_frontmatter() {
+    let expected: BTreeSet<&str> = [
+        "ds-consolidate",
+        "ds-deps-upgrade",
+        "ds-dev-protocol",
+        "ds-responsive",
+        "ds-handoff",
+        "ds-agent-docs",
+        "ds-ui-overhaul",
+        "ds-media-cleanup",
+        "ds-storage-audit",
+    ]
+    .into_iter()
+    .collect();
+    let mut actual: BTreeSet<String> = BTreeSet::new();
+    for entry in fs::read_dir(skills_dir()).expect("skills directory") {
+        let entry = entry.expect("skills entry");
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.path().is_dir() && !name.starts_with('.') {
+            actual.insert(name);
+        }
+    }
+    assert_eq!(
+        actual.iter().map(String::as_str).collect::<BTreeSet<_>>(),
+        expected
+    );
+    let name_re = Regex::new(r"^ds-[a-z0-9]+(-[a-z0-9]+)*$").expect("skill name regex");
+    for skill in &actual {
+        assert!(name_re.is_match(skill), "{skill} is not a ds-* name");
+        let text = read(&skills_dir().join(skill).join("SKILL.md"));
+        assert!(text.contains(&format!("name: {skill}\n")), "{skill} name");
+        assert!(text.contains("description:"), "{skill} description");
+    }
+}
+
+#[test]
+fn all_non_exception_skills_are_model_and_harness_agnostic() {
+    let forbidden = Regex::new(
+        r"(?i)claude-opus|claude-sonnet|claude-haiku|\bopus 5\.5\b|claude -p|claude --bg|claude auth|claude agents|claude attach|review_router\.py|routed_task\.py|routing\.json|--effort|\bxhigh\b|deepseek",
+    )
+    .expect("case-insensitive coupling regex");
+    let non_exception = [
+        "ds-consolidate",
+        "ds-deps-upgrade",
+        "ds-ui-overhaul",
+        "ds-responsive",
+        "ds-handoff",
+        "ds-agent-docs",
+        "ds-storage-audit",
+    ];
+    let skills = skills_dir();
+    for skill in non_exception {
+        let root = skills.join(skill);
+        let mut entries = Vec::new();
+        walk_entries(&root, &["__pycache__", "tests"], &mut entries);
+        for path in entries {
+            if !path.is_file() {
+                continue;
+            }
+            let is_scanned = path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| matches!(extension, "md" | "py" | "json"));
+            if !is_scanned {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(&skills)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned();
+            let text = read(&path);
+            if let Some(found) = forbidden.find(&text) {
+                panic!("{rel} matched forbidden coupling {:?}", found.as_str());
+            }
+        }
+    }
+
+    for skill in ["ds-consolidate", "ds-deps-upgrade", "ds-ui-overhaul"] {
+        let text = read_skill(skill, "SKILL.md");
+        assert!(text.contains("ds-dev-protocol"), "{skill}");
+        assert!(text.contains("explicitly invoked"), "{skill}");
+    }
+    let handoff = skills.join("ds-handoff").join("SKILL.md");
+    if handoff.is_file() {
+        let text = read(&handoff);
+        assert!(text.contains("ds-dev-protocol"), "ds-handoff");
+        assert!(text.contains("explicitly invoked"), "ds-handoff");
+    }
+}
+
+#[test]
+fn storage_audit_skill_contract() {
+    let skills = skills_dir();
+    let root = skills.join("ds-storage-audit");
+    let skill_md = root.join("SKILL.md");
+    assert!(
+        skill_md.is_file(),
+        "skills/ds-storage-audit/SKILL.md is missing"
+    );
+    let text = read(&skill_md);
+    assert!(text.starts_with("---\n"), "SKILL.md needs YAML frontmatter");
+    let sections: Vec<&str> = text.splitn(3, "---\n").collect();
+    assert_eq!(
+        sections.len(),
+        3,
+        "SKILL.md needs a closed YAML frontmatter block"
+    );
+    let front = sections[1];
+    let body = sections[2];
+    assert!(front.contains("name: ds-storage-audit\n"));
+    assert!(
+        Regex::new(r"(?m)^argument-hint:\s*\S")
+            .expect("argument-hint regex")
+            .is_match(front)
+    );
+    assert!(
+        Regex::new(r"(?m)^license:\s*MIT\s*$")
+            .expect("license regex")
+            .is_match(front)
+    );
+    let description = Regex::new(r"(?m)^description:\s*(.+)$")
+        .expect("description regex")
+        .captures(front)
+        .expect("description is required")
+        .get(1)
+        .expect("description group")
+        .as_str()
+        .trim()
+        .to_string();
+    assert!(!description.is_empty(), "description must not be empty");
+    assert!(
+        description.chars().count() <= 1024,
+        "description must stay under 1024 characters"
+    );
+    assert!(
+        !front.contains("disable-model-invocation"),
+        "storage audit is model-invoked"
+    );
+    assert!(
+        body.lines().count() <= 500,
+        "SKILL.md body must stay under 500 lines"
+    );
+
+    let mut markdown_files: Vec<PathBuf> = Vec::new();
+    let mut stack = vec![root.clone()];
+    while let Some(directory) = stack.pop() {
+        for entry in fs::read_dir(&directory).expect("skill directory") {
+            let entry = entry.expect("skill entry");
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "__pycache__" {
+                continue;
+            }
+            let path = entry.path();
+            assert!(
+                !is_symlink(&path),
+                "symlink inside the skill: {}",
+                path.display()
+            );
+            if fs::metadata(&path).expect("metadata").is_dir() {
+                stack.push(path);
+            } else if name.ends_with(".md") {
+                markdown_files.push(path);
+            }
+        }
+    }
+    assert!(
+        markdown_files.iter().any(|path| path == &skill_md),
+        "SKILL.md must be one of the markdown files"
+    );
+
+    let skill_root = realpath(&root);
+    for path in &markdown_files {
+        let markdown = read(path);
+        for target in link_targets(&markdown) {
+            let resolved = realpath(&path.parent().expect("markdown parent").join(&target));
+            assert!(
+                resolved == skill_root || resolved.starts_with(&skill_root),
+                "{} links outside the skill: {target}",
+                path.display()
+            );
+            assert!(
+                resolved.exists(),
+                "{} has a broken link: {target}",
+                path.display()
+            );
+        }
+    }
+
+    // The sync refuses to push home paths and token-like strings; the skill must never carry one.
+    let leak = Regex::new(&format!(
+        "{}|/home/|sk-ant-|ghp_|gho_|github_pat_|AKIA[0-9A-Z]{{16}}|xox[abpr]-|-----BEGIN [A-Z ]*PRIVATE KEY-----",
+        concat!("/", "Users/")
+    ))
+    .expect("leak regex");
+    let mut entries = Vec::new();
+    walk_entries(&root, &["__pycache__"], &mut entries);
+    for path in entries {
+        if !path.is_file() {
+            continue;
+        }
+        let content = read(&path);
+        if let Some(found) = leak.find(&content) {
+            panic!(
+                "{} leaks a home path or secret-like value: {:?}",
+                path.strip_prefix(&skills).unwrap_or(&path).display(),
+                found.as_str()
+            );
+        }
+    }
+
+    let os_locations = read(&root.join("references/os-locations.md"));
+    let classification = read(&root.join("references/safety-classification.md"));
+    let lower_skill = body.to_lowercase();
+
+    for rel in [
+        "references/os-locations.md",
+        "references/safety-classification.md",
+    ] {
+        assert!(body.contains(rel), "SKILL.md must disclose {rel}");
+    }
+    for host in ["macOS", "Linux", "Windows", "WSL"] {
+        assert!(body.contains(host), "host-OS detection must name {host}");
+    }
+    for phrase in ["Pass A", "Pass B"] {
+        assert!(body.contains(phrase), "SKILL.md must name {phrase}");
+        assert!(
+            os_locations.contains(phrase),
+            "os-locations.md must name {phrase}"
+        );
+    }
+    for phrase in ["read-only", "never delete", "largest to smallest"] {
+        assert!(lower_skill.contains(phrase), "SKILL.md must say {phrase}");
+    }
+    for phrase in ["double-count", "firmlink", "sparse", "placeholder"] {
+        assert!(
+            classification.to_lowercase().contains(phrase),
+            "safety-classification.md must cover {phrase}"
+        );
+    }
+    assert!(classification.contains("Safe to Recommend"));
+    assert!(classification.contains("Never Recommend"));
+    for exclusion in [
+        "System32",
+        "WinSxS",
+        "pagefile",
+        "hiberfil",
+        "swap",
+        ".git",
+        "browser profile",
+        "credential",
+        ".env",
+    ] {
+        assert!(
+            classification.contains(exclusion),
+            "safety-classification.md must exclude {exclusion}"
+        );
+    }
+    for required in [
+        "What to delete",
+        "What it is",
+        "Space freed",
+        "nothing was deleted",
+    ] {
+        assert!(body.contains(required), "SKILL.md must define {required}");
+    }
+
+    for ecosystem in [
+        "Library/Caches",
+        ".Trash",
+        "tmutil listlocalsnapshots",
+        "journalctl --disk-usage",
+        "apt",
+        "dnf",
+        "pacman",
+        "flatpak",
+        "snap",
+        "Recycle Bin",
+        "Get-Volume",
+        "DerivedData",
+        "DeviceSupport",
+        "CoreSimulator",
+        "Gradle",
+        "npm",
+        "pnpm",
+        "yarn",
+        "bun",
+        "deno",
+        "Playwright",
+        "Cypress",
+        "pip",
+        "uv",
+        "poetry",
+        "conda",
+        "Cargo",
+        "Go",
+        "Homebrew",
+        "Docker",
+        "Podman",
+        "Downloads",
+        ".dmg",
+        ".pkg",
+        ".iso",
+        ".msi",
+        ".exe",
+        ".deb",
+        ".rpm",
+    ] {
+        assert!(
+            os_locations.contains(ecosystem),
+            "os-locations.md must cover {ecosystem}"
+        );
+    }
+    for placeholder in ["$HOME", "%LOCALAPPDATA%", "%USERPROFILE%", "%TEMP%"] {
+        assert!(
+            os_locations.contains(placeholder),
+            "os-locations.md must use {placeholder}"
+        );
+    }
+    for bound in ["-x", "-d 3", "max-depth"] {
+        assert!(
+            os_locations.contains(bound),
+            "os-locations.md must bound with {bound}"
+        );
+    }
+    for sizing in ["docker system df", "25 MB", "1 MB", "-P"] {
+        assert!(
+            classification.contains(sizing),
+            "safety-classification.md must cover {sizing}"
+        );
+    }
+
+    // Presentation contract: one sequential numbered list owns every qualifying audit result.
+    assert!(
+        lower_skill.contains("numbered (ordered) list"),
+        "SKILL.md must define the numbered (ordered) list presentation"
+    );
+    for marker in ["1.", "2.", "3."] {
+        assert!(
+            body.contains(marker),
+            "SKILL.md must show sequential {marker} numbering"
+        );
+    }
+    assert!(
+        lower_skill.contains("unnumbered"),
+        "the Total line must be unnumbered, never a list item"
+    );
+    assert!(
+        body.contains("**Total**"),
+        "the report needs a bold Total summary line"
+    );
+    for part in ["What to delete", "What it is", "Space freed"] {
+        assert!(
+            body.contains(part),
+            "SKILL.md must define the report part: {part}"
+        );
+    }
+    assert!(
+        lower_skill.contains("strictly descending by exact reclaimable bytes"),
+        "items must sort by exact bytes, not the displayed label"
+    );
+    assert!(
+        lower_skill.contains("alphabetical"),
+        "ties must break deterministically by alphabetical order"
+    );
+    for discipline in [
+        "single-line",
+        "newline",
+        "control character",
+        "markdown formatting",
+    ] {
+        assert!(
+            lower_skill.contains(discipline),
+            "items must stay single-line and sanitize {discipline}"
+        );
+    }
+
+    for stale in [
+        "| What to delete | What it is | Space freed |",
+        "| :--- | :--- | ---: |",
+        "### Table presentation",
+        "### Cell discipline",
+        "1. What to delete:",
+    ] {
+        assert!(
+            !body.contains(stale),
+            "the stale table-era marker must be gone: {stale}"
+        );
+    }
+
+    for boundary in [
+        "0 qualifying items",
+        "omit the numbered list",
+        "placeholder list",
+        "single qualifying item",
+        "closing note below the list",
+        "vanished",
+        "re-check",
+        "multi-volume",
+        "no list",
+    ] {
+        assert!(
+            lower_skill.contains(boundary),
+            "SKILL.md must define boundary behavior: {boundary}"
+        );
+    }
+
+    // The worked example's numbering and arithmetic must be internally consistent.
+    let fence = Regex::new(r"(?s)```[^\n]*\n(.*?)```").expect("fence regex");
+    let example_blocks: Vec<&str> = fence
+        .captures_iter(body)
+        .map(|captures| captures.get(1).expect("fence body").as_str())
+        .collect();
+    let list_start = Regex::new(r"(?m)^1\. ").expect("list start regex");
+    let list_blocks: Vec<&str> = example_blocks
+        .iter()
+        .copied()
+        .filter(|block| list_start.is_match(block))
+        .collect();
+    assert_eq!(
+        list_blocks.len(),
+        1,
+        "SKILL.md needs exactly one fenced example containing the numbered list"
+    );
+    let example = list_blocks[0];
+    assert!(
+        !example.contains('|'),
+        "the worked example must not contain a GFM table row"
+    );
+    let size_re = Regex::new(r"^(\d+(?:\.\d+)?)\s*(B|KB|MB|GB|TB)$").expect("size regex");
+    let scale = |unit: &str| -> f64 {
+        match unit {
+            "B" => 1.0,
+            "KB" => 1e3,
+            "MB" => 1e6,
+            "GB" => 1e9,
+            "TB" => 1e12,
+            other => panic!("unknown unit: {other}"),
+        }
+    };
+    let as_bytes = |value: &str| -> f64 {
+        let cleaned = value.trim().trim_matches('*').trim();
+        let captures = size_re
+            .captures(cleaned)
+            .unwrap_or_else(|| panic!("unparseable example size: {value:?}"));
+        let number = captures
+            .get(1)
+            .expect("size number")
+            .as_str()
+            .parse::<f64>()
+            .expect("size number parses");
+        let unit = captures.get(2).expect("size unit").as_str();
+        number * scale(unit)
+    };
+
+    let item_re = Regex::new(r"^(\d+)\. (.+)$").expect("item regex");
+    let lines: Vec<&str> = example.split('\n').map(str::trim).collect();
+    let item_lines: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|line| item_re.is_match(line))
+        .collect();
+    assert!(
+        item_lines.len() >= 2,
+        "the example should show several numbered items"
+    );
+    let numbers: Vec<i64> = item_lines
+        .iter()
+        .map(|line| {
+            item_re
+                .captures(line)
+                .expect("item line")
+                .get(1)
+                .expect("item number")
+                .as_str()
+                .parse::<i64>()
+                .expect("item number parses")
+        })
+        .collect();
+    assert_eq!(
+        numbers,
+        (1..=item_lines.len() as i64).collect::<Vec<_>>(),
+        "example numbering must be sequential and start at 1"
+    );
+    let bold = Regex::new(r"^\d+\. \*\*.+\*\*$").expect("bold item regex");
+    let mut item_sizes: Vec<f64> = Vec::new();
+    for line in &item_lines {
+        let pieces: Vec<&str> = line.split(" — ").collect();
+        assert_eq!(
+            pieces.len(),
+            3,
+            "each numbered item must fill the three report parts: {line:?}"
+        );
+        assert!(
+            bold.is_match(pieces[0]),
+            "each item must start with a bold name: {line:?}"
+        );
+        item_sizes.push(as_bytes(pieces[2]));
+    }
+    for pair in item_sizes.windows(2) {
+        assert!(
+            pair[0] >= pair[1],
+            "example items must be sorted largest to smallest"
+        );
+    }
+    let total_lines: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|line| line.starts_with("**Total**"))
+        .collect();
+    assert_eq!(
+        total_lines.len(),
+        1,
+        "the example needs exactly one unnumbered bold Total line"
+    );
+    assert!(
+        !item_re.is_match(total_lines[0]),
+        "the Total line must never be numbered"
+    );
+    let position = |needle: &str| -> usize {
+        lines
+            .iter()
+            .position(|line| *line == needle)
+            .unwrap_or_else(|| panic!("line missing: {needle:?}"))
+    };
+    let last_item = item_lines
+        .iter()
+        .map(|line| position(line))
+        .max()
+        .expect("item lines");
+    assert!(
+        position(total_lines[0]) > last_item,
+        "the Total line must sit below the numbered list"
+    );
+    let summed = item_sizes.iter().sum::<f64>().round() as i64;
+    let total_bytes =
+        as_bytes(total_lines[0].rsplit(" — ").next().expect("total size")).round() as i64;
+    assert_eq!(
+        summed, total_bytes,
+        "the example Total must equal the sum of its numbered items"
+    );
+    let opening_re =
+        Regex::new(r"free about ([\d.]+)\s*(B|KB|MB|GB|TB)").expect("opening total regex");
+    let opening = opening_re
+        .captures(example)
+        .expect("the example must open with the reclaimable total");
+    let opening_bytes = as_bytes(&format!(
+        "{} {}",
+        opening.get(1).expect("opening number").as_str(),
+        opening.get(2).expect("opening unit").as_str()
+    ))
+    .round() as i64;
+    assert_eq!(
+        summed, opening_bytes,
+        "the example opening total must match the summed items"
+    );
+
+    // safety-classification.md must defer list layout to SKILL.md and describe list entries.
+    let lower_classification = classification.to_lowercase();
+    assert!(
+        lower_classification.contains("one item per numbered list entry"),
+        "plain-language guidance must describe numbered list entries"
+    );
+    assert!(
+        classification.contains("SKILL.md"),
+        "layout details must defer to SKILL.md"
+    );
+    for part in ["What to delete", "What it is", "Space freed"] {
+        assert!(
+            classification.contains(part),
+            "plain-language guidance must name the report part: {part}"
+        );
+    }
+    for stale in ["one item per block", "one item per row", "report table"] {
+        assert!(
+            !lower_classification.contains(stale),
+            "stale table wording must be gone: {stale}"
+        );
+    }
+
+    // Review round 1: only cache directories, never installed app trees or credential-bearing roots.
+    assert!(
+        !os_locations.contains("%LOCALAPPDATA%\\Microsoft\\Teams\\`"),
+        "Teams Classic is an installed app directory, not a cache"
+    );
+    for (index, _) in os_locations.match_indices("~/.gradle/") {
+        let suffix = &os_locations[index + "~/.gradle/".len()..];
+        assert!(
+            suffix.starts_with("caches"),
+            "Gradle cleanup must stay scoped to caches/, never the bare ~/.gradle/"
+        );
+    }
+    for (index, _) in os_locations.match_indices("%USERPROFILE%\\.gradle\\") {
+        let suffix = &os_locations[index + "%USERPROFILE%\\.gradle\\".len()..];
+        assert!(
+            suffix.starts_with("caches"),
+            "Gradle cleanup must stay scoped to caches/, never the bare %USERPROFILE%\\.gradle\\"
+        );
+    }
+    assert!(
+        !os_locations.to_lowercase().contains("mount read-only"),
+        "WSL guidance must not mount the Windows drive read-only"
+    );
+    for window_bound in ["-Depth 3", "ReparsePoint", "Offline"] {
+        assert!(
+            os_locations.contains(window_bound),
+            "Windows Pass B must be depth-bounded and skip junctions and cloud-only placeholders"
+        );
+    }
+
+    let repo_root = repo_root();
+    let readme = repo_root.join("README.md");
+    if readme.is_file() {
+        let readme_text = read(&readme);
+        assert!(readme_text.contains("A collection of 9 Dropout Studio"));
+        // The install prompt stays idempotent: it derives the skill list from
+        // `skills/` instead of hardcoding a fixed count.
+        assert!(readme_text.contains("do not assume a fixed count"));
+        assert!(!readme_text.contains("A collection of 8 Dropout Studio"));
+        assert!(!readme_text.contains("all 8 skills"));
+        let media: Vec<&str> = readme_text.splitn(2, "### Media & Utilities").collect();
+        assert_eq!(
+            media.len(),
+            2,
+            "README.md needs a Media & Utilities section"
+        );
+        assert!(media[1].contains("[`ds-storage-audit`](skills/ds-storage-audit/)"));
+    }
+    let agents = repo_root.join("AGENTS.md");
+    if agents.is_file() {
+        let agents_text = read(&agents);
+        assert!(agents_text.contains("skills/ds-storage-audit/"));
+        assert!(agents_text.contains("os-locations.md"));
+        assert!(agents_text.contains("safety-classification.md"));
+    }
+}
+
+#[test]
+fn consolidate_skill_preserves_consult_safety_boundaries() {
+    let text = read_skill("ds-consolidate", "SKILL.md");
+    for required in [
+        "--kind consult --subject consult-<n>",
+        "still wanted",
+        "returns through PLAN",
+        "none of the item",
+        "authored by `gh api user`",
+    ] {
+        assert!(text.contains(required), "SKILL.md lacks {required}");
+    }
+    let step2 = segment(&text, "STEP 2 — RECONCILE", "STEP 3 — VERIFY");
+    for required in [
+        "build or test failure",
+        "do not push",
+        "git status --porcelain",
+    ] {
+        assert!(step2.contains(required), "STEP 2 lacks {required}");
+    }
+    let step3 = segment(&text, "STEP 3 — VERIFY", "STEP 4 — CLEANUP");
+    for required in ["unclear re-check", "re-run the reconciliation review"] {
+        assert!(step3.contains(required), "STEP 3 lacks {required}");
+    }
+    let step4 = segment(&text, "STEP 4 — CLEANUP", "If planning, a consult");
+    assert!(
+        !step4.to_lowercase().contains("consult"),
+        "STEP 4 must not mention a consult"
+    );
+    let consolidate = profile("ds-consolidate");
+    let focus = consolidate["plan_kinds"]["consult"]
+        .as_str()
+        .expect("consult focus");
+    assert!(focus.contains("batch"));
+    assert!(focus.contains("never treat your recommendation as proof"));
+}
+
+#[test]
+fn consolidate_skill_guards_remote_pr_and_merge_commit_safety() {
+    let text = read_skill("ds-consolidate", "SKILL.md");
+    for required in [
+        "git log --merges --cc --format= -p",
+        "pull/<n>/head",
+        "--force-with-lease=refs/heads/<branch>:<verified-sha> origin :refs/heads/<branch>",
+        "baseRefName",
+        "origin/<DEFAULT_BRANCH>",
+    ] {
+        assert!(text.contains(required), "SKILL.md lacks {required}");
+    }
+    let consolidate = profile("ds-consolidate");
+    let reconciliation = consolidate["review_kinds"]["reconciliation"]["focus"]
+        .as_str()
+        .expect("reconciliation focus");
+    assert!(reconciliation.contains("baseRefName"));
+    assert!(reconciliation.contains("cross-repo/fork PRs"));
+}
+
+#[test]
+fn deps_upgrade_frontmatter_license_and_explicit_only() {
+    let text = read_skill("ds-deps-upgrade", "SKILL.md");
+    let front = frontmatter(&text).expect("SKILL.md needs YAML frontmatter");
+    let with_newline = format!("{front}\n");
+    assert!(with_newline.contains("name: ds-deps-upgrade\n"));
+    assert!(with_newline.contains("license: MIT\n"));
+    assert!(with_newline.contains("disable-model-invocation: true\n"));
+    assert!(front.contains("description:"));
+    let description = Regex::new(r"(?m)^description:\s*(.+)$")
+        .expect("description regex")
+        .captures(front)
+        .expect("description is required")
+        .get(1)
+        .expect("description group")
+        .as_str()
+        .trim()
+        .to_string();
+    assert!(!description.is_empty());
+    assert!(description.chars().count() <= 1024);
+}
+
+#[test]
+fn deps_upgrade_body_is_concise() {
+    let text = read_skill("ds-deps-upgrade", "SKILL.md");
+    let front = frontmatter(&text).expect("SKILL.md needs YAML frontmatter");
+    assert!(!front.is_empty());
+    let body = text
+        .splitn(3, "---\n")
+        .nth(2)
+        .expect("frontmatter block closes");
+    assert!(body.lines().count() <= 500);
+}
+
+#[test]
+fn deps_upgrade_internal_markdown_links_exist_and_do_not_escape() {
+    let root = realpath(&skills_dir().join("ds-deps-upgrade"));
+    for rel in [
+        "SKILL.md",
+        "README.md",
+        "references/workflow.md",
+        "references/safety.md",
+        "references/verification.md",
+        "references/report-schema.md",
+        "references/fresh-context-tasks.md",
+        "references/parallelism.md",
+        "references/javascript.md",
+        "references/ecosystems.md",
+    ] {
+        let path = root.join(rel);
+        let text = read(&path);
+        for target in link_targets(&text) {
+            let resolved = realpath(&path.parent().expect("markdown parent").join(&target));
+            assert!(
+                resolved == root || resolved.starts_with(&root),
+                "{rel} escapes the skill: {target}"
+            );
+            assert!(resolved.exists(), "{rel} has a broken link: {target}");
+        }
+    }
+}
+
+#[test]
+fn deps_upgrade_documentation_and_major_migration_rules() {
+    let skill = read_skill("ds-deps-upgrade", "SKILL.md");
+    let workflow = read_skill("ds-deps-upgrade", "references/workflow.md");
+    let safety = read_skill("ds-deps-upgrade", "references/safety.md");
+
+    // Frontmatter and the all-stable default align with the research contract.
+    let front = frontmatter(&skill).expect("SKILL.md needs YAML frontmatter");
+    assert!(front.contains("official documentation"));
+    assert!(front.contains("migration"));
+    assert!(skill.contains("official migration guides/sources are verified"));
+
+    // One authoritative non-negotiable rule (section 2) owns both requirements.
+    let rules = segment(&skill, "## 2. Non-negotiable rules", "## 3.");
+    assert!(rules.contains("Official documentation and major migration guides"));
+    let rule = collapse_lower(
+        rules
+            .split_once("Official documentation and major migration guides")
+            .map(|(_, text)| text)
+            .expect("documentation rule text"),
+    );
+    for phrase in [
+        "latest official documentation for every dependency being upgraded",
+        "official migration guides and migration sources",
+        "every major",
+        "cannot be found or verified",
+        "hold any major upgrade",
+    ] {
+        assert!(rule.contains(phrase), "documentation rule lacks {phrase}");
+    }
+
+    // The old "non-trivial target" loophole is gone everywhere.
+    assert!(!skill.contains("non-trivial target"));
+    assert!(!workflow.contains("non-trivial target"));
+
+    // Research step 6 covers every target and holds unverified majors.
+    assert!(skill.contains("explicit source-gap note for non-major targets"));
+    assert!(skill.contains("is marked held"));
+
+    // Offline degradation never mutates a major or high-risk item without source research.
+    let offline = segment(&skill, "- No network:", "- No write access:");
+    assert!(offline.contains("Never mutate a major upgrade or a high-risk item"));
+    assert!(offline.contains("never guess from memory"));
+
+    let research = collapse_lower(segment(&workflow, "## 4. `research`", "## 5. `plan`"));
+    for phrase in [
+        "every dependency being upgraded",
+        "patch",
+        "minor",
+        "major",
+        "prerelease",
+        "deprecated",
+        "unknown",
+        "official documentation",
+        "official migration guides and migration sources",
+        "every major",
+        "hold any major upgrade",
+    ] {
+        assert!(research.contains(phrase), "research step lacks {phrase}");
+    }
+
+    let plan = collapse_lower(segment(&workflow, "## 5. `plan`", "## 6. `worktree`"));
+    assert!(plan.contains("official documentation links"));
+    assert!(plan.contains("official migration guide/source links"));
+
+    let batch = collapse_lower(segment(&workflow, "## 7. `batch-N`", "## 8. `verify`"));
+    assert!(batch.contains("researched latest official documentation"));
+    assert!(batch.contains("official migration guide/sources"));
+
+    // Official docs and migration guides stay untrusted data for prompt-injection defense.
+    let untrusted = collapse_lower(segment(safety.as_str(), "## Untrusted content", "\n## "));
+    assert!(untrusted.contains("official documentation"));
+    assert!(untrusted.contains("migration guides"));
+    assert!(untrusted.contains("**data**"));
+}
+
+#[test]
+fn deps_upgrade_cross_stack_compatibility_and_concise_reporting_rules() {
+    let skill = read_skill("ds-deps-upgrade", "SKILL.md");
+    let workflow = read_skill("ds-deps-upgrade", "references/workflow.md");
+    let javascript = read_skill("ds-deps-upgrade", "references/javascript.md");
+
+    // SKILL.md §1 gates majors on verified zero-conflict cross-stack compatibility.
+    let scope = collapse_lower(segment(&skill, "### Scope defaults", "## 2."));
+    assert!(scope.contains("cross-stack compatibility"));
+    assert!(scope.contains("zero conflicts"));
+    assert!(scope.contains("hold any"));
+
+    // SKILL.md §2 owns one authoritative cross-stack compatibility rule.
+    let rules = segment(&skill, "## 2. Non-negotiable rules", "## 3.");
+    assert!(rules.contains("Cross-stack compatibility"));
+    let rule = collapse_lower(
+        rules
+            .split_once("Cross-stack compatibility")
+            .map(|(_, text)| text)
+            .expect("cross-stack rule text"),
+    );
+    for phrase in [
+        "removed or incompatible internal or programmatic apis",
+        "peer or ecosystem mismatches",
+        "unfinished downstream framework or tool support",
+        "zero compatibility conflicts",
+        "conflicting dependencies",
+        "reason",
+    ] {
+        assert!(rule.contains(phrase), "cross-stack rule lacks {phrase}");
+    }
+
+    // SKILL.md §4 research verifies compatibility; plan records held conflicts.
+    let research = collapse_lower(segment(&skill, "6. `research`", "7. `plan`"));
+    assert!(research.contains("cross-stack compatibility"));
+    let plan = collapse_lower(segment(&skill, "7. `plan`", "8. `worktree`"));
+    assert!(plan.contains("held-back"));
+    assert!(plan.contains("conflicting dependencies"));
+    assert!(plan.contains("reason"));
+
+    // workflow.md research enumerates every cross-stack check and the hold rule.
+    let workflow_research = collapse_lower(segment(&workflow, "## 4. `research`", "## 5. `plan`"));
+    for phrase in [
+        "removed or incompatible internal or programmatic apis",
+        "peer or ecosystem mismatches",
+        "unfinished downstream framework or tool support",
+        "zero compatibility conflicts",
+    ] {
+        assert!(
+            workflow_research.contains(phrase),
+            "workflow research lacks {phrase}"
+        );
+    }
+    let workflow_plan = collapse_lower(segment(&workflow, "## 5. `plan`", "## 6. `worktree`"));
+    assert!(workflow_plan.contains("conflicting dependencies"));
+    assert!(workflow_plan.contains("reason"));
+    assert!(!workflow.contains("non-trivial target"));
+
+    // javascript.md peer/engine section covers the same three conflict classes and holds.
+    let peers = collapse_lower(segment(
+        &javascript,
+        "## Peer and engine conflicts",
+        "## Codemods",
+    ));
+    for phrase in [
+        "removed or incompatible internal or programmatic apis",
+        "peer or ecosystem mismatches",
+        "unfinished downstream framework or tool support",
+        "hold",
+    ] {
+        assert!(peers.contains(phrase), "javascript.md peers lack {phrase}");
+    }
+
+    // §8 is an ultra-concise reporting contract; the old verbose summary is gone.
+    let final_answer = collapse_lower(
+        skill
+            .split_once("## 8. Final answer to the user")
+            .map(|(_, text)| text)
+            .expect("final answer section"),
+    );
+    assert!(final_answer.contains("single sentence"));
+    assert!(final_answer.contains("conflicting dependencies"));
+    assert!(final_answer.contains("reason"));
+    assert!(final_answer.contains("report.json"));
+    assert!(final_answer.contains("summary.md"));
+    assert!(!final_answer.contains("versions old → new"));
+    assert!(!final_answer.contains("versions old -> new"));
+}
+
+#[test]
+fn deps_upgrade_no_symlinks_inside_the_skill() {
+    let root = skills_dir().join("ds-deps-upgrade");
+    let mut stack = vec![root];
+    while let Some(directory) = stack.pop() {
+        for entry in fs::read_dir(&directory).expect("skill directory") {
+            let entry = entry.expect("skill entry");
+            let path = entry.path();
+            assert!(
+                !is_symlink(&path),
+                "symlink inside the skill: {}",
+                path.display()
+            );
+            if fs::metadata(&path).expect("metadata").is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+}
