@@ -1236,6 +1236,16 @@ fn expected_efforts(
     Ok(expected)
 }
 
+/// Strip every leading UTF-8 BOM and Python whitespace character from a header
+/// line.
+///
+/// A prefixed `Gate:`/`Effort:` line must still count as a header: otherwise it
+/// could end the metadata block early or hide a duplicate `Effort:`, and a
+/// crafted packet could keep a mismatched header out of the check.
+fn strip_header_prefix(line: &str) -> &str {
+    line.trim_start_matches(|letter| letter == '\u{feff}' || pytext::py_isspace(letter))
+}
+
 /// The offset just after the leading contiguous packet metadata header block.
 ///
 /// `build-packet.sh` writes `Gate:`, `Tier:`, `Effort:`, optional `Scope: ui`,
@@ -1246,7 +1256,7 @@ fn header_block_end(text: &str) -> usize {
     for line in text.split('\n') {
         if !HEADER_PREFIXES
             .iter()
-            .any(|prefix| line.starts_with(prefix))
+            .any(|prefix| strip_header_prefix(line).starts_with(prefix))
         {
             break;
         }
@@ -1371,6 +1381,7 @@ fn check_packet_effort(
     };
     let headers: Vec<String> = pytext::splitlines(header_area)
         .into_iter()
+        .map(strip_header_prefix)
         .filter(|line| line.starts_with("Effort:"))
         .map(|line| {
             line.split_once(':')
@@ -2949,5 +2960,107 @@ mod tests {
             ),
             Ok(())
         );
+    }
+
+    #[test]
+    fn header_block_end_strips_bom_and_python_whitespace() {
+        let text = "\u{feff}Gate: plan\n \tTier: medium\n\u{00a0}\x1cEffort: medium\nkey: k1\nhead: h\nplan\n";
+        let header =
+            "\u{feff}Gate: plan\n \tTier: medium\n\u{00a0}\x1cEffort: medium\nkey: k1\nhead: h\n";
+        assert_eq!(header_block_end(text), header.len());
+        // A blank line still terminates the metadata block.
+        assert_eq!(
+            header_block_end("Gate: plan\n\nTier: medium\n"),
+            "Gate: plan\n".len()
+        );
+    }
+
+    #[test]
+    fn prefixed_effort_headers_are_checked_and_stripped() {
+        let temp = Temp::new("prefixed-effort");
+        let packet = temp.path.join("packet-review.md");
+        let source = temp.path.join("source.md");
+        fs::write(&source, "review body\n").expect("source");
+        let check = |header: &str, expected: &[&str], triggers: &[&str]| {
+            fs::write(
+                &packet,
+                format!("Gate: review\nTier: medium\n{header}key: k1\nhead: h\nreview body\n"),
+            )
+            .expect("packet");
+            check_packet_effort(
+                &packet,
+                &source,
+                &packet_binding("review", "medium", "k1", false),
+                &strings(expected),
+                &strings(triggers),
+            )
+        };
+        for header in [
+            " Effort: high\n",
+            "\tEffort: high\n",
+            "\u{feff}Effort: high\n",
+            " \u{feff} \t\u{feff}Effort: high\n",
+            "\u{00a0}Effort: high\n",
+            "\x1cEffort: high\n",
+        ] {
+            let problem = check(header, &["medium"], &[]).expect_err(header);
+            assert!(
+                problem.starts_with("packet Effort header"),
+                "{header:?}: {problem}"
+            );
+        }
+        assert_eq!(
+            check(" \u{feff}Effort: \n", &["medium"], &[]),
+            Err("packet Effort header '' does not match verified effort medium".to_string())
+        );
+        assert_eq!(
+            check("Effort: medium\n \u{feff}Effort: high\n", &["medium"], &[]),
+            Err("duplicate Effort header in packet".to_string())
+        );
+
+        // Legacy headerless packets stay accepted, and a prefixed header that
+        // matches the verified effort passes.
+        assert_eq!(check("", &["medium"], &[]), Ok(()));
+        assert_eq!(check(" \u{feff}Effort: medium\n", &["medium"], &[]), Ok(()));
+
+        // An `Effort:` line inside the source body is not a packet header.
+        fs::write(&source, "review body\nEffort: high\n").expect("source");
+        fs::write(
+            &packet,
+            "Gate: review\nTier: medium\nEffort: medium\nkey: k1\nhead: h\nreview body\nEffort: high\n",
+        )
+        .expect("packet");
+        assert_eq!(
+            check_packet_effort(
+                &packet,
+                &source,
+                &packet_binding("review", "medium", "k1", false),
+                &strings(&["medium"]),
+                &strings(&[]),
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn prefixed_header_lines_cannot_pose_as_the_source_body() {
+        let temp = Temp::new("prefixed-spoof");
+        let packet = temp.path.join("packet-plan.md");
+        let source = temp.path.join("facts.md");
+        fs::write(&source, "head: h\n").expect("source");
+        fs::write(
+            &packet,
+            "Gate: plan\nTier: medium\nkey: k1\n \u{feff}Effort: high\nhead: h\n",
+        )
+        .expect("packet");
+        let problem = check_packet_effort(
+            &packet,
+            &source,
+            &packet_binding("plan", "medium", "k1", false),
+            &strings(&["medium"]),
+            &strings(&[]),
+        )
+        .expect_err("a prefixed header line must not pose as the source body");
+        assert!(problem.starts_with("packet Effort header"), "{problem}");
     }
 }

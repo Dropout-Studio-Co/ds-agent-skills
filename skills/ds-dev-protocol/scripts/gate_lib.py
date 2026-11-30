@@ -5,7 +5,7 @@ sys.dont_write_bytecode = True; sys.path.insert(0, os.path.dirname(os.path.abspa
 RANK = {"low": 0, "medium": 1, "high": 2}; SEVERITY = {"important": "Important", "nit": "Nit", "pre-existing": "Pre-existing"}; ERR_KEYS = ("stopReason", "stop_reason", "error", "errorCode", "errorMessage", "code", "type", "reason", "status", "message", "detail", "details")
 USAGE_PAT = ("usage_limit", "rate_limit", "rate limit", "usage limit", "quota", "429"); META_HDRS = ("Gate:", "Tier:", "Effort:", "Scope:", "key:", "head:", "base_ref:", "base:")
 STOP_KEYS = ("stop_reason", "stopReason", "finish_reason", "finishReason"); REFUSALS = {"refusal", "safety", "prohibited_content", "blocklist", "spii", "recitation"}; MARKS = ("[cyber]", "prohibited_content", "safety_block")
-now = lambda: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+now = lambda: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()); hdr = lambda s: s[next((i for i, c in enumerate(s) if c != "\ufeff" and not c.isspace()), len(s)):]
 def parse(text):
     try: return json.loads(text)
     except (TypeError, ValueError, RecursionError): return None
@@ -138,7 +138,7 @@ def main():
     if any(row.get("session_id") == args.child_thread and row.get("status") == "ok" for row in rows): return stop(2, reason="child thread id was already recorded on an ok gate row")
     if args.gate in ("review", "security") and epochs and not any(index > epochs[-1] and row.get("gate") == "plan" and row.get("status") == "ok" for index, row in enumerate(rows)): return stop(2, reason="a passing epoch requires a fresh plan before %s" % args.gate)
     def locate(ptext, body):
-        hend = min(len(ptext), sum(len(ln) + 1 for ln in itertools.takewhile(lambda ln: ln.startswith(META_HDRS), ptext.split("\n")))); end = len(ptext)
+        hend = min(len(ptext), sum(len(ln) + 1 for ln in itertools.takewhile(lambda ln: hdr(ln).startswith(META_HDRS), ptext.split("\n")))); end = len(ptext)
         while end >= 0 and body and (pos := ptext.rfind(body, 0, end)) >= 0:
             ls, after = ptext.rfind("\n", 0, pos) + 1, pos + len(body); le = ptext.find("\n", after); le = len(ptext) if le < 0 else le; end = ptext.rfind("\n", 0, after)
             if not ptext[ls:pos].strip() and not ptext[after:le].strip(): return ls if min(le + 1, len(ptext)) >= hend else -1
@@ -148,7 +148,7 @@ def main():
         except OSError: return "cannot read packet or source for Effort header check"
         at = locate(ptext, body)
         if args.source and (at < 0 or not all(s in ptext[:at] for s in ["Gate: " + args.gate, "Tier: " + args.tier] + ([args.key] if args.key else []) + (["Scope: ui"] if ui else []))): return "cannot locate the gate source in the packet for the Effort header check"
-        effs = [line.split(":", 1)[1].strip() for line in (ptext[:at] if at >= 0 else ptext).splitlines() if line.startswith("Effort:")]; tags = [t.strip() for t in effs[0][6:-1].split(",") if t.strip()] if len(effs) == 1 and effs[0].startswith("high (") and effs[0].endswith(")") else []
+        effs = [hdr(line).split(":", 1)[1].strip() for line in (ptext[:at] if at >= 0 else ptext).splitlines() if hdr(line).startswith("Effort:")]; tags = [t.strip() for t in effs[0][6:-1].split(",") if t.strip()] if len(effs) == 1 and effs[0].startswith("high (") and effs[0].endswith(")") else []
         return "duplicate Effort header in packet" if len(effs) > 1 else ("" if not effs or effs[0] in expect or ("high" in expect and tags and all(t in triggers for t in tags)) else "packet Effort header %r does not match verified effort %s" % (effs[0], expect[0] if expect else ""))
     try: contracts = routing.gate_contracts(RCFG, args.gate, ui=ui); expect = list(dict.fromkeys(routing.effort_for(RCFG, args.gate, args.tier, bool(triggers), ui=ui, route=c[1]) for c in contracts))
     except ValueError as problem: return stop(2, reason="invalid routing.json or effort triggers: %s" % problem)

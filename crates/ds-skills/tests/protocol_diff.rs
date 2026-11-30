@@ -888,29 +888,41 @@ fn plan_effort_refusal(
     python
 }
 
+/// One accepted packet variant for [`plan_effort_control`].
+struct EffortControl {
+    label: &'static str,
+    body: &'static str,
+    header_effort: Option<&'static str>,
+    header_prefix: &'static str,
+    packet_prefix: &'static str,
+    verified_effort: &'static str,
+    extra: Vec<(&'static str, String)>,
+}
+
 /// Run a plan gate whose packet appends `body` after its headers, with the T3
 /// fakes completing the run, and return the Python outcome.
 fn plan_effort_control(
     sandbox: &Sandbox,
-    label: &str,
-    body: &str,
-    header_effort: Option<&str>,
-    verified_effort: &str,
-    extra: &[(&str, String)],
+    control: &EffortControl,
     failures: &mut Vec<String>,
 ) -> Outcome {
     let contracts = Contracts::load();
     let pristine = sandbox.pristine();
     let evid = pristine.join("evid");
+    let body = control.body;
     fs::write(evid.join("facts.md"), body).expect("facts");
     let key = sha(&evid.join("facts.md"));
     let head = git_stdout(&pristine.join("repo"), &["rev-parse", "HEAD"]);
-    let effort_line = header_effort
-        .map(|value| format!("Effort: {value}\n"))
+    let effort_line = control
+        .header_effort
+        .map(|value| format!("{}Effort: {value}\n", control.header_prefix))
         .unwrap_or_default();
     fs::write(
         evid.join("packet-plan.md"),
-        format!("Gate: plan\nTier: medium\n{effort_line}key: {key}\nhead: {head}\n{body}"),
+        format!(
+            "{}Gate: plan\nTier: medium\n{effort_line}key: {key}\nhead: {head}\n{body}",
+            control.packet_prefix
+        ),
     )
     .expect("packet");
     let record = json!({
@@ -961,7 +973,7 @@ fn plan_effort_control(
         envelope(json!({"modelSelection": {
             "instanceId": "neon-a",
             "model": contracts.model,
-            "options": [{"id": contracts.option, "value": verified_effort}],
+            "options": [{"id": contracts.option, "value": control.verified_effort}],
         }})),
     );
     fake(
@@ -981,11 +993,11 @@ fn plan_effort_control(
             sandbox.work().join("evid/facts.md").display().to_string(),
         ),
     ];
-    all.extend(extra.iter().cloned());
+    all.extend(control.extra.iter().cloned());
     let built = gate_args(sandbox, "plan", "medium", &key, &all);
     compare(
         sandbox,
-        label,
+        control.label,
         "gate_lib.py",
         "gate",
         &built,
@@ -1623,24 +1635,73 @@ fn gate_effort_body_edges_match_the_python_helper() {
             "Gate: plan\n",
             cannot,
         ),
+        (
+            "a leading space before Effort: is checked",
+            "Gate: plan\nTier: medium\n Effort: high\nkey: {key}\nhead: {head}\nplan\n",
+            "plan\n",
+            mismatch,
+        ),
+        (
+            "a tab before Effort: is checked",
+            "Gate: plan\nTier: medium\n\tEffort: high\nkey: {key}\nhead: {head}\nplan\n",
+            "plan\n",
+            mismatch,
+        ),
+        (
+            "a UTF-8 BOM before Effort: is checked",
+            "Gate: plan\nTier: medium\n\u{feff}Effort: high\nkey: {key}\nhead: {head}\nplan\n",
+            "plan\n",
+            mismatch,
+        ),
+        (
+            "interleaved whitespace and BOM before Effort: is checked",
+            "Gate: plan\nTier: medium\n \u{feff} \t\u{feff}Effort: high\nkey: {key}\nhead: {head}\nplan\n",
+            "plan\n",
+            mismatch,
+        ),
+        (
+            "a non-ASCII space before Effort: is checked",
+            "Gate: plan\nTier: medium\n\u{00a0}Effort: high\nkey: {key}\nhead: {head}\nplan\n",
+            "plan\n",
+            mismatch,
+        ),
+        (
+            "a Python-only whitespace before Effort: is checked",
+            "Gate: plan\nTier: medium\n\x1cEffort: high\nkey: {key}\nhead: {head}\nplan\n",
+            "plan\n",
+            mismatch,
+        ),
+        (
+            "an empty prefixed Effort: value is checked",
+            "Gate: plan\nTier: medium\n \u{feff}Effort: \nkey: {key}\nhead: {head}\nplan\n",
+            "plan\n",
+            "packet Effort header '' does not match verified effort medium",
+        ),
+        (
+            "a duplicate prefixed Effort: header is rejected",
+            "Gate: plan\nTier: medium\nEffort: medium\n \u{feff}Effort: high\nkey: {key}\nhead: {head}\nplan\n",
+            "plan\n",
+            "duplicate Effort header in packet",
+        ),
+        (
+            "a prefixed header line cannot end the block before a header-as-body spoof",
+            "Gate: plan\nTier: medium\nkey: {key}\nhead: {head}\n Effort: high\nGate: plan\n",
+            "Gate: plan\n",
+            mismatch,
+        ),
     ];
     for (index, (label, packet, body, reason)) in cases.iter().enumerate() {
         let sandbox = new_sandbox(&format!("gate-effort-edge-{index}"));
         plan_effort_refusal(&sandbox, label, packet, body, reason, &mut failures);
     }
 
-    struct EffortControl {
-        label: &'static str,
-        body: &'static str,
-        header_effort: Option<&'static str>,
-        verified_effort: &'static str,
-        extra: Vec<(&'static str, String)>,
-    }
     let controls = [
         EffortControl {
             label: "a body of Gate: plan with a matching Effort: medium",
             body: "Gate: plan\n",
             header_effort: Some("medium"),
+            header_prefix: "",
+            packet_prefix: "",
             verified_effort: "medium",
             extra: vec![],
         },
@@ -1648,6 +1709,8 @@ fn gate_effort_body_edges_match_the_python_helper() {
             label: "a body of Effort: high (arch-trust-state) with a matching header",
             body: "Effort: high (arch-trust-state)\n",
             header_effort: Some("high (arch-trust-state)"),
+            header_prefix: "",
+            packet_prefix: "",
             verified_effort: "high",
             extra: vec![("--high-effort", "arch-trust-state".to_string())],
         },
@@ -1655,6 +1718,8 @@ fn gate_effort_body_edges_match_the_python_helper() {
             label: "a legacy packet without an Effort header",
             body: "Gate: plan\n",
             header_effort: None,
+            header_prefix: "",
+            packet_prefix: "",
             verified_effort: "medium",
             extra: vec![],
         },
@@ -1662,6 +1727,8 @@ fn gate_effort_body_edges_match_the_python_helper() {
             label: "Effort: high after a non-header body is not the header area",
             body: "plan body\nEffort: high\n",
             header_effort: Some("medium"),
+            header_prefix: "",
+            packet_prefix: "",
             verified_effort: "medium",
             extra: vec![],
         },
@@ -1669,21 +1736,42 @@ fn gate_effort_body_edges_match_the_python_helper() {
             label: "a two-line Effort body after the headers is the source",
             body: "Effort: high\nEffort: high\n",
             header_effort: Some("medium"),
+            header_prefix: "",
+            packet_prefix: "",
+            verified_effort: "medium",
+            extra: vec![],
+        },
+        EffortControl {
+            label: "a BOM-prefixed matching Effort: medium header",
+            body: "Gate: plan\n",
+            header_effort: Some("medium"),
+            header_prefix: "\u{feff}",
+            packet_prefix: "",
+            verified_effort: "medium",
+            extra: vec![],
+        },
+        EffortControl {
+            label: "an interleaved whitespace and BOM matching Effort: medium header",
+            body: "plan\n",
+            header_effort: Some("medium"),
+            header_prefix: " \u{feff} \t\u{feff}",
+            packet_prefix: "",
+            verified_effort: "medium",
+            extra: vec![],
+        },
+        EffortControl {
+            label: "a BOM-prefixed packet with a matching Effort: medium",
+            body: "Gate: plan\n",
+            header_effort: Some("medium"),
+            header_prefix: "",
+            packet_prefix: "\u{feff}",
             verified_effort: "medium",
             extra: vec![],
         },
     ];
     for (index, control) in controls.iter().enumerate() {
         let sandbox = new_sandbox(&format!("gate-effort-control-{index}"));
-        let python = plan_effort_control(
-            &sandbox,
-            control.label,
-            control.body,
-            control.header_effort,
-            control.verified_effort,
-            &control.extra,
-            &mut failures,
-        );
+        let python = plan_effort_control(&sandbox, control, &mut failures);
         assert_eq!(python.code, Some(0), "{}: {}", control.label, python.stderr);
     }
 
