@@ -14,7 +14,8 @@ motion/rendering budgets, platform-specific UX checks, and rendered capture/veri
 - **Capture and logs:** use `chrome-devtools-axi` (AXI Chrome, never personal Chrome) across desktop, tablet,
   and mobile viewports plus interactive states and keyboard traversal. List screenshot/recording entries as
   absolute or `~`-prefixed media paths in the rendered-evidence manifest, and write console, network, and
-  hydration errors inline in the manifest text (non-media files are not copied by `review_task.py`).
+  hydration errors inline in the manifest text (non-media files are not copied by `ds-skills
+  review-task` or its `review_task.py` fallback).
 
 ### Lighthouse 13 site gate
 

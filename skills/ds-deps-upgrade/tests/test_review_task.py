@@ -9,6 +9,7 @@ import json
 import os
 import py_compile
 import re
+import subprocess
 import threading
 import time
 import unittest
@@ -54,7 +55,22 @@ class TaskCase(TempCase):
                 os.environ[key] = value
         super().tearDown()
 
+    def rust_bin(self):
+        binary = os.environ.get('DS_SKILLS_BIN')
+        if not binary:
+            raise AssertionError('DS_SKILLS_BIN must point at the ds-skills binary when DS_IMPL=rust')
+        if not os.path.isabs(binary):
+            binary = os.path.join(os.path.dirname(SKILLS), binary)
+        return binary
+
     def rt(self, *argv):
+        if os.environ.get('DS_IMPL') == 'rust':
+            proc = subprocess.run([self.rust_bin(), 'review-task'] + [str(arg) for arg in argv],
+                                  capture_output=True, text=True)
+            if not proc.stdout.strip():
+                raise AssertionError('ds-skills review-task %r printed no JSON: %s'
+                                     % (argv, proc.stderr))
+            return proc.returncode, json.loads(proc.stdout)
         buffer = io.StringIO()
         with contextlib.redirect_stdout(buffer):
             code = rt.main(list(argv))
@@ -630,6 +646,12 @@ class ReviewGateTests(TaskCase):
             ('review', run, '--kind', 'code', '--session-harness', 'x'),
         ):
             with self.subTest(argv):
+                if os.environ.get('DS_IMPL') == 'rust':
+                    proc = subprocess.run([self.rust_bin(), 'review-task']
+                                          + [str(arg) for arg in argv],
+                                          capture_output=True, text=True)
+                    self.assertEqual(proc.returncode, 2, proc.stderr)
+                    continue
                 with self.assertRaises(SystemExit) as raised:
                     rt.main(list(argv))
                 self.assertEqual(raised.exception.code, 2)

@@ -12,7 +12,8 @@ platform- or domain-specific detail. Keep the change inside the skill it belongs
 ## Invariants
 
 - **Folder names are the skill names.** All skills use lowercase `ds-*` names. `ds-consolidate`
-  and `ds-ui-overhaul` resolve `../ds-deps-upgrade/scripts/review_task.py` and their own `task-profile.json` from
+  and `ds-ui-overhaul` resolve `../ds-deps-upgrade/scripts/review_task.py` (the stdlib reference and
+  fallback) or `ds-skills review-task` (the primary Rust port) and their own `task-profile.json` from
   their location. Renaming or splitting `skills/ds-deps-upgrade` breaks both.
 - **Skills stay self-contained.** A folder must work when copied alone into a global skills root,
   except for the shared fresh-context task scripts above.
@@ -29,10 +30,14 @@ platform- or domain-specific detail. Keep the change inside the skill it belongs
 
 ```sh
 python3 -m unittest discover -s skills/ds-deps-upgrade/tests -t skills/ds-deps-upgrade
+DS_IMPL=rust DS_SKILLS_BIN=crates/ds-skills/target/debug/ds-skills python3 -m unittest discover -s skills/ds-deps-upgrade/tests -t skills/ds-deps-upgrade
 python3 -m unittest discover -s skills/ds-agent-docs/tests -t skills/ds-agent-docs
 cargo test --manifest-path crates/ds-agent-docs/Cargo.toml
 cargo clippy --manifest-path crates/ds-agent-docs/Cargo.toml --all-targets -- -D warnings
 cargo fmt --manifest-path crates/ds-agent-docs/Cargo.toml --check
+cargo test --manifest-path crates/ds-skills/Cargo.toml
+cargo clippy --manifest-path crates/ds-skills/Cargo.toml --all-targets -- -D warnings
+cargo fmt --manifest-path crates/ds-skills/Cargo.toml --check
 bash skills/ds-dev-protocol/tests/smoke.sh
 ```
 

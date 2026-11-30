@@ -12,6 +12,7 @@ under its 5 MB limit; the Python helpers remain the fallback implementation.
 
 ```sh
 python3 -m unittest discover -s skills/ds-deps-upgrade/tests -t skills/ds-deps-upgrade  # ds-deps-upgrade + review_task tests
+DS_IMPL=rust DS_SKILLS_BIN=crates/ds-skills/target/debug/ds-skills python3 -m unittest discover -s skills/ds-deps-upgrade/tests -t skills/ds-deps-upgrade  # the same suite against ds-skills review-task
 python3 -m unittest discover -s skills/ds-agent-docs/tests -t skills/ds-agent-docs  # collector + checker tests
 cargo test --manifest-path crates/ds-agent-docs/Cargo.toml  # Rust CLI tests
 cargo clippy --manifest-path crates/ds-agent-docs/Cargo.toml --all-targets -- -D warnings  # Rust lint gate
@@ -103,7 +104,7 @@ crates/ds-agent-docs/             Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs,
 crates/ds-skills/                Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, pyjson.rs, pytext.rs,
                           routing.rs, task_protocol.rs, review_task.rs, depup.rs, gate.rs, implement.rs,
                           premerge.rs, evals.rs), tests/ (pyjson_tests.rs, routing_diff.rs,
-                          protocol_diff.rs, fixtures/)
+                          protocol_diff.rs, task_protocol_tests.rs, review_task_tests.rs, fixtures/)
 ```
 
 `.githooks/pre-commit` (executable 0755) builds `crates/ds-skills` and keeps `routing.json`, its derived
@@ -112,7 +113,10 @@ crates/ds-skills/                Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, 
 
 ## Invariants
 
-- `skills/ds-deps-upgrade/scripts/review_task.py` resolves sibling skills as
+- `ds-skills review-task` (`crates/ds-skills/src/review_task.rs`, a 1:1 port of
+  `skills/ds-deps-upgrade/scripts/review_task.py`) is the primary fresh-context plan/review helper for
+  `ds-consolidate` and `ds-ui-overhaul`; `scripts/review_task.py` stays the stdlib-only Python 3.9+
+  reference and fallback with the same commands, run layout and gate. Both resolve sibling skills as
   `<parent>/<skill>/task-profile.json`. `ds-consolidate` and `ds-ui-overhaul` depend on that, so the three
   folders (`ds-deps-upgrade`, `ds-consolidate`, `ds-ui-overhaul`) stay siblings and keep their names. No other
   skill loads `task-profile.json`.

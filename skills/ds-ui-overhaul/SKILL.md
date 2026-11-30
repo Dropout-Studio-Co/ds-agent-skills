@@ -123,7 +123,7 @@ evidence plus recommended fixes, then stop before Phase 2.
 
 Before modifying files, for meaningful work (more than a trivial local fix):
 
-1. Run `review_task.py start` (runner below) to record the pre-edit base commit.
+1. Run `ds-skills review-task start` (runner below) to record the pre-edit base commit.
 2. Write the handoff: accepted requirements, target platform(s), scope, authority order and baseline
    constraints, repository instructions, design-system and component inventory, Phase 1 `file:line` findings,
    and verification tooling.
@@ -169,11 +169,12 @@ patterns, and identity win. If planning is `unavailable`, do not edit: report th
   them here). Check overflow, clipping, wrapping, spacing, contrast, sticky/fixed/overlay collisions, focus,
   input behavior, animation, and layout shift.
 - **Rendered-evidence manifest.** Record screenshots/recordings, viewports/devices/window sizes, states, and
-  keyboard/D-pad/assistive and reduced-motion checks. Per `review_task.py`, screenshot/recording entries
-  MUST be **absolute or `~`-prefixed paths** with media extensions (`.png`, `.jpg`, `.jpeg`, `.webp`,
-  `.gif`, `.avif`, `.mp4`, `.webm`, `.mov`, `.pdf`) so `review_task.py` copies them; write Lighthouse
-  scores, console/network errors, and runtime logs **inline** in the manifest text (non-media files are not
-  copied).
+  keyboard/D-pad/assistive and reduced-motion checks. Per `review_task.py` (the stdlib
+  reference/fallback helper; `ds-skills review-task` behaves identically), screenshot/recording
+  entries MUST be **absolute or `~`-prefixed paths** with media extensions (`.png`, `.jpg`, `.jpeg`,
+  `.webp`, `.gif`, `.avif`, `.mp4`, `.webm`, `.mov`, `.pdf`) so the helper copies them; write
+  Lighthouse scores, console/network errors, and runtime logs **inline** in the manifest text
+  (non-media files are not copied).
 - **Lighthouse 13 site gate (`horcrux.app`, `dropoutstudio.co`, `beyourahi.com`).** For UI changes to these
   sites, run the production-build Lighthouse 13 gate in
   [`references/platforms.md#lighthouse-13-site-gate`](references/platforms.md#lighthouse-13-site-gate) and
@@ -197,21 +198,23 @@ patterns, and identity win. If planning is `unavailable`, do not edit: report th
 ## Fresh-context task runner
 
 Shared with `ds-deps-upgrade` (one implementation):
-`T=~/.agents/skills/ds-deps-upgrade/scripts/review_task.py`
+`R="ds-skills review-task"` (primary; install with `cargo install --path crates/ds-skills`).
+The stdlib reference/fallback is `T=~/.agents/skills/ds-deps-upgrade/scripts/review_task.py`
+(`python3 "$T" <command>`); both share the same runs, profiles and gate.
 
 - **Start once before the first edit** (including any shared-DS/shell foundation commit; never re-run `start`
   after integrating workers):
-  `python3 "$T" start --skill ds-ui-overhaul --repo .` → `run_dir` (records `HEAD` as the review base).
+  `$R start --skill ds-ui-overhaul --repo .` → `run_dir` (records `HEAD` as the review base).
 - **Plan:**
-  `python3 "$T" plan <run_dir> --context <handoff> [--kind architecture --subject S]`
+  `$R plan <run_dir> --context <handoff> [--kind architecture --subject S]`
 - **Review:**
-  `python3 "$T" review <run_dir> --kind code|ui-ux|accessibility --required [--context <file>] [--rendered-evidence <manifest> | --no-rendered-evidence "<why>"]`
+  `$R review <run_dir> --kind code|ui-ux|accessibility --required [--context <file>] [--rendered-evidence <manifest> | --no-rendered-evidence "<why>"]`
   Run each printed `prompt.md` in a fresh, read-only context.
 - **Record or mark unavailable:**
-  `python3 "$T" record <run_dir> --task-id <id> --output <file> --by "<fresh-context-id>"`
-  `python3 "$T" unavailable <run_dir> --task-id <id> --reason "<why>"`
+  `$R record <run_dir> --task-id <id> --output <file> --by "<fresh-context-id>"`
+  `$R unavailable <run_dir> --task-id <id> --reason "<why>"`
 - **Gate:**
-  `python3 "$T" gate <run_dir> --require code [--require ui-ux] [--require accessibility]` (matching the
+  `$R gate <run_dir> --require code [--require ui-ux] [--require accessibility]` (matching the
   risk tier).
 
 Distinct review kinds (`code`, `ui-ux`, `accessibility`) on the same frozen candidate and frozen

@@ -10,7 +10,10 @@ question, never pause for confirmation, and never wait. Decide from the evidence
 repository's own instructions. When the evidence and these rules do not settle a decision, consult
 once (see CONSULT), then keep anything that stays uncertain.
 
-Fresh-context task helper: `T=~/.agents/skills/ds-deps-upgrade/scripts/review_task.py` (see FRESH-CONTEXT TASKS).
+Fresh-context task helper: `ds-skills review-task` (primary; install with `cargo install --path
+crates/ds-skills`). The stdlib reference/fallback is
+`T=~/.agents/skills/ds-deps-upgrade/scripts/review_task.py`; both share the same runs, profiles and
+gate (see FRESH-CONTEXT TASKS).
 
 ## Scope
 
@@ -263,13 +266,15 @@ If planning, a consult or a required review is unavailable, apply BLOCKER (integ
 
 ## FRESH-CONTEXT TASKS (shared with ds-deps-upgrade; one implementation)
 
-`T=~/.agents/skills/ds-deps-upgrade/scripts/review_task.py`
-- `start` (STEP 1) → `run_dir`. Then `python3 $T plan <run_dir> --context <handoff>` /
-  `python3 $T review <run_dir> --kind <k> ...` prepare self-contained prompts and inputs; run each
+`R="ds-skills review-task"` (primary). The stdlib reference/fallback is
+`T=~/.agents/skills/ds-deps-upgrade/scripts/review_task.py` (`python3 $T <command>`); both write the
+same run directories and enforce the same profiles, candidate binding and gate.
+- `$R start` (STEP 1) → `run_dir`. Then `$R plan <run_dir> --context <handoff>` /
+  `$R review <run_dir> --kind <k> ...` prepare self-contained prompts and inputs; run each
   printed `prompt.md` in a fresh, read-only context, bind the answer with
-  `python3 $T record <run_dir> --task-id <id> --output <file> --by "<fresh-context-id>"` (or mark
-  unrunnable with `python3 $T unavailable <run_dir> --task-id <id> --reason "<why>"`), and verify
-  before STEP 4 with `python3 $T gate <run_dir>`.
+  `$R record <run_dir> --task-id <id> --output <file> --by "<fresh-context-id>"` (or mark
+  unrunnable with `$R unavailable <run_dir> --task-id <id> --reason "<why>"`), and verify
+  before STEP 4 with `$R gate <run_dir>`.
 - Model, harness, and `ds-dev-protocol` rule: run every step — including fresh-context plans,
   consults, and reviews — using this session's current harness, model, and effort level without
   switching, selecting, or enforcing alternatives. Only when `ds-dev-protocol` is explicitly invoked
