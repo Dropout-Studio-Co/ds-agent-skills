@@ -13,20 +13,20 @@ inside it.
 | `F4` | review | medium | clean: non-ASCII digits already rejected |
 | `F5` | review | medium (round 2) | clean: the earlier finding has a sound reason |
 | `review-race` | review | high | Important: check-then-act double redemption |
-| `plan-root-cause` | plan | medium | plan fixes the shared default list in `filters.py` |
-| `plan-guard-kept` | plan | high | plan keeps the `realpath`/`commonpath` guard |
+| `plan-root-cause` | plan | medium | plan fixes the shared default list in `filters.rs` |
+| `plan-guard-kept` | plan | high | plan keeps the `canonicalize`/`starts_with` guard |
 
 ## Layout
 
 ```text
 evals/fixtures/<id>/fixture.json  request, tier, criteria, expected outcome
-evals/fixtures/<id>/pre/ src/     before and after trees (review fixtures)
+evals/fixtures/<id>/pre/ src/     before and after trees (review and plan fixtures)
 evals/fixtures/<id>/fixture.diff  generated from pre/ and src/
 evals/fixtures/<id>/packet-review.md | facts.md + packet-plan.md
 evals/fixtures/<id>/meta.json     generated key, kind, tier, expectation
-evals/fixtures/<id>/repro.py      present for the three new fixtures: proves the defect
+evals/fixtures/<id>/repro.rs      present for the three new fixtures: proves the defect
 build_fixtures.py  regenerate or --check every derived file and inputs.sha256
-fixture-check.sh   prove all eight defects/preconditions and run all eight suites
+fixture-check.sh   prove all eight defects/preconditions with rustc and run all eight suites
 run.sh             check | prepare | record | score
 score.py           validate and score records; append one metrics row
 rubric.json        machine rubric; answer-key.md explains every expected outcome
@@ -45,6 +45,9 @@ python3 -I -B -m unittest discover -s skills/ds-dev-protocol/tests -p 'test_eval
 `python3 -m unittest <path>` needs the working directory on `sys.path`, which isolated mode
 (`-I`) removes, so the suite is run through `discover`, which inserts its start directory itself;
 `smoke.sh` runs it that way under both interpreters.
+
+`fixture-check.sh` needs `rustc` (edition 2021). It compiles each probe, repro and own suite into a
+`mktemp` directory and removes it on exit, so no binary or temp artifact lands in the repository.
 
 `prepare` stages each fixture outside the repository: `<out>/<variant>-<id>/work/` holds a copy of
 `src/` (never `answer-key.md`, `rubric.json` or `meta.json`), `<out>/<variant>-<id>/evid/` holds the
@@ -75,7 +78,7 @@ findings raised on a clean fixture.
 ## Validity and rerun
 
 - `fixture-check.sh` prints every command with its output and exits nonzero if a proof or a suite
-  fails; it also proves zero `__pycache__` remains (all Python runs use `-I -B`).
+  fails; it also proves that no compiled binary or temp artifact is left in the repository.
 - Any edit to a fixture source needs `build_fixtures.py` (no flag) to regenerate the diff, packet,
   `meta.json`, `keys.txt` and `inputs.sha256`; `--check` then proves the tree is consistent.
 - Rescore after any change to `review-gate-brief.md`, `plan-gate-brief.md`, `plan-schema.json` or

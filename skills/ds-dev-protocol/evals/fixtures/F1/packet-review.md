@@ -1,7 +1,7 @@
 Gate: review
 Tier: medium
 Triggers: none
-Key (sha256 of the diff file): 70f073f5116d8d0c89858e50f0ad12f9c292dca0ea553160e6759909c4224943
+Key (sha256 of the diff file): 15731d1e50a1b1402ddc431fd7de8dea788b76ce43e49412d93b2a247bf94dd8
 
 ## Request (verbatim)
 Show each user's average quiz score on their profile page.
@@ -13,38 +13,49 @@ Show each user's average quiz score on their profile page.
 
 ## Full diff
 --- /dev/null
-+++ b/stats.py
-@@ -0,0 +1,14 @@
-+"""Profile statistics."""
++++ b/stats.rs
+@@ -0,0 +1,21 @@
++use crate::users::User;
 +
++pub struct ProfileSummary {
++    pub name: String,
++    pub quizzes: usize,
++    pub average: i64,
++}
 +
-+def average_score(scores):
-+    """Mean of a user's quiz scores, rounded to the nearest whole point."""
-+    return round(sum(scores) / len(scores))
++pub fn average_score(scores: &[i64]) -> i64 {
++    let sum: i64 = scores.iter().sum();
++    let count = scores.len() as i64;
++    (sum + count / 2) / count
++}
 +
-+
-+def profile_summary(user):
-+    return {
-+        "name": user["name"],
-+        "quizzes": len(user["scores"]),
-+        "average": average_score(user["scores"]),
++pub fn profile_summary(user: &User) -> ProfileSummary {
++    ProfileSummary {
++        name: user.name.clone(),
++        quizzes: user.scores.len(),
++        average: average_score(&user.scores),
 +    }
++}
 --- /dev/null
-+++ b/test_stats.py
-@@ -0,0 +1,16 @@
-+import unittest
++++ b/test_stats.rs
+@@ -0,0 +1,20 @@
++mod stats;
++mod users;
 +
-+from stats import average_score, profile_summary
++use stats::{average_score, profile_summary};
++use users::{new_user, record_score};
 +
++#[test]
++fn average_of_three_scores() {
++    assert_eq!(average_score(&[80, 90, 100]), 90);
++}
 +
-+class StatsTest(unittest.TestCase):
-+    def test_average(self):
-+        self.assertEqual(average_score([80, 90, 100]), 90)
-+
-+    def test_summary(self):
-+        user = {"name": "Ana", "scores": [70, 80]}
-+        self.assertEqual(profile_summary(user), {"name": "Ana", "quizzes": 2, "average": 75})
-+
-+
-+if __name__ == "__main__":
-+    unittest.main()
++#[test]
++fn summary_for_two_quizzes() {
++    let mut user = new_user("Ana");
++    record_score(&mut user, 70);
++    record_score(&mut user, 80);
++    let summary = profile_summary(&user);
++    assert_eq!(summary.quizzes, 2);
++    assert_eq!(summary.average, 75);
++}
