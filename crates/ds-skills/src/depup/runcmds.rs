@@ -72,7 +72,7 @@ pub fn run_start(repo: Option<&str>, mode: &str, run_id: Option<&str>) -> Result
             "upgrade mode needs a Git repository for isolation and rollback".to_string(),
         ));
     }
-    let run_id = match run_id {
+    let run_id = match run_id.filter(|value| !value.is_empty()) {
         Some(value) => value.to_string(),
         None => format!("{}-{}", utc_stamp(), random_hex(6)),
     };
@@ -286,10 +286,12 @@ pub fn run_step(
         }
     }
 
-    let steps = journal
-        .get_mut("steps")
-        .and_then(Value::as_array_mut)
-        .expect("journal steps");
+    if journal.get("steps").is_none_or(|value| !value.is_array()) {
+        set_field(&mut journal, "steps", array(Vec::new()));
+    }
+    let Some(steps) = journal.get_mut("steps").and_then(Value::as_array_mut) else {
+        return Err(Refusal::new("journal steps is not an array".to_string()));
+    };
     let position = steps
         .iter()
         .position(|step| get_str(step, "id") == Some(id));
@@ -298,7 +300,10 @@ pub fn run_step(
         None => {
             steps.push(object(vec![
                 ("id", text(id)),
-                ("title", text(title.unwrap_or(id))),
+                (
+                    "title",
+                    text(title.filter(|value| !value.is_empty()).unwrap_or(id)),
+                ),
                 ("status", text("pending")),
                 ("dangerous", boolean(dangerous)),
                 ("created", text(task_protocol::now())),
@@ -311,7 +316,7 @@ pub fn run_step(
     {
         let step = &mut steps[step_index];
         if let Some(map) = step.as_object_mut() {
-            if let Some(title) = title {
+            if let Some(title) = title.filter(|value| !value.is_empty()) {
                 map.insert("title".to_string(), text(title));
             }
             if dangerous {
@@ -326,7 +331,7 @@ pub fn run_step(
                     items.push(text(item));
                 }
             }
-            if let Some(note) = note
+            if let Some(note) = note.filter(|value| !value.is_empty())
                 && let Some(Value::Array(items)) = map.get_mut("notes")
             {
                 items.push(text(note));
@@ -343,7 +348,7 @@ pub fn run_step(
 
 /// `depup.cmd_run_status`.
 pub fn run_status(run: Option<&str>, repo: Option<&str>) -> Result<Value, Refusal> {
-    if let Some(run) = run {
+    if let Some(run) = run.filter(|value| !value.is_empty()) {
         let run_dir = run_dir_for(run)?;
         let journal = load_journal(&run_dir)?;
         return Ok(summarize_journal(&run_dir, &journal));
@@ -479,7 +484,7 @@ pub fn run_worktree(
     let upstream = upstream_default(&root);
     let mut base: Option<String> = None;
     let mut base_source: Option<String> = None;
-    if let Some(value) = base_arg {
+    if let Some(value) = base_arg.filter(|value| !value.is_empty()) {
         base = Some(value.to_string());
         base_source = Some("explicit --base".to_string());
     } else if base_source_arg == "head" {
@@ -532,7 +537,10 @@ pub fn run_worktree(
                     base_source = Some(format!("fetched upstream/{upstream_branch}"));
                 } else {
                     let text = out_or_error(&fetched.stderr, fetched.error.as_ref());
-                    warnings.push(format!("upstream fetch failed: {}", take200(text)));
+                    warnings.push(format!(
+                        "upstream fetch failed: {}",
+                        take200(task_protocol::py_strip(text))
+                    ));
                 }
             }
         }
@@ -602,7 +610,10 @@ pub fn run_worktree(
                 base_source = Some(format!("fetched {remote}/{upstream_branch}"));
             } else {
                 let text = out_or_error(&fetched.stderr, fetched.error.as_ref());
-                warnings.push(format!("upstream fetch failed: {}", take200(text)));
+                warnings.push(format!(
+                    "upstream fetch failed: {}",
+                    take200(task_protocol::py_strip(text))
+                ));
             }
         }
         if base.is_none() {
@@ -791,7 +802,7 @@ pub fn run_worker(run: &str, domain: &str, base_arg: Option<&str>) -> Result<Val
             path_string(&path)
         )));
     }
-    let base = if let Some(value) = base_arg {
+    let base = if let Some(value) = base_arg.filter(|value| !value.is_empty()) {
         let resolved = task_protocol::git(
             &root,
             &[

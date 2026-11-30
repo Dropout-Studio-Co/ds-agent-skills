@@ -1,4 +1,4 @@
-//! Report assembly, the PASS gate and the summary renderer.
+//! Report assembly and summary rendering.
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
@@ -14,7 +14,7 @@ use super::util::{
     py_display, py_repr_value, text, truthy,
 };
 
-/// HEAD of the owned worktree when it is clean and mid-operation-free.
+/// Clean owned worktree HEAD.
 pub fn candidate_head(journal: &Value) -> Option<String> {
     let worktree = get_str(journal, "worktree").filter(|value| !value.is_empty())?;
     if !Path::new(worktree).is_dir() {
@@ -32,7 +32,7 @@ pub fn candidate_head(journal: &Value) -> Option<String> {
     }
 }
 
-/// `depup.bound_evidence`: a run-local receipt bound to this exact candidate.
+/// A run-local receipt bound to this exact candidate.
 #[allow(clippy::too_many_arguments)]
 pub fn bound_evidence(
     run_dir: &Path,
@@ -92,7 +92,7 @@ fn resolve_run_path(run_dir: &Path, reference: &str) -> std::path::PathBuf {
     }
 }
 
-/// `depup.safe_repeat_evidence`: a structured safe-to-repeat analysis.
+/// A structured safe-to-repeat analysis.
 pub fn safe_repeat_evidence(
     run_dir: &Path,
     journal: &Value,
@@ -153,7 +153,6 @@ pub fn run_review_entries(run_dir: &Path) -> Vec<Value> {
     entries_under(&run_dir.join("reviews"))
 }
 
-/// `depup.planning_entries`.
 pub fn planning_entries(run_dir: &Path) -> Vec<Value> {
     entries_under(&run_dir.join("plans"))
 }
@@ -211,7 +210,6 @@ fn review_key(review: &Value, index: usize) -> String {
     }
 }
 
-/// `depup.build_report`.
 pub fn build_report(run_dir: &Path, journal: &Value, supplied: &Map<String, Value>) -> Value {
     let run_id = get_str(journal, "run_id").unwrap_or("");
     let mode = get_str(journal, "mode").unwrap_or("");
@@ -808,8 +806,9 @@ pub fn render_summary(report: &Value) -> String {
         for item in items {
             if item.is_object() {
                 let body = get(&item, "summary")
-                    .or_else(|| get(&item, "name"))
-                    .or_else(|| get(&item, "check"))
+                    .filter(|value| truthy(value))
+                    .or_else(|| get(&item, "name").filter(|value| truthy(value)))
+                    .or_else(|| get(&item, "check").filter(|value| truthy(value)))
                     .map(py_display)
                     .unwrap_or_else(|| json_compact(&item));
                 let extra = ["result", "severity", "url"]
@@ -843,8 +842,9 @@ pub fn render_summary(report: &Value) -> String {
         lines.push(String::new());
         for plan in plans {
             let how = get(&plan, "planner")
-                .or_else(|| get(&plan, "reason"))
-                .or_else(|| get(&plan, "status"))
+                .filter(|value| truthy(value))
+                .or_else(|| get(&plan, "reason").filter(|value| truthy(value)))
+                .or_else(|| get(&plan, "status").filter(|value| truthy(value)))
                 .map(py_display)
                 .unwrap_or_default();
             lines.push(format!(
@@ -867,8 +867,9 @@ pub fn render_summary(report: &Value) -> String {
         lines.push(String::new());
         for review in reviews {
             let how = get(&review, "reviewer")
-                .or_else(|| get(&review, "reason"))
-                .or_else(|| get(&review, "status"))
+                .filter(|value| truthy(value))
+                .or_else(|| get(&review, "reason").filter(|value| truthy(value)))
+                .or_else(|| get(&review, "status").filter(|value| truthy(value)))
                 .map(py_display)
                 .unwrap_or_default();
             lines.push(format!(
@@ -881,7 +882,10 @@ pub fn render_summary(report: &Value) -> String {
                     ""
                 },
                 display(get(&review, "status")),
-                get(&review, "verdict").map(py_display).unwrap_or_default(),
+                get(&review, "verdict")
+                    .filter(|value| truthy(value))
+                    .map(py_display)
+                    .unwrap_or_default(),
             ));
         }
     }
@@ -922,17 +926,16 @@ fn display(value: Option<&Value>) -> String {
     }
 }
 
-/// Small helper used by the report command: the JSON text written to report.json.
 pub fn report_text(report: &Value) -> String {
     super::util::json_indent_newline(report)
 }
 
-/// Refusal helper kept next to the report code for callers.
+/// Refusal helper for report callers.
 pub fn report_refusal(message: impl Into<String>) -> Refusal {
     Refusal::new(message)
 }
 
-/// `path_string` as the run directory text callers print.
+/// `path_string` for the run directory.
 pub fn run_dir_text(run_dir: &Path) -> String {
     path_string(run_dir)
 }
@@ -963,5 +966,25 @@ mod tests {
         assert!(summary.starts_with("# Dependency upgrade: PLAN"));
         assert!(summary.contains("`demo/RUN1`"));
         fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn render_summary_skips_null_and_empty_optional_fields() {
+        let item = object(vec![
+            ("summary", Value::Null),
+            ("name", text("")),
+            ("kind", text("review")),
+            ("subject", text("deps")),
+            ("status", text("done")),
+            ("reviewer", text("")),
+            ("verdict", Value::Null),
+        ]);
+        let report = object(vec![
+            ("risks", array(vec![item.clone()])),
+            ("reviews", array(vec![item])),
+        ]);
+        let summary = render_summary(&report);
+        assert!(summary.contains("\"summary\": null"));
+        assert!(!summary.contains("None"));
     }
 }

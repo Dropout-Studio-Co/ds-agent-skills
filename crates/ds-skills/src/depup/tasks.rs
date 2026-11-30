@@ -53,7 +53,7 @@ fn review_target(
             kinds_message(KINDS)
         )));
     }
-    let raw_subject = match subject_arg {
+    let raw_subject = match subject_arg.filter(|value| !value.is_empty()) {
         Some(value) => Some(value.to_string()),
         None => {
             if kind == "critical" {
@@ -102,7 +102,7 @@ pub fn review_prepare(
     let entry_path = review_dir.join("entry.json");
     let (existing, _) = task_protocol::read_json(&entry_path);
     let existing = existing.filter(Value::is_object);
-    let context_text = context_arg.map(|path| {
+    let context_text = context_arg.filter(|value| !value.is_empty()).map(|path| {
         task_protocol::redact_text(&task_protocol::read_text(Path::new(path)).unwrap_or_default())
     });
     let context_sha = context_text.as_deref().map(sha256_text);
@@ -450,7 +450,7 @@ pub fn planning_prepare(
             kinds_message(PLAN_KINDS)
         )));
     }
-    let raw_subject = match subject_arg {
+    let raw_subject = match subject_arg.filter(|value| !value.is_empty()) {
         Some(value) => Some(value.to_string()),
         None => {
             if kind == "plan" {
@@ -816,6 +816,22 @@ mod tests {
         ]);
         assert_eq!(planning_target(&without_tree), "/repo");
         fs::remove_dir_all(&worktree).expect("cleanup");
+    }
+
+    #[test]
+    fn empty_optional_flags_are_treated_as_unset() {
+        let (repo, run_dir) = scratch_run("empty");
+        let context = run_dir.join("journal.json");
+        let out = planning_prepare(
+            &path_string(&run_dir),
+            "plan",
+            Some(""),
+            &path_string(&context),
+            false,
+        )
+        .expect("planning");
+        assert_eq!(get_str(&out, "subject"), Some("upgrade"));
+        cleanup(&repo, &run_dir);
     }
 
     #[test]

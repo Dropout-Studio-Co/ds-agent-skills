@@ -132,7 +132,9 @@ pub fn npm_outdated(
             if !item.is_object() {
                 continue;
             }
-            let key = get(item, "packageName").or_else(|| get(item, "name"));
+            let key = get(item, "packageName")
+                .filter(|value| truthy(value))
+                .or_else(|| get(item, "name").filter(|value| truthy(value)));
             if let Some(Value::String(key)) = key {
                 mapping.insert(key.clone(), item.clone());
             }

@@ -259,7 +259,7 @@ fn report_command(run: &str, input: Option<&str>, copy_to: Option<&str>) -> Resu
     out.insert("corrections".to_string(), corrections);
     out.insert("report".to_string(), text(path_string(&report_path)));
     out.insert("summary".to_string(), text(path_string(&summary_path)));
-    if let Some(target) = copy_to {
+    if let Some(target) = copy_to.filter(|value| !value.is_empty()) {
         let repo_root = PathBuf::from(
             journal
                 .get("repo_root")
@@ -356,5 +356,16 @@ mod tests {
         assert!(copy_evidence(&run, &path_string(&repo.join("evidence")), &repo).is_err());
         assert!(copy_evidence(&run, &path_string(&run.join("evidence")), &repo).is_err());
         fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn empty_copy_to_flag_does_not_copy_evidence() {
+        let repo = std::env::temp_dir().join(format!("depup-cli-{}", std::process::id()));
+        let run = crate::depup::state::repo_state_dir(&repo).join("run");
+        fs::create_dir_all(&run).expect("run");
+        fs::write(run.join("journal.json"), "{}").expect("journal");
+        let out = report_command(&path_string(&run), None, Some("")).expect("report");
+        assert!(out.get("copied_to").is_none());
+        let _ = fs::remove_dir_all(crate::depup::state::repo_state_dir(&repo));
     }
 }
