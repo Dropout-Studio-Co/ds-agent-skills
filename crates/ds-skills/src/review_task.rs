@@ -24,7 +24,7 @@ use regex::Regex;
 use serde_json::{Map, Value};
 
 use crate::pyjson::{self, DumpOpts};
-use crate::pytext::py_strip;
+use crate::pytext::{py_str as python_str, py_strip};
 use crate::task_protocol as tp;
 
 /// Validate one skill or run identifier.
@@ -336,16 +336,9 @@ fn truthy(value: Option<&Value>) -> bool {
     }
 }
 
-/// Python's `str(value)` for the small set of scalar shapes journals hold.
+/// Python's `str(value)` for an optional JSON value: `None` prints like `None`.
 fn py_str(value: Option<&Value>) -> String {
-    match value {
-        None | Some(Value::Null) => "None".to_string(),
-        Some(Value::String(text)) => text.clone(),
-        Some(Value::Bool(true)) => "True".to_string(),
-        Some(Value::Bool(false)) => "False".to_string(),
-        Some(Value::Number(number)) => number.to_string(),
-        Some(other) => other.to_string(),
-    }
+    value.map_or_else(|| "None".to_string(), python_str)
 }
 
 fn write_json(path: &Path, value: &Value) -> Result<(), Failure> {
@@ -964,9 +957,17 @@ fn cmd_review(args: &ReviewArgs) -> Result<Value, Failure> {
         )));
     };
     let subject = tp::clean_label(args.subject.as_deref().or(Some("candidate")), "--subject")?;
+    let rendered_evidence = args
+        .rendered_evidence
+        .as_deref()
+        .filter(|value| !py_strip(value).is_empty());
+    let no_rendered_evidence = args
+        .no_rendered_evidence
+        .as_deref()
+        .filter(|value| !py_strip(value).is_empty());
     let root = PathBuf::from(run_meta(&meta, "repo_root")?);
     if field_str(spec, "rendered_evidence") == Some("required") {
-        if args.rendered_evidence.is_some() == args.no_rendered_evidence.is_some() {
+        if rendered_evidence.is_some() == no_rendered_evidence.is_some() {
             return Err(refused(format!(
                 concat!(
                     "a {} review needs exactly one of --rendered-evidence <manifest> (real rendered ",
@@ -975,7 +976,7 @@ fn cmd_review(args: &ReviewArgs) -> Result<Value, Failure> {
                 args.kind
             )));
         }
-        if let Some(manifest) = &args.rendered_evidence {
+        if let Some(manifest) = rendered_evidence {
             let text = tp::read_text(Path::new(manifest)).unwrap_or_default();
             if py_strip(&text).is_empty() {
                 return Err(refused(
@@ -1020,7 +1021,7 @@ fn cmd_review(args: &ReviewArgs) -> Result<Value, Failure> {
     let mut inputs: Vec<(String, String, String)> = Vec::new();
     for (label, path) in [
         ("context", args.context.as_deref()),
-        ("rendered", args.rendered_evidence.as_deref()),
+        ("rendered", rendered_evidence),
     ] {
         if let Some(path) = path {
             let text = tp::redact_text(&tp::read_text(Path::new(path)).unwrap_or_default());
@@ -1031,7 +1032,7 @@ fn cmd_review(args: &ReviewArgs) -> Result<Value, Failure> {
             inputs.push((label.to_string(), extension, text));
         }
     }
-    if let Some(why) = &args.no_rendered_evidence {
+    if let Some(why) = no_rendered_evidence {
         inputs.push((
             "rendered".to_string(),
             ".txt".to_string(),
@@ -1061,7 +1062,7 @@ fn cmd_review(args: &ReviewArgs) -> Result<Value, Failure> {
     }
     let mut rendered_files: Vec<PathBuf> = Vec::new();
     for (label, _, text) in &inputs {
-        if label == "rendered" && args.rendered_evidence.is_some() {
+        if label == "rendered" && rendered_evidence.is_some() {
             rendered_files = eligible_rendered_paths(text);
         }
     }
@@ -1126,7 +1127,7 @@ fn cmd_review(args: &ReviewArgs) -> Result<Value, Failure> {
             _ => "Rendered/browser evidence manifest",
         };
         extras.push((description.to_string(), path));
-        if label == "rendered" && args.rendered_evidence.is_some() {
+        if label == "rendered" && rendered_evidence.is_some() {
             let (copied, _) = copy_rendered_files(text, &task_dir)?;
             for (source, target) in &copied {
                 extras.push((
@@ -1177,7 +1178,7 @@ fn cmd_review(args: &ReviewArgs) -> Result<Value, Failure> {
         || existing_map
             .as_ref()
             .is_some_and(|existing| truthy(field(existing, "required")));
-    let rendered_evidence = match (&args.rendered_evidence, &args.no_rendered_evidence) {
+    let rendered_evidence = match (rendered_evidence, no_rendered_evidence) {
         (Some(_), _) => Value::String("manifest".to_string()),
         (None, Some(why)) => Value::String(format!("none: {}", tp::redact_text(why))),
         (None, None) => Value::Null,
@@ -1750,7 +1751,7 @@ fn git_inventory(repo: &Path, main_ref: &str, locations: &[PathBuf], with_prs: b
         let pr_handle = with_prs.then(|| scope.spawn(|| gh_pr_list(repo)));
         let mut parts: Vec<String> = Vec::new();
         parts.push(format!(
-            "# Git inventory of {} against {} (collected by ds-skills review-task, read-only)\n",
+            "# Git inventory of {} against {} (collected by review_task.py, read-only)\n",
             repo.display(),
             main_ref
         ));
@@ -1995,7 +1996,11 @@ fn copy_rendered_files(
             .join(format!("{:02}-{name}", copied.len() + 1));
         let parent = target.parent().unwrap_or(task_dir);
         fs::create_dir_all(parent).map_err(|error| io_failure(parent, &error))?;
-        fs::copy(&path, &target).map_err(|error| io_failure(&target, &error))?;
+        let bytes = fs::read(&path).map_err(|error| io_failure(&path, &error))?;
+        if target.exists() {
+            fs::remove_file(&target).map_err(|error| io_failure(&target, &error))?;
+        }
+        fs::write(&target, &bytes).map_err(|error| io_failure(&target, &error))?;
         digest.update(
             format!(
                 "{}\0{}\0",

@@ -266,15 +266,17 @@ If planning, a consult or a required review is unavailable, apply BLOCKER (integ
 
 ## FRESH-CONTEXT TASKS (shared with ds-deps-upgrade; one implementation)
 
-`R="ds-skills review-task"` (primary). The stdlib reference/fallback is
-`T=~/.agents/skills/ds-deps-upgrade/scripts/review_task.py` (`python3 $T <command>`); both write the
+`ds-skills review-task` is primary. The stdlib reference/fallback is
+`T=~/.agents/skills/ds-deps-upgrade/scripts/review_task.py` (`python3 "$T" <command>`); both write the
 same run directories and enforce the same profiles, candidate binding and gate.
-- `$R start` (STEP 1) → `run_dir`. Then `$R plan <run_dir> --context <handoff>` /
-  `$R review <run_dir> --kind <k> ...` prepare self-contained prompts and inputs; run each
-  printed `prompt.md` in a fresh, read-only context, bind the answer with
-  `$R record <run_dir> --task-id <id> --output <file> --by "<fresh-context-id>"` (or mark
-  unrunnable with `$R unavailable <run_dir> --task-id <id> --reason "<why>"`), and verify
-  before STEP 4 with `$R gate <run_dir>`.
+- `ds-skills review-task start` (STEP 1) → `run_dir`. Then
+  `ds-skills review-task plan <run_dir> --context <handoff>` /
+  `ds-skills review-task review <run_dir> --kind <k> ...` prepare self-contained prompts and inputs;
+  run each printed `prompt.md` in a fresh, read-only context, bind the answer with
+  `ds-skills review-task record <run_dir> --task-id <id> --output <file> --by "<fresh-context-id>"`
+  (or mark unrunnable with
+  `ds-skills review-task unavailable <run_dir> --task-id <id> --reason "<why>"`), and verify
+  before STEP 4 with `ds-skills review-task gate <run_dir>`.
 - Model, harness, and `ds-dev-protocol` rule: run every step — including fresh-context plans,
   consults, and reviews — using this session's current harness, model, and effort level without
   switching, selecting, or enforcing alternatives. Only when `ds-dev-protocol` is explicitly invoked

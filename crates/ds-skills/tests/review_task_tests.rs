@@ -4,11 +4,13 @@
 //! seams under test are the documented exit codes, JSON payloads and files.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 const BIN: &str = env!("CARGO_BIN_EXE_ds-skills");
 
@@ -143,6 +145,10 @@ impl Drop for Harness {
 
 fn py_strip(text: &str) -> String {
     text.trim().to_string()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 fn git(cwd: &Path, args: &[&str]) -> String {
@@ -591,6 +597,7 @@ fn rendered_media_allowlist_and_secret_exclusion() {
     fs::create_dir_all(&evidence).expect("create evidence");
     let shot = evidence.join("mobile.png");
     fs::write(&shot, "PNGDATA").expect("write screenshot");
+    fs::set_permissions(&shot, fs::Permissions::from_mode(0o444)).expect("read-only screenshot");
     let huge = evidence.join("huge.png");
     fs::write(&huge, vec![b'x'; 15 * 1024 * 1024 + 1]).expect("write oversized");
     let secret = evidence.join(".dev.vars");
@@ -638,6 +645,19 @@ fn rendered_media_allowlist_and_secret_exclusion() {
     let (code, entry) = record(&harness, &run, &review, &good);
     assert_eq!(code, 0);
     assert_eq!(text(&entry, "rendered_evidence"), "manifest");
+
+    let (code, rerun) = prepare_review(
+        &harness,
+        &run,
+        &[
+            "--kind",
+            "ui-ux",
+            "--rendered-evidence",
+            &manifest.to_string_lossy(),
+            "--rerun",
+        ],
+    );
+    assert_eq!(code, 0, "read-only rendered files survive a rerun: {rerun}");
 
     let (_, no_render) = prepare_review(
         &harness,
@@ -757,6 +777,84 @@ fn git_inventory_is_deterministic_and_drift_blocks_the_gate() {
         problem_text(&gate).contains("changed since the review"),
         "drift must block: {gate}"
     );
+}
+
+#[test]
+fn git_inventory_header_matches_the_python_reference_and_binds_the_gate() {
+    let harness = Harness::new();
+    let repo = &harness.repo;
+    git(repo, &["checkout", "-q", "-b", "feature"]);
+    fs::write(repo.join("feature.js"), "UNIQUE-PATCH-LINE\n").expect("write feature");
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "-qm", "feature work"]);
+    git(repo, &["checkout", "-q", "main"]);
+
+    let run = harness.start("ds-consolidate");
+    let meta: Value =
+        serde_json::from_str(&fs::read_to_string(run.join("run.json")).expect("run.json"))
+            .expect("run.json is JSON");
+    let repo_root = text(&meta, "repo_root");
+    let ledger = harness.write("ledger.md", "feature: proven in main\n");
+    let (code, review) = prepare_review(
+        &harness,
+        &run,
+        &[
+            "--kind",
+            "reconciliation",
+            "--context",
+            &ledger.to_string_lossy(),
+            "--required",
+        ],
+    );
+    assert_eq!(code, 0, "review failed: {review}");
+    let directory = entry_dir(&review);
+    let inventory = fs::read_to_string(directory.join("git-inventory.md")).expect("inventory");
+    let expected = format!(
+        "# Git inventory of {repo_root} against main (collected by review_task.py, read-only)\n"
+    );
+    assert_eq!(
+        inventory.lines().next().map(|line| format!("{line}\n")),
+        Some(expected),
+        "the header must stay byte-identical to review_task.py so task ids and inventory hashes agree"
+    );
+    let entry: Value = serde_json::from_str(
+        &fs::read_to_string(directory.join("entry.json")).expect("entry.json"),
+    )
+    .expect("entry.json is JSON");
+    let inventory_sha = entry["inventory"]["sha256"]
+        .as_str()
+        .expect("review entry records the inventory sha256");
+    assert_eq!(
+        inventory_sha,
+        sha256_hex(inventory.as_bytes()),
+        "the recorded hash must be the hash of the reviewed inventory"
+    );
+
+    let output = harness.write("good.md", GOOD);
+    let (code, recorded) = record(&harness, &run, &review, &output);
+    assert_eq!(code, 0, "record failed: {recorded}");
+    assert_eq!(text(&recorded, "status"), "completed");
+    let (code, gate) = harness.json(&["gate", &run.to_string_lossy()]);
+    assert_eq!(code, 0, "inventory-bound review passes the gate: {gate}");
+    assert!(flag(&gate, "ok"));
+}
+
+#[test]
+fn blank_rendered_evidence_options_refuse() {
+    let harness = Harness::new();
+    let run = harness.start("ds-ui-overhaul");
+    for flag_name in ["--rendered-evidence", "--no-rendered-evidence"] {
+        for value in ["", "   "] {
+            let (code, refused) =
+                prepare_review(&harness, &run, &["--kind", "ui-ux", flag_name, value]);
+            assert_eq!(code, 1, "{flag_name} {value:?} must be refused: {refused}");
+            assert!(flag(&refused, "refused"));
+            assert!(
+                text(&refused, "error").contains("--rendered-evidence"),
+                "{flag_name} {value:?}: {refused}"
+            );
+        }
+    }
 }
 
 #[test]

@@ -198,23 +198,23 @@ patterns, and identity win. If planning is `unavailable`, do not edit: report th
 ## Fresh-context task runner
 
 Shared with `ds-deps-upgrade` (one implementation):
-`R="ds-skills review-task"` (primary; install with `cargo install --path crates/ds-skills`).
+`ds-skills review-task` is primary (install with `cargo install --path crates/ds-skills`).
 The stdlib reference/fallback is `T=~/.agents/skills/ds-deps-upgrade/scripts/review_task.py`
 (`python3 "$T" <command>`); both share the same runs, profiles and gate.
 
 - **Start once before the first edit** (including any shared-DS/shell foundation commit; never re-run `start`
   after integrating workers):
-  `$R start --skill ds-ui-overhaul --repo .` → `run_dir` (records `HEAD` as the review base).
+  `ds-skills review-task start --skill ds-ui-overhaul --repo .` → `run_dir` (records `HEAD` as the review base).
 - **Plan:**
-  `$R plan <run_dir> --context <handoff> [--kind architecture --subject S]`
+  `ds-skills review-task plan <run_dir> --context <handoff> [--kind architecture --subject S]`
 - **Review:**
-  `$R review <run_dir> --kind code|ui-ux|accessibility --required [--context <file>] [--rendered-evidence <manifest> | --no-rendered-evidence "<why>"]`
+  `ds-skills review-task review <run_dir> --kind code|ui-ux|accessibility --required [--context <file>] [--rendered-evidence <manifest> | --no-rendered-evidence "<why>"]`
   Run each printed `prompt.md` in a fresh, read-only context.
 - **Record or mark unavailable:**
-  `$R record <run_dir> --task-id <id> --output <file> --by "<fresh-context-id>"`
-  `$R unavailable <run_dir> --task-id <id> --reason "<why>"`
+  `ds-skills review-task record <run_dir> --task-id <id> --output <file> --by "<fresh-context-id>"`
+  `ds-skills review-task unavailable <run_dir> --task-id <id> --reason "<why>"`
 - **Gate:**
-  `$R gate <run_dir> --require code [--require ui-ux] [--require accessibility]` (matching the
+  `ds-skills review-task gate <run_dir> --require code [--require ui-ux] [--require accessibility]` (matching the
   risk tier).
 
 Distinct review kinds (`code`, `ui-ux`, `accessibility`) on the same frozen candidate and frozen
