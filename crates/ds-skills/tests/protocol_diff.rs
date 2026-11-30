@@ -829,6 +829,171 @@ fn gate_args(
     built
 }
 
+/// Run a plan gate whose packet carries `packet` (with `{key}`/`{head}`
+/// placeholders) while `--source` points at `body`, and require a refusal that
+/// logs `reason` before any T3 call.
+fn plan_effort_refusal(
+    sandbox: &Sandbox,
+    label: &str,
+    packet: &str,
+    body: &str,
+    reason: &str,
+    failures: &mut Vec<String>,
+) -> Outcome {
+    let pristine = sandbox.pristine();
+    let evid = pristine.join("evid");
+    fs::write(evid.join("facts.md"), body).expect("facts");
+    let key = sha(&evid.join("facts.md"));
+    let head = git_stdout(&pristine.join("repo"), &["rev-parse", "HEAD"]);
+    fs::write(
+        evid.join("packet-plan.md"),
+        packet.replace("{key}", &key).replace("{head}", &head),
+    )
+    .expect("packet");
+    let built = gate_args(
+        sandbox,
+        "plan",
+        "medium",
+        &key,
+        &[(
+            "--source",
+            sandbox.work().join("evid/facts.md").display().to_string(),
+        )],
+    );
+    let python = compare(
+        sandbox,
+        label,
+        "gate_lib.py",
+        "gate",
+        &built,
+        true,
+        failures,
+    );
+    assert_eq!(python.code, Some(2), "{label}: {}", python.stderr);
+    let log = python
+        .files
+        .iter()
+        .find(|(name, _)| name == "evid/gates.log")
+        .map(|(_, text)| text)
+        .expect("a refused gate logs a row");
+    let row: Value = serde_json::from_str(log.lines().last().expect("a row")).expect("row is JSON");
+    assert_eq!(row["reason"], reason, "{label}");
+    assert!(
+        !python
+            .files
+            .iter()
+            .any(|(name, _)| name == "fake/calls.log"),
+        "{label}: the Effort check must run before any T3 call"
+    );
+    python
+}
+
+/// Run a plan gate whose packet appends `body` after its headers, with the T3
+/// fakes completing the run, and return the Python outcome.
+fn plan_effort_control(
+    sandbox: &Sandbox,
+    label: &str,
+    body: &str,
+    header_effort: Option<&str>,
+    verified_effort: &str,
+    extra: &[(&str, String)],
+    failures: &mut Vec<String>,
+) -> Outcome {
+    let contracts = Contracts::load();
+    let pristine = sandbox.pristine();
+    let evid = pristine.join("evid");
+    fs::write(evid.join("facts.md"), body).expect("facts");
+    let key = sha(&evid.join("facts.md"));
+    let head = git_stdout(&pristine.join("repo"), &["rev-parse", "HEAD"]);
+    let effort_line = header_effort
+        .map(|value| format!("Effort: {value}\n"))
+        .unwrap_or_default();
+    fs::write(
+        evid.join("packet-plan.md"),
+        format!("Gate: plan\nTier: medium\n{effort_line}key: {key}\nhead: {head}\n{body}"),
+    )
+    .expect("packet");
+    let record = json!({
+        "gate": "plan",
+        "tier": "medium",
+        "acceptance_criteria": ["a"],
+        "design": "d",
+        "files": ["f.txt"],
+        "tests": ["t"],
+        "risks": [],
+        "rollback": "r",
+    });
+    fs::write(
+        evid.join("rec.json"),
+        format!("{}\n", serde_json::to_string(&record).expect("record")),
+    )
+    .expect("record");
+    fake(
+        sandbox,
+        "t3_thread_read",
+        envelope(json!({
+            "thread": {
+                "threadId": "child-1",
+                "status": "completed",
+                "latestRunId": "run-1",
+                "parentThreadId": "parent-1",
+                "providerInstanceId": "neon-a",
+                "model": contracts.model.clone(),
+            },
+            "recentRuns": [{
+                "runId": "run-1",
+                "status": "completed",
+                "providerInstanceId": "neon-a",
+                "model": contracts.model.clone(),
+                "executedModel": contracts.model.clone(),
+            }],
+            "items": [{
+                "type": "assistant_message",
+                "itemId": "it-1",
+                "text": serde_json::to_string(&record).expect("text"),
+            }],
+            "usage": {"inputTokens": 10, "outputTokens": 5, "costUsd": 0},
+        })),
+    );
+    fake(
+        sandbox,
+        "t3_thread_configure",
+        envelope(json!({"modelSelection": {
+            "instanceId": "neon-a",
+            "model": contracts.model,
+            "options": [{"id": contracts.option, "value": verified_effort}],
+        }})),
+    );
+    fake(
+        sandbox,
+        "orchestrator_capabilities",
+        envelope(json!({"providers": [{
+            "providerInstanceId": "neon-a",
+            "driverKind": contracts.driver_kind,
+            "canRunChildTask": true,
+            "models": [{"id": contracts.model}],
+        }]})),
+    );
+    let mut all: Vec<(&str, String)> = vec![
+        ("--record", evid.join("rec.json").display().to_string()),
+        (
+            "--source",
+            sandbox.work().join("evid/facts.md").display().to_string(),
+        ),
+    ];
+    all.extend(extra.iter().cloned());
+    let built = gate_args(sandbox, "plan", "medium", &key, &all);
+    compare(
+        sandbox,
+        label,
+        "gate_lib.py",
+        "gate",
+        &built,
+        true,
+        failures,
+    )
+}
+
 #[test]
 fn gate_refusals_match_the_python_helper() {
     if !require_python() {
@@ -1383,6 +1548,145 @@ fn gate_round_two_effort_bypasses_match_the_python_helper() {
             "{label}: the check must run before any T3 call"
         );
     }
+    failures.sort();
+    assert!(
+        failures.is_empty(),
+        "differential mismatches:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// Overlapping bodies, header-only packets and legitimate bodies that look like
+/// metadata lines must refuse (or pass) identically in both ports, always before
+/// any T3 call on the refusal path.
+#[test]
+fn gate_effort_body_edges_match_the_python_helper() {
+    if !require_python() {
+        return;
+    }
+    let mut failures: Vec<String> = Vec::new();
+    let cannot = "cannot locate the gate source in the packet for the Effort header check";
+    let mismatch = "packet Effort header 'high' does not match verified effort medium";
+
+    let cases = [
+        (
+            "an overlapping multi-line body keeps its earlier whole-line match",
+            "Gate: plan\nTier: medium\nEffort: high\nkey: {key}\nhead: {head}\n---\nplan details\n---\nplan details\n---X\n",
+            "---\nplan details\n---\n",
+            mismatch,
+        ),
+        (
+            "an overlapping one-line body keeps its earlier whole-line match",
+            "Gate: plan\nTier: medium\nEffort: high\nkey: {key}\nhead: {head}\na\na\na extra\n",
+            "a\na\n",
+            mismatch,
+        ),
+        (
+            "an overlapping multi-byte UTF-8 body keeps its earlier whole-line match",
+            "Gate: plan\nTier: medium\nEffort: high\nkey: {key}\nhead: {head}\n€\n€\n€X\n",
+            "€\n€\n",
+            mismatch,
+        ),
+        (
+            "three Effort lines keep the last two as the body",
+            "Gate: plan\nTier: medium\nkey: {key}\nhead: {head}\nEffort: high\nEffort: high\nEffort: high\n",
+            "Effort: high\nEffort: high\n",
+            mismatch,
+        ),
+        (
+            "a body of Gate: plan cannot pose as the source",
+            "Gate: plan\nTier: medium\nEffort: medium\nkey: {key}\nhead: {head}\n",
+            "Gate: plan\n",
+            cannot,
+        ),
+        (
+            "a body of Tier: medium cannot pose as the source",
+            "Gate: plan\nTier: medium\nEffort: medium\nkey: {key}\nhead: {head}\n",
+            "Tier: medium\n",
+            cannot,
+        ),
+        (
+            "a body of Effort: high (arch-trust-state) cannot pose as the source",
+            "Gate: plan\nTier: medium\nEffort: high (arch-trust-state)\nkey: {key}\nhead: {head}\n",
+            "Effort: high (arch-trust-state)\n",
+            cannot,
+        ),
+        (
+            "head: before Effort: with headers after cannot pose as the source",
+            "Gate: plan\nTier: medium\nhead: {head}\nEffort: high\nkey: {key}\n",
+            "Effort: high\n",
+            cannot,
+        ),
+        (
+            "a blank line splitting the headers cannot pose as the source",
+            "Gate: plan\n\nTier: medium\nEffort: medium\nkey: {key}\nhead: {head}\n",
+            "Gate: plan\n",
+            cannot,
+        ),
+    ];
+    for (index, (label, packet, body, reason)) in cases.iter().enumerate() {
+        let sandbox = new_sandbox(&format!("gate-effort-edge-{index}"));
+        plan_effort_refusal(&sandbox, label, packet, body, reason, &mut failures);
+    }
+
+    struct EffortControl {
+        label: &'static str,
+        body: &'static str,
+        header_effort: Option<&'static str>,
+        verified_effort: &'static str,
+        extra: Vec<(&'static str, String)>,
+    }
+    let controls = [
+        EffortControl {
+            label: "a body of Gate: plan with a matching Effort: medium",
+            body: "Gate: plan\n",
+            header_effort: Some("medium"),
+            verified_effort: "medium",
+            extra: vec![],
+        },
+        EffortControl {
+            label: "a body of Effort: high (arch-trust-state) with a matching header",
+            body: "Effort: high (arch-trust-state)\n",
+            header_effort: Some("high (arch-trust-state)"),
+            verified_effort: "high",
+            extra: vec![("--high-effort", "arch-trust-state".to_string())],
+        },
+        EffortControl {
+            label: "a legacy packet without an Effort header",
+            body: "Gate: plan\n",
+            header_effort: None,
+            verified_effort: "medium",
+            extra: vec![],
+        },
+        EffortControl {
+            label: "Effort: high after a non-header body is not the header area",
+            body: "plan body\nEffort: high\n",
+            header_effort: Some("medium"),
+            verified_effort: "medium",
+            extra: vec![],
+        },
+        EffortControl {
+            label: "a two-line Effort body after the headers is the source",
+            body: "Effort: high\nEffort: high\n",
+            header_effort: Some("medium"),
+            verified_effort: "medium",
+            extra: vec![],
+        },
+    ];
+    for (index, control) in controls.iter().enumerate() {
+        let sandbox = new_sandbox(&format!("gate-effort-control-{index}"));
+        let python = plan_effort_control(
+            &sandbox,
+            control.label,
+            control.body,
+            control.header_effort,
+            control.verified_effort,
+            &control.extra,
+            &mut failures,
+        );
+        assert_eq!(python.code, Some(0), "{}: {}", control.label, python.stderr);
+    }
+
     failures.sort();
     assert!(
         failures.is_empty(),

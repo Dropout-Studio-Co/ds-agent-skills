@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """gate_lib.py - T3-verified provenance, schema, round-cap, epoch and logging for gate.sh (stdlib only)."""
-import argparse, hashlib, json, os, re, subprocess, sys, time
+import argparse, hashlib, itertools, json, os, subprocess, sys, time
 sys.dont_write_bytecode = True; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import routing_lib as routing
 RANK = {"low": 0, "medium": 1, "high": 2}; SEVERITY = {"important": "Important", "nit": "Nit", "pre-existing": "Pre-existing"}; ERR_KEYS = ("stopReason", "stop_reason", "error", "errorCode", "errorMessage", "code", "type", "reason", "status", "message", "detail", "details")
-USAGE_PAT = ("usage_limit", "rate_limit", "rate limit", "usage limit", "quota", "429")
+USAGE_PAT = ("usage_limit", "rate_limit", "rate limit", "usage limit", "quota", "429"); META_HDRS = ("Gate:", "Tier:", "Effort:", "Scope:", "key:", "head:", "base_ref:", "base:")
 STOP_KEYS = ("stop_reason", "stopReason", "finish_reason", "finishReason"); REFUSALS = {"refusal", "safety", "prohibited_content", "blocklist", "spii", "recitation"}; MARKS = ("[cyber]", "prohibited_content", "safety_block")
 now = lambda: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 def parse(text):
@@ -138,13 +138,16 @@ def main():
     if any(row.get("session_id") == args.child_thread and row.get("status") == "ok" for row in rows): return stop(2, reason="child thread id was already recorded on an ok gate row")
     if args.gate in ("review", "security") and epochs and not any(index > epochs[-1] and row.get("gate") == "plan" and row.get("status") == "ok" for index, row in enumerate(rows)): return stop(2, reason="a passing epoch requires a fresh plan before %s" % args.gate)
     def locate(ptext, body):
-        pattern = re.compile(r"(?m)^[^\S\n]*%s[^\S\n]*$" % re.escape(body)) if body else None
-        return max((m.start() for m in pattern.finditer(ptext)), default=-1) if pattern else -1
+        hend = min(len(ptext), sum(len(ln) + 1 for ln in itertools.takewhile(lambda ln: ln.startswith(META_HDRS), ptext.split("\n")))); end = len(ptext)
+        while end >= 0 and body and (pos := ptext.rfind(body, 0, end)) >= 0:
+            ls, after = ptext.rfind("\n", 0, pos) + 1, pos + len(body); le = ptext.find("\n", after); le = len(ptext) if le < 0 else le; end = ptext.rfind("\n", 0, after)
+            if not ptext[ls:pos].strip() and not ptext[after:le].strip(): return ls if min(le + 1, len(ptext)) >= hend else -1
+        return -1
     def effort_problem(expect):
         try: ptext = open(os.path.join(args.evid, "packet-%s.md" % args.gate), encoding="utf-8", errors="replace").read(); body = open(args.source, encoding="utf-8", errors="replace").read().strip() if args.source else ""
         except OSError: return "cannot read packet or source for Effort header check"
         at = locate(ptext, body)
-        if args.source and at < 0: return "cannot locate the gate source in the packet for the Effort header check"
+        if args.source and (at < 0 or not all(s in ptext[:at] for s in ["Gate: " + args.gate, "Tier: " + args.tier] + ([args.key] if args.key else []) + (["Scope: ui"] if ui else []))): return "cannot locate the gate source in the packet for the Effort header check"
         effs = [line.split(":", 1)[1].strip() for line in (ptext[:at] if at >= 0 else ptext).splitlines() if line.startswith("Effort:")]; tags = [t.strip() for t in effs[0][6:-1].split(",") if t.strip()] if len(effs) == 1 and effs[0].startswith("high (") and effs[0].endswith(")") else []
         return "duplicate Effort header in packet" if len(effs) > 1 else ("" if not effs or effs[0] in expect or ("high" in expect and tags and all(t in triggers for t in tags)) else "packet Effort header %r does not match verified effort %s" % (effs[0], expect[0] if expect else ""))
     try: contracts = routing.gate_contracts(RCFG, args.gate, ui=ui); expect = list(dict.fromkeys(routing.effort_for(RCFG, args.gate, args.tier, bool(triggers), ui=ui, route=c[1]) for c in contracts))
@@ -165,16 +168,14 @@ def main():
         tried = {(row.get("model"), row.get("account")) for row in rows[last_ok + 1:] if (row.get("gate"), row.get("key"), row.get("status"), row.get("reason")) == (args.gate, args.key, "invalid", "usage_limit")} | {(info["model"], info["instance"])}
         rest = [pair for pair in [(c[2], acct) for c in contracts for acct in live_map[c[1]]] if pair not in tried]
         if not rest: return stop(3, status="blocked", reason="%s quota exhausted on every live instance" % model, **obs)
-        emit(status="invalid", reason="usage_limit", **obs)
-        sys.stderr.write("gate.sh: usage limit on %s; retry this gate on %s %s\n" % (info["instance"] or "unknown", rest[0][1], rest[0][0])); return 2
+        emit(status="invalid", reason="usage_limit", **obs); sys.stderr.write("gate.sh: usage limit on %s; retry this gate on %s %s\n" % (info["instance"] or "unknown", rest[0][1], rest[0][0])); return 2
     if info["status"] != "completed": return stop(2, reason="child thread status is %r, not completed" % (info["status"],), **obs)
     if info["run_status"] and info["run_status"] not in ("completed", "succeeded", "success", "done"): return stop(2, reason="latest run status is %r, not completed" % (info["run_status"],), **obs)
     if args.expected_head and git("rev-parse", "HEAD") != args.expected_head: return stop(2, reason="HEAD moved during the gate run", **obs)
     if args.expected_head and git("status", "--porcelain", "--untracked-files=all"): return stop(2, reason="worktree is dirty after the gate run", **obs)
     if info["instance"] not in live: return stop(2, reason="child account %r is not a live %s instance" % (info["instance"], dk), **obs)
     if info["model"] != model: return stop(2, reason="child model is %r, expected %s" % (info["model"], model), **obs)
-    if chosen != effort:
-        return stop(2, reason="child %s is missing (pass target.options.%s=%s), expected %s" % (option, option, effort, effort) if not chosen else "child %s is %r, expected %s" % (option, chosen, effort), **obs)
+    if chosen != effort: return stop(2, reason="child %s is missing (pass target.options.%s=%s), expected %s" % (option, option, effort, effort) if not chosen else "child %s is %r, expected %s" % (option, chosen, effort), **obs)
     for seen in info["seen"]:
         for field, allowed, label in (("model", (model,), "model"), ("executed", (model, model + suffix.replace("{effort}", effort)) if suffix and effort else (model,), "executed model"), ("effort", (effort,), option)):
             if seen[field] and seen[field] not in allowed: return stop(2, reason="observed %s is %r, expected %s" % (label, seen[field], allowed[0]), **obs)

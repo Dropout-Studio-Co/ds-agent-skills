@@ -64,6 +64,19 @@ const REFUSALS: [&str; 6] = [
     "recitation",
 ];
 const MARKS: [&str; 3] = ["[cyber]", "prohibited_content", "safety_block"];
+/// The metadata header prefixes `build-packet.sh` and the gate tests emit. The
+/// leading contiguous run of these lines is the packet header block, never the
+/// source body.
+const HEADER_PREFIXES: [&str; 8] = [
+    "Gate:",
+    "Tier:",
+    "Effort:",
+    "Scope:",
+    "key:",
+    "head:",
+    "base_ref:",
+    "base:",
+];
 
 // ---------------------------------------------------------------------------
 // Small Python-compatible predicates
@@ -1223,17 +1236,39 @@ fn expected_efforts(
     Ok(expected)
 }
 
+/// The offset just after the leading contiguous packet metadata header block.
+///
+/// `build-packet.sh` writes `Gate:`, `Tier:`, `Effort:`, optional `Scope: ui`,
+/// `key:`, optional `head:`/`base_ref:`/`base:`, then the source body. A body
+/// that matches inside that block is a header, not the source.
+fn header_block_end(text: &str) -> usize {
+    let mut end = 0usize;
+    for line in text.split('\n') {
+        if !HEADER_PREFIXES
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+        {
+            break;
+        }
+        end = (end + line.len() + 1).min(text.len());
+    }
+    end
+}
+
 /// Locate the gate source body on its last whole-line boundary.
 ///
 /// The scan walks backwards, so every metadata header above the real body stays
 /// inside the `Effort:` header area: a short body such as `plan` cannot match
 /// inside an earlier `Gate: plan`, and the body appended last always wins over
 /// an identical line in the headers. Both texts are newline-normalised before
-/// this runs, so a bare CR cannot hide a header either.
+/// this runs, so a bare CR cannot hide a header either. A match inside the
+/// leading header block (with metadata headers still after it) is not the
+/// source, so it refuses instead of treating a header as the body.
 fn locate_body(ptext: &str, body: &str) -> Option<usize> {
     if body.is_empty() {
         return None;
     }
+    let header_end = header_block_end(ptext);
     let mut end = ptext.len();
     while let Some(position) = ptext[..end].rfind(body) {
         let line_start = ptext[..position].rfind('\n').map_or(0, |index| index + 1);
@@ -1241,24 +1276,61 @@ fn locate_body(ptext: &str, body: &str) -> Option<usize> {
         let line_end = ptext[after..]
             .find('\n')
             .map_or(ptext.len(), |index| after + index);
+        let next_line = (line_end + 1).min(ptext.len());
         if pytext::py_strip(&ptext[line_start..position]).is_empty()
             && pytext::py_strip(&ptext[after..line_end]).is_empty()
         {
-            return Some(line_start);
+            return if next_line >= header_end {
+                Some(line_start)
+            } else {
+                None
+            };
         }
-        end = position;
+        // Step to the newline strictly before this match's end. Every valid
+        // overlapping earlier match ends at or before that newline, and a match
+        // that ended on the same line would carry this match's non-whitespace
+        // tail, so it can never pass the whole-line check above.
+        match ptext[..after].rfind('\n') {
+            Some(newline) => end = newline,
+            None => break,
+        }
     }
     None
+}
+
+/// The refusal shared by the unlocatable body and a header block that does not
+/// bind the gate it claims to gate.
+const SOURCE_NOT_LOCATED: &str =
+    "cannot locate the gate source in the packet for the Effort header check";
+
+/// The packet bindings a located source body must sit under.
+struct PacketBinding<'a> {
+    gate: &'a str,
+    tier: &'a str,
+    key: &'a str,
+    ui: bool,
+}
+
+fn packet_binding<'a>(gate: &'a str, tier: &'a str, key: &'a str, ui: bool) -> PacketBinding<'a> {
+    PacketBinding {
+        gate,
+        tier,
+        key,
+        ui,
+    }
 }
 
 /// Validate a packet's `Effort:` header against the verified efforts.
 ///
 /// `expected` is in contract order; its first entry names the verified effort
 /// in the refusal. A packet without the header is a legacy or frozen-eval
-/// packet and is accepted.
+/// packet and is accepted. With a source, the header area before the body must
+/// also bind the gate, tier, key and UI scope, so a header line posing as the
+/// body, or a blank line splitting the headers, cannot skip the check.
 fn check_packet_effort(
     packet: &Path,
     source: &Path,
+    binding: &PacketBinding,
     expected: &[String],
     triggers: &[String],
 ) -> Result<(), String> {
@@ -1280,10 +1352,18 @@ fn check_packet_effort(
         }
     };
     let position = locate_body(&packet_text, &body);
-    if !source.as_os_str().is_empty() && position.is_none() {
-        return Err(
-            "cannot locate the gate source in the packet for the Effort header check".to_string(),
-        );
+    if !source.as_os_str().is_empty() {
+        let Some(index) = position else {
+            return Err(SOURCE_NOT_LOCATED.to_string());
+        };
+        let header_area = &packet_text[..index];
+        let unbound = !header_area.contains(&format!("Gate: {}", binding.gate))
+            || !header_area.contains(&format!("Tier: {}", binding.tier))
+            || (!binding.key.is_empty() && !header_area.contains(binding.key))
+            || (binding.ui && !header_area.contains("Scope: ui"));
+        if unbound {
+            return Err(SOURCE_NOT_LOCATED.to_string());
+        }
     }
     let header_area = match position {
         Some(index) => &packet_text[..index],
@@ -1411,7 +1491,7 @@ fn effort_check_cli(skill_dir: &Path, argv: &[String]) -> u8 {
             packet,
             gate,
             tier,
-            _key,
+            key,
             source,
             ui,
             trigger,
@@ -1439,7 +1519,13 @@ fn effort_check_cli(skill_dir: &Path, argv: &[String]) -> u8 {
             return 2;
         }
     };
-    match check_packet_effort(Path::new(packet), Path::new(source), &expected, &triggers) {
+    match check_packet_effort(
+        Path::new(packet),
+        Path::new(source),
+        &packet_binding(gate, tier, key, ui),
+        &expected,
+        &triggers,
+    ) {
         Ok(()) => 0,
         Err(reason) => {
             eprintln!("{reason}");
@@ -1692,6 +1778,7 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
     if let Err(problem) = check_packet_effort(
         &packet_path,
         Path::new(&log.args.source),
+        &packet_binding(&gate, &tier, &log.args.key, ui),
         &expected,
         &triggers,
     ) {
@@ -1829,6 +1916,7 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
         && let Err(problem) = check_packet_effort(
             &packet_path,
             Path::new(&log.args.source),
+            &packet_binding(&gate, &tier, &log.args.key, ui),
             std::slice::from_ref(&effort),
             &triggers,
         )
@@ -2397,6 +2485,35 @@ mod tests {
 
         assert_eq!(locate_body("Gate: plan\nbody\n", "body"), Some(11));
         assert_eq!(locate_body("Gate: plan\n", ""), None);
+
+        // A later overlapping match that fails the whole-line boundary must not
+        // hide the earlier body that does occupy whole lines.
+        for (text, body) in [
+            (
+                "---\nplan details\n---\nplan details\n---X",
+                "---\nplan details\n---",
+            ),
+            ("a\na\na extra", "a\na"),
+            ("€\n€\n€X", "€\n€"),
+        ] {
+            assert_eq!(
+                locate_body(text, body),
+                Some(0),
+                "the earlier overlapping whole-line body wins: {body:?}"
+            );
+        }
+
+        // Three consecutive Effort lines with a two-line body: the last
+        // whole-line match is the source, not the earlier overlapping one.
+        let packet = "Gate: plan\nTier: medium\nkey: k1\nhead: h\nEffort: high\nEffort: high\nEffort: high\n";
+        assert_eq!(
+            locate_body(packet, "Effort: high\nEffort: high"),
+            Some(
+                packet
+                    .rfind("Effort: high\nEffort: high")
+                    .expect("last body")
+            )
+        );
     }
 
     #[test]
@@ -2500,6 +2617,7 @@ mod tests {
             check_packet_effort(
                 &packet,
                 &source,
+                &packet_binding("review", "medium", "k1", false),
                 &strings(&["high"]),
                 &strings(&["diff-large"])
             ),
@@ -2510,6 +2628,7 @@ mod tests {
         let problem = check_packet_effort(
             &packet,
             &source,
+            &packet_binding("review", "medium", "k1", false),
             &strings(&["high"]),
             &strings(&["diff-large"]),
         )
@@ -2521,6 +2640,7 @@ mod tests {
             check_packet_effort(
                 &packet,
                 &source,
+                &packet_binding("review", "medium", "k1", false),
                 &strings(&["medium", "high"]),
                 &strings(&["diff-large"])
             ),
@@ -2529,7 +2649,13 @@ mod tests {
 
         write("");
         assert_eq!(
-            check_packet_effort(&packet, &source, &strings(&["medium"]), &strings(&[])),
+            check_packet_effort(
+                &packet,
+                &source,
+                &packet_binding("review", "medium", "k1", false),
+                &strings(&["medium"]),
+                &strings(&[])
+            ),
             Ok(())
         );
 
@@ -2538,6 +2664,7 @@ mod tests {
             check_packet_effort(
                 &packet,
                 &source,
+                &packet_binding("review", "medium", "k1", false),
                 &strings(&["high"]),
                 &strings(&["reactive-round"])
             ),
@@ -2550,7 +2677,13 @@ mod tests {
         )
         .expect("packet");
         assert_eq!(
-            check_packet_effort(&packet, &source, &strings(&["medium"]), &strings(&[])),
+            check_packet_effort(
+                &packet,
+                &source,
+                &packet_binding("review", "medium", "k1", false),
+                &strings(&["medium"]),
+                &strings(&[])
+            ),
             Ok(())
         );
 
@@ -2560,7 +2693,14 @@ mod tests {
         )
         .expect("packet");
         assert!(
-            check_packet_effort(&packet, &source, &strings(&["medium"]), &strings(&[])).is_err()
+            check_packet_effort(
+                &packet,
+                &source,
+                &packet_binding("review", "medium", "k1", false),
+                &strings(&["medium"]),
+                &strings(&[])
+            )
+            .is_err()
         );
 
         fs::write(
@@ -2569,7 +2709,13 @@ mod tests {
         )
         .expect("packet");
         assert_eq!(
-            check_packet_effort(&packet, &source, &strings(&["medium"]), &strings(&[])),
+            check_packet_effort(
+                &packet,
+                &source,
+                &packet_binding("review", "medium", "k1", false),
+                &strings(&["medium"]),
+                &strings(&[])
+            ),
             Err(
                 "cannot locate the gate source in the packet for the Effort header check"
                     .to_string()
@@ -2586,7 +2732,13 @@ mod tests {
 
         let check = |text: &str| {
             fs::write(&packet, text).expect("packet");
-            check_packet_effort(&packet, &source, &strings(&["medium"]), &strings(&[]))
+            check_packet_effort(
+                &packet,
+                &source,
+                &packet_binding("plan", "medium", "k1", false),
+                &strings(&["medium"]),
+                &strings(&[]),
+            )
         };
 
         let problem = check(
@@ -2611,6 +2763,7 @@ mod tests {
             let problem = check_packet_effort(
                 &packet,
                 &source,
+                &packet_binding("plan", "medium", "k1", false),
                 &strings(&["medium"]),
                 &strings(&["arch-trust-state"]),
             )
@@ -2648,9 +2801,14 @@ mod tests {
             ),
         ] {
             fs::write(&packet, text).expect("packet");
-            let problem =
-                check_packet_effort(&packet, &source, &strings(&["medium"]), &strings(&[]))
-                    .expect_err(label);
+            let problem = check_packet_effort(
+                &packet,
+                &source,
+                &packet_binding("plan", "medium", "k1", false),
+                &strings(&["medium"]),
+                &strings(&[]),
+            )
+            .expect_err(label);
             assert!(
                 problem.starts_with("packet Effort header"),
                 "{label}: {problem}"
@@ -2673,11 +2831,123 @@ mod tests {
             let problem = check_packet_effort(
                 &packet,
                 &source,
+                &packet_binding("plan", "medium", "k1", false),
                 &strings(&["high"]),
                 &strings(&["arch-trust-state"]),
             )
             .expect_err("a short body must not hide the header");
             assert!(problem.starts_with("packet Effort header"), "{problem}");
         }
+    }
+
+    #[test]
+    fn header_only_packets_cannot_bypass_the_effort_check() {
+        let temp = Temp::new("header-only");
+        let packet = temp.path.join("packet-plan.md");
+        let source = temp.path.join("facts.md");
+        let cannot = "cannot locate the gate source in the packet for the Effort header check";
+        let check = |body: &str, text: &str| {
+            fs::write(&source, body).expect("source");
+            fs::write(&packet, text).expect("packet");
+            check_packet_effort(
+                &packet,
+                &source,
+                &packet_binding("plan", "medium", "k1", false),
+                &strings(&["medium"]),
+                &strings(&[]),
+            )
+        };
+        for (label, body, text) in [
+            (
+                "a body of Gate: plan",
+                "Gate: plan\n",
+                "Gate: plan\nTier: medium\nEffort: medium\nkey: k1\nhead: h\n",
+            ),
+            (
+                "a body of Tier: medium",
+                "Tier: medium\n",
+                "Gate: plan\nTier: medium\nEffort: medium\nkey: k1\nhead: h\n",
+            ),
+            (
+                "a body of Effort: high (arch-trust-state)",
+                "Effort: high (arch-trust-state)\n",
+                "Gate: plan\nTier: medium\nEffort: high (arch-trust-state)\nkey: k1\nhead: h\n",
+            ),
+            (
+                "head: reordered before Effort:",
+                "Effort: high\n",
+                "Gate: plan\nTier: medium\nhead: h\nEffort: high\nkey: k1\n",
+            ),
+            (
+                "a blank line splits the headers",
+                "Gate: plan\n",
+                "Gate: plan\n\nTier: medium\nEffort: medium\nkey: k1\nhead: h\n",
+            ),
+        ] {
+            assert_eq!(check(body, text), Err(cannot.to_string()), "{label}");
+        }
+    }
+
+    #[test]
+    fn bodies_equal_to_header_lines_are_not_false_rejections() {
+        let temp = Temp::new("body-header");
+        let packet = temp.path.join("packet-plan.md");
+        let source = temp.path.join("facts.md");
+        let check = |body: &str, text: &str, expected: &[&str], triggers: &[&str]| {
+            fs::write(&source, body).expect("source");
+            fs::write(&packet, text).expect("packet");
+            check_packet_effort(
+                &packet,
+                &source,
+                &packet_binding("plan", "medium", "k1", false),
+                &strings(expected),
+                &strings(triggers),
+            )
+        };
+        assert_eq!(
+            check(
+                "Gate: plan\n",
+                "Gate: plan\nTier: medium\nEffort: medium\nkey: k1\nhead: h\nGate: plan\n",
+                &["medium"],
+                &[],
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check(
+                "Effort: high (arch-trust-state)\n",
+                "Gate: plan\nTier: medium\nEffort: high (arch-trust-state)\nkey: k1\nhead: h\nEffort: high (arch-trust-state)\n",
+                &["high"],
+                &["arch-trust-state"],
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check(
+                "Gate: plan\n",
+                "Gate: plan\nTier: medium\nkey: k1\nhead: h\nGate: plan\n",
+                &["medium"],
+                &[],
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check(
+                "review body\nEffort: high\n",
+                "Gate: plan\nTier: medium\nEffort: medium\nkey: k1\nhead: h\nreview body\nEffort: high\n",
+                &["medium"],
+                &[],
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check(
+                "Effort: high\nEffort: high\n",
+                "Gate: plan\nTier: medium\nEffort: medium\nkey: k1\nhead: h\nEffort: high\nEffort: high\n",
+                &["medium"],
+                &[],
+            ),
+            Ok(())
+        );
     }
 }
