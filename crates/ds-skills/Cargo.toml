@@ -9,6 +9,16 @@ regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 sha2 = "0.10"
+# TOML parsing for Cargo/pyproject inventories and the fail-closed
+# cargo-config/rust-toolchain hazard checks that must inspect dotted keys,
+# inline tables and quoted headers (a hand-written parser would be unsound).
+# `unbounded` removes the crate's 80-level recursion guard. CPython's
+# `tomllib` accepts much deeper documents (its measured limit varies from 322
+# nested inline tables to 494 nested arrays), so `toml_py` enforces one fixed
+# bound on the depth of the parsed value tree (dotted header/key parts plus
+# array levels) instead; see `MAX_TOML_NESTING` there. Parsing always runs on a
+# big-stack thread, since the crate's deserializer is recursive.
+toml = { version = "1", features = ["preserve_order", "unbounded"] }
 
 [profile.release]
 lto = true
