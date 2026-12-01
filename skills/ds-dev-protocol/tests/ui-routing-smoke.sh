@@ -2,7 +2,7 @@
 # tests/ui-routing-smoke.sh - fakes-only UI gate, implementer and premerge routing tests; temp HOME, no model, no network.
 set -uo pipefail; ROOT=$(cd "$(dirname "$0")/.." && pwd -P); GATE=$ROOT/scripts/gate.sh
 . "$(dirname "$0")/ds-skills-env.sh"; rt() { ds_skills routing --skill-dir "$ROOT" "$@"; }
-T=$(mktemp -d "${TMPDIR:-/tmp}/ui-smoke.XXXXXX"); T=$(cd "$T" && pwd -P); FAILED=0
+T=$(mktemp -d "${TMPDIR:-/tmp}/ui-smoke.XXXXXX"); T=$(cd "$T" && pwd -P); FAILED=0; command -v jq >/dev/null || { printf 'ui-routing-smoke.sh: jq not on PATH\n' >&2; exit 1; }
 export T HOME="$T/home" PATH="$T/bin:$PATH"; mkdir -p "$HOME" "$T/bin"; trap 'rm -rf "$T"' EXIT
 ok() { printf 'ok   ui: %s\n' "$1"; }; bad() { printf 'FAIL ui: %s\n' "$1"; FAILED=1; [ -z "${CI:-}" ] || [ ! -f "$T/out" ] || sed 's/^/  | /' "$T/out" | tail -n 20; }
 chk() { local d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
@@ -10,45 +10,35 @@ IFS=$'\t' read -r P1PROV P1ROUTE P1MODEL P1OPT P1DK <<< "$(rt ui-gate-tsv plan |
 IFS=$'\t' read -r R1PROV R1ROUTE R1MODEL R1OPT R1DK <<< "$(rt ui-gate-tsv review | sed -n 1p)"
 P1_ALL=(neon-a neon-b); R1_ALL=("${P1_ALL[@]}"); chk "exactly one active plan UI tier" test "$(rt ui-gate-tsv plan | wc -l | tr -d ' ')" = 1
 IFS=$'\t' read -r IPROV IROUTE IMODEL IMODELID IEFF IPIN IACCT IMAX <<< "$(rt impl-tsv)"
-caps() { python3 - "$@" <<'PY'
-import json, sys
-out = []
-for spec in sys.argv[1:]:
-    parts = spec.split("|"); model, dk, inst = parts[:3]
-    out.append({"providerInstanceId": inst, "driverKind": dk, "canRunChildTask": parts[3] != "0" if len(parts) > 3 else True, "models": [{"id": model}]})
-print(json.dumps({"providers": out}))
-PY
-}
+caps() { local out='[]' spec model dk inst can
+  for spec in "$@"; do IFS='|' read -r model dk inst can <<< "$spec"
+    if [ -n "$can" ] && [ "$can" = 0 ]; then can=false; else can=true; fi
+    out=$(jq -cn --argjson prev "$out" --arg model "$model" --arg dk "$dk" --arg inst "$inst" --argjson can "$can" '$prev + [{providerInstanceId:$inst,driverKind:$dk,canRunChildTask:$can,models:[{id:$model}]}]')
+  done; printf '{"providers":%s}\n' "$out"; }
 export CAPS=$(caps "$P1MODEL|$P1DK|${P1_ALL[0]}" "$P1MODEL|$P1DK|${P1_ALL[1]}" "$R1MODEL|$R1DK|${R1_ALL[0]}" "$R1MODEL|$R1DK|${R1_ALL[1]}")
-cat > "$T/bin/acp" <<'PY'
-#!/usr/bin/env python3
-import json, os, sys
-a = sys.argv[1:]
-if a and a[0] == "acp-mcp-call": a = a[1:]
-tool = a[0] if a else ""
-try: req = json.loads(a[1]) if len(a) > 1 else {}
-except ValueError: req = {}
-open(os.environ["T"] + "/t3.calls", "a").write(tool + "\n")
-E = lambda k, d="": os.environ.get(k, d)
-def record():
-    p = E("REC")
-    if not p: return None
-    d = json.load(open(p)); return d.get("structured_output", d) if isinstance(d, dict) else None
-def emit(c): print(json.dumps({"structuredContent": c, "isError": False}))
-if tool == "orchestrator_capabilities":
-    print(json.dumps({"structuredContent": json.loads(os.environ.get("FAKE_CAPS", os.environ["CAPS"]))}))
-elif tool == "t3_thread_configure":
-    emit({"modelSelection": {"instanceId": E("INST"), "model": E("MODEL"), "options": [{"id": E("OPTION"), "value": E("EFF")}]}})
-elif tool == "t3_thread_read":
-    rec = record(); its = [] if rec is None else [{"type": "assistant_message", "itemId": "i", "text": json.dumps(rec)}]
-    th = {"threadId": req.get("threadId", "c"), "status": E("STATUS", "completed"), "latestRunId": "run-1",
-          "parentThreadId": E("PARENT", "p1"), "providerInstanceId": E("INST"), "model": E("MODEL")}
-    if E("ERR"): th.update(json.loads(E("ERR")))
-    run = {"runId": "run-1", "status": "completed", "providerInstanceId": E("RUN_INST", E("INST")), "model": E("RUN_MODEL", E("MODEL"))}
-    if E("EXECUTED"): run["executedModel"] = E("EXECUTED")
-    emit({"thread": th, "recentRuns": [run], "items": its})
-else: emit({})
-PY
+cat > "$T/bin/acp" <<'FAKE'
+#!/usr/bin/env bash
+# Fake T3 ACP node for the UI gate, implementer and premerge routing tests.
+set -uo pipefail
+a=("$@"); [ "${a[0]:-}" = acp-mcp-call ] && a=("${a[@]:1}")
+tool=${a[0]:-}; req='{}'; [ ${#a[@]} -gt 1 ] && req=${a[1]}
+printf '%s\n' "$tool" >> "$T/t3.calls"
+record() { [ -n "${REC:-}" ] || { printf 'null'; return; }; jq -c 'if type=="object" and (.structured_output|type)=="object" then .structured_output else . end' "$REC"; }
+emit() { jq -cn --argjson content "$1" '{structuredContent:$content,isError:false}'; }
+case $tool in
+  orchestrator_capabilities) printf '%s\n' "${FAKE_CAPS:-${CAPS:-}}" | jq -c '{structuredContent: .}' ;;
+  t3_thread_configure) emit "$(jq -cn --arg inst "${INST:-}" --arg model "${MODEL:-}" --arg opt "${OPTION:-}" --arg eff "${EFF:-}" '{modelSelection:{instanceId:$inst,model:$model,options:[{id:$opt,value:$eff}]}}')" ;;
+  t3_thread_read)
+    rec=$(record)
+    th=$(jq -cn --arg thread "$(printf '%s' "$req" | jq -r '.threadId // "c"')" --arg status "${STATUS:-completed}" --arg inst "${INST:-}" --arg model "${MODEL:-}" --arg parent "${PARENT:-p1}" '{threadId:$thread,status:$status,latestRunId:"run-1",parentThreadId:$parent,providerInstanceId:$inst,model:$model}')
+    [ -z "${ERR:-}" ] || th=$(printf '%s' "$th" | jq -c --argjson err "$ERR" '. + $err')
+    run=$(jq -cn --arg inst "${RUN_INST:-${INST:-}}" --arg model "${RUN_MODEL:-${MODEL:-}}" '{runId:"run-1",status:"completed",providerInstanceId:$inst,model:$model}')
+    [ -z "${EXECUTED:-}" ] || run=$(printf '%s' "$run" | jq -c --arg x "$EXECUTED" '.executedModel=$x')
+    items='[]'; [ "$rec" = null ] || items=$(jq -cn --arg rec "$rec" '[{type:"assistant_message",itemId:"i",text:$rec}]')
+    emit "$(jq -cn --argjson thread "$th" --argjson run "$run" --argjson items "$items" '{thread:$thread,recentRuns:[$run],items:$items}')" ;;
+  *) emit '{}' ;;
+esac
+FAKE
 chmod +x "$T/bin/acp"; export T3_ACP_MCP_NODE="$T/bin/acp" T3_ACP_MCP_ENTRYPOINT=""
 unset GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM; export GIT_CONFIG_NOSYSTEM=1
 git config --global user.email smoke@example.com; git config --global user.name Smoke; git config --global init.defaultBranch main
@@ -80,7 +70,11 @@ fresh; rec_plan high; gcase "ui plan high rejects Neon high without --high-effor
 # --- review: the single UI tier (Neon) runs base medium on every tier ---
 for t in low medium high; do rvev "u-rv-$t"; rec_review review "$H"; gcase "ui review $t accepts Neon $(rt ui-effort review "$t" '' "$R1ROUTE")" 0 review "$t" "$R1MODEL" "${R1_ALL[0]}" "$R1OPT" "$(rt ui-effort review "$t" '' "$R1ROUTE")"; done
 for spec in low:high medium:high high:high; do rvev "u-rvx-${spec%%:*}"; rec_review review "$H"; gcase "ui review ${spec%%:*} rejects Neon ${spec##*:}" 2 review "${spec%%:*}" "$R1MODEL" "${R1_ALL[0]}" "$R1OPT" "${spec##*:}"; done
-seedrow() { python3 -c 'import json,sys; p=[json.loads(l) for l in open(sys.argv[1])] if __import__("os").path.exists(sys.argv[1]) else []; [p.append({"gate": s.split(":")[0], "status": "ok", "verdict": s.split(":")[1], "session_id": "seed-%d-%s" % (i, s), "parent_thread_id": "p"}) for i, s in enumerate(sys.argv[2:])]; open(sys.argv[1],"w").write("".join(json.dumps(x)+"\n" for x in p))' "$E/gates.log" "$@"; }
+seedrow() { local p=$E/gates.log spec gate verdict i=0
+  [ -f "$p" ] || : > "$p"
+  for spec in "$@"; do gate=${spec%%:*}; verdict=${spec##*:}
+    jq -cn --arg gate "$gate" --arg verdict "$verdict" --arg sid "seed-$i-$spec" '{gate:$gate,status:"ok",verdict:$verdict,session_id:$sid,parent_thread_id:"p"}' >> "$p"
+    i=$((i+1)); done; }
 rvev u-rv-react; rec_review review "$H"; seedrow plan:pass review:fail; setc "$R1MODEL" "${R1_ALL[0]}" "$R1OPT" high; run review medium --ui --record "$E/rec.json" --child-thread rr --parent-thread p1
 chk "ui review round 2 after a fail auto-enforces high + reactive-round" bash -c "[ $RC = 0 ] && tail -1 '$E/gates.log' | grep -q '\"effort\": \"high\"' && tail -1 '$E/gates.log' | grep -q 'reactive-round'"
 # --- --ui is plan/review only; Scope: ui is required ---
@@ -109,7 +103,11 @@ setc "$P1MODEL" "${P1_ALL[0]}" "$P1OPT" "$(rt ui-effort plan medium '' "$P1ROUTE
 chk "zero live instances for the single UI tier block exit 3" bash -c "[ $RC = 3 ] && tail -1 '$E/gates.log' | grep -q '\"status\": \"blocked\"' && ! grep -q 'other-a' '$T/out'"
 # --- 3-tier failover across a shared driver_kind, with synthetic UI-only routes in an isolated copy ---
 ALT=$T/alt; cp -R "$ROOT" "$ALT"
-python3 -I -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["routes"]["alt_primary"]={"label":"Alt Primary","provider":"alt-primary-provider","model":"alt-primary-1","option_key":"effort","driver_kind":"alt-primary"}; d["routes"]["alt_mid"]={"label":"Alt Mid","provider":"alt-mid-provider","model":"alt-mid-1","option_key":"effort","driver_kind":"alt-shared"}; d["routes"]["neon"]["driver_kind"]="alt-shared"; es={"low":"medium","medium":"medium","high":"medium"}; d["ui_gates"]["plan"]=[{"route":"alt_primary","efforts":es,"trigger_effort":"high"},{"route":"alt_mid","efforts":es,"trigger_effort":"high"},{"route":"neon","efforts":es,"trigger_effort":"high"}]; d["ui_gates"]["review"]=list(d["ui_gates"]["plan"]); open(p,"w").write(json.dumps(d, indent=1)+"\n")' "$ALT/routing.json"
+jq '.routes.alt_primary = {label:"Alt Primary",provider:"alt-primary-provider",model:"alt-primary-1",option_key:"effort",driver_kind:"alt-primary"}
+  | .routes.alt_mid = {label:"Alt Mid",provider:"alt-mid-provider",model:"alt-mid-1",option_key:"effort",driver_kind:"alt-shared"}
+  | .routes.neon.driver_kind = "alt-shared"
+  | .ui_gates.plan = [{route:"alt_primary",efforts:{low:"medium",medium:"medium",high:"medium"},trigger_effort:"high"},{route:"alt_mid",efforts:{low:"medium",medium:"medium",high:"medium"},trigger_effort:"high"},{route:"neon",efforts:{low:"medium",medium:"medium",high:"medium"},trigger_effort:"high"}]
+  | .ui_gates.review = .ui_gates.plan' "$ALT/routing.json" > "$T/alt-routing.tmp" && mv "$T/alt-routing.tmp" "$ALT/routing.json"
 ds_skills routing --skill-dir "$ALT" sync || bad "alt ui routing sync"
 A1=$(ds_skills routing --skill-dir "$ALT" ui-gate-tsv plan | sed -n 1p); A2=$(ds_skills routing --skill-dir "$ALT" ui-gate-tsv plan | sed -n 2p); A3=$(ds_skills routing --skill-dir "$ALT" ui-gate-tsv plan | sed -n 3p)
 IFS=$'\t' read -r A1P A1R A1M A1O A1DK <<< "$A1"; IFS=$'\t' read -r A2P A2R A2M A2O A2DK <<< "$A2"; IFS=$'\t' read -r A3P A3R A3M A3O A3DK <<< "$A3"
@@ -135,15 +133,12 @@ chk "a suffixed executedModel on a non-suffix route exits 2" bash -c "[ $RC = 2 
 IR=$T/irepo; git init -q "$IR"; mkdir -p "$IR/src"; printf 'a\n' > "$IR/src/a.txt"; git -C "$IR" add -A; git -C "$IR" -c user.name=t -c user.email=t@e commit -qm base
 IW=$T/iwt; git -C "$IR" worktree add -q --detach "$IW"; IE=$T/iev; mkdir -p "$IE" "$T/ocbin" "$T/calls"; : > "$T/calls/calls.log"
 printf '#!/bin/bash\nprintf "%%s\\n" "$*" >> "$CALLS/calls.log"\nprintf "%%s\\n" "$OPENCODE_CONFIG_CONTENT" >> "$CALLS/config.log"\nexit 1\n' > "$T/ocbin/opencode"; chmod +x "$T/ocbin/opencode"
-mkplan() { python3 - "$IE" "$1" "$2" "$3" "$4" "$5" <<'PY'
-import hashlib, json, os, sys
-ev, ui, route, model, account, effort = sys.argv[1:7]
-target = os.path.join(ev, "plan-ui.json")
-open(target, "w").write(json.dumps({"structured_output": {"gate": "plan", "tier": "medium", "acceptance_criteria": ["a"], "design": "d", "files": ["src/a.txt"], "tests": ["t"], "risks": [], "rollback": "r"}}, indent=1) + "\n")
-row = {"gate": "plan", "status": "ok", "route": route, "model": model, "effort": effort, "account": account, "provenance_mode": "t3-verified", "engine": "t3-delegate", "file": "plan-ui.json", "file_sha256": hashlib.sha256(open(target, "rb").read()).hexdigest(), "key": "k", "session_id": "c", "parent_thread_id": "p"}
-if ui != "-": row["ui"] = json.loads(ui)
-open(os.path.join(ev, "gates.log"), "w").write(json.dumps(row) + "\n")
-PY
+mkplan() { local ui=$1 route=$2 model=$3 account=$4 effort=$5 target=$IE/plan-ui.json fs row
+  jq -n '{structured_output:{gate:"plan",tier:"medium",acceptance_criteria:["a"],design:"d",files:["src/a.txt"],tests:["t"],risks:[],rollback:"r"}}' > "$target"
+  fs=$(shasum -a 256 "$target" | awk '{print $1}')
+  row=$(jq -cn --arg route "$route" --arg model "$model" --arg effort "$effort" --arg account "$account" --arg fs "$fs" '{gate:"plan",status:"ok",route:$route,model:$model,effort:$effort,account:$account,provenance_mode:"t3-verified",engine:"t3-delegate",file:"plan-ui.json",file_sha256:$fs,key:"k",session_id:"c",parent_thread_id:"p"}')
+  if [ "$ui" != - ]; then row=$(printf '%s' "$row" | jq -c --argjson ui "$ui" '.ui=$ui'); fi
+  printf '%s\n' "$row" > "$IE/gates.log"
 }
 im() { ( cd "$IW" && PATH="$T/ocbin:$PATH" CALLS="$T/calls" EVID="$IE" bash "$ROOT/scripts/implement.sh" medium --bootstrap none >"$T/iout" 2>&1 ); IRC=$?; }
 implcase() { local n=$1 want=$2; shift 2; git -C "$IW" reset -q --hard; git -C "$IW" clean -qffdx; rm -rf "$IE"; mkdir -p "$IE"; : > "$T/calls/calls.log"; mkplan "$@"; im
@@ -155,28 +150,38 @@ implcase "implement rejects non-boolean ui" reject '"yes"' "$P1ROUTE" "$P1MODEL"
 implcase "implement rejects a non-UI deepseek plan" reject - deepseek deepseek-model deepseek-account high
 # --- premerge-and-merge.sh --diff validates ui=true only on plan/review against the UI contract ---
 printf 'outside diff\n' > "$T/pdiff"; PK=$(shasum -a 256 "$T/pdiff" | awk '{print $1}')
-pm_ev() { python3 - "$T/$1" "$2" "$PK" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}" "${11}" <<'PY'
-import hashlib, json, os, sys
-ev, tier, key, cfgp, pr, pu, pe, ptier, rr, ru, re, extra = sys.argv[1:13]
-cfg = json.load(open(cfgp)); routes = cfg["routes"]; os.makedirs(ev, exist_ok=True)
-open(os.path.join(ev, "facts.md"), "w").write("facts\n"); fs = hashlib.sha256(open(os.path.join(ev, "facts.md"), "rb").read()).hexdigest()
-open(os.path.join(ev, "PLAN.md"), "w").write("Tier: %s\n" % tier); open(os.path.join(ev, "tier-recheck-%s.md" % key), "w").write("Tier: %s\n" % tier)
-rows = []
-def write(gate, k, route, ui, eff, tier2, body):
-    r = routes[route]; name = "%s-%s.json" % (gate, k); acct = {"alt_mid": "alt-mid-a", "neon": "neon-a", "deepseek": "deepseek-a"}.get(route, "fallback-a")
-    open(os.path.join(ev, name), "w").write(json.dumps({"structured_output": body, "provenance": {}}) + "\n")
-    d = {"ts": "2026-11-11T00:00:00Z", "gate": gate, "status": "ok", "verdict": "pass", "route": route, "model": r.get("model") or r.get("model_id"), "effort": eff, "account": acct, "driver_kind": r["driver_kind"], "tier": tier2, "key": k, "head_sha": k, "session_id": "c-%s" % gate, "parent_thread_id": "p", "engine": "t3-delegate", "provenance_mode": "t3-verified", "file": name, "file_sha256": hashlib.sha256(open(os.path.join(ev, name), "rb").read()).hexdigest()}
-    if gate == "plan": d["facts_sha256"] = fs
-    if ui != "absent": d["ui"] = json.loads(ui)
-    rows.append(d)
-if "epoch" in extra:
-    e = cfg["gates"]["epoch"]; write("epoch", "e", e["route"], "true" if "ui-epoch" in extra else "false", e["efforts"][tier if tier in e["efforts"] else "high"], tier, {"gate": "epoch", "head_sha": key, "verdict": "pass", "summary": "ok", "findings": []})
-write("plan", fs, pr, pu, pe, ptier, {"gate": "plan", "tier": ptier, "acceptance_criteria": ["a"], "design": "d", "files": ["f"], "tests": ["t"], "risks": [], "rollback": "r"})
-write("review", key, rr, ru, re, tier, {"gate": "review", "head_sha": key, "verdict": "pass", "summary": "ok", "findings": []})
-if "security" in extra:
-    s = cfg["gates"]["security"]; write("security", key, s["route"], "true" if "ui-sec" in extra else "false", s["efforts"]["high"], tier, {"gate": "security", "head_sha": key, "verdict": "pass", "summary": "ok", "findings": []})
-open(os.path.join(ev, "gates.log"), "w").write("".join(json.dumps(r) + "\n" for r in rows))
-PY
+pm_write() { local ev=$1 cfg=$2 gate=$3 k=$4 route=$5 ui=$6 eff=$7 tier2=$8 body=$9; shift 9
+  local name="$gate-$k.json" model dk acct fs row extra
+  model=$(jq -r --arg r "$route" '.routes[$r] | .model // .model_id' "$cfg")
+  dk=$(jq -r --arg r "$route" '.routes[$r].driver_kind' "$cfg")
+  case $route in alt_mid) acct=alt-mid-a ;; neon) acct=neon-a ;; deepseek) acct=deepseek-a ;; *) acct=fallback-a ;; esac
+  jq -n --argjson body "$body" '{structured_output:$body,provenance:{}}' > "$ev/$name"
+  fs=$(shasum -a 256 "$ev/$name" | awk '{print $1}')
+  row=$(jq -cn --arg gate "$gate" --arg k "$k" --arg route "$route" --arg model "$model" --arg eff "$eff" --arg acct "$acct" --arg dk "$dk" --arg tier "$tier2" --arg name "$name" --arg fs "$fs" \
+    '{ts:"2026-11-11T00:00:00Z",gate:$gate,status:"ok",verdict:"pass",route:$route,model:$model,effort:$eff,account:$acct,driver_kind:$dk,tier:$tier,key:$k,head_sha:$k,session_id:("c-" + $gate),parent_thread_id:"p",engine:"t3-delegate",provenance_mode:"t3-verified",file:$name,file_sha256:$fs}')
+  if [ "$ui" != absent ]; then row=$(printf '%s' "$row" | jq -c --argjson ui "$ui" '.ui=$ui'); fi
+  for extra in "$@"; do row=$(printf '%s' "$row" | jq -c --arg k "${extra%%=*}" --arg v "${extra#*=}" '.[$k]=$v'); done
+  printf '%s\n' "$row" >> "$ev/gates.log"
+}
+pm_ev() { local ev=$T/$1 tier=$2 cfg=$3 pr=$4 pu=$5 pe=$6 ptier=$7 rr=$8 ru=$9 re=${10} extra=${11} fs eroute eeff eui key=$PK
+  rm -rf "$ev"; mkdir -p "$ev"
+  printf 'facts\n' > "$ev/facts.md"; fs=$(shasum -a 256 "$ev/facts.md" | awk '{print $1}')
+  printf 'Tier: %s\n' "$tier" > "$ev/PLAN.md"; printf 'Tier: %s\n' "$tier" > "$ev/tier-recheck-$key.md"
+  : > "$ev/gates.log"
+  if [[ $extra == *epoch* ]]; then
+    eroute=$(jq -r '.gates.epoch.route' "$cfg")
+    if jq -e --arg t "$tier" '.gates.epoch.efforts | has($t)' "$cfg" >/dev/null; then eeff=$(jq -r --arg t "$tier" '.gates.epoch.efforts[$t]' "$cfg"); else eeff=$(jq -r '.gates.epoch.efforts.high' "$cfg"); fi
+    eui=false; [[ $extra == *ui-epoch* ]] && eui=true
+    pm_write "$ev" "$cfg" epoch e "$eroute" "$eui" "$eeff" "$tier" "$(jq -cn --arg key "$key" '{gate:"epoch",head_sha:$key,verdict:"pass",summary:"ok",findings:[]}')"
+  fi
+  pm_write "$ev" "$cfg" plan "$fs" "$pr" "$pu" "$pe" "$ptier" "$(jq -cn --arg tier "$ptier" '{gate:"plan",tier:$tier,acceptance_criteria:["a"],design:"d",files:["f"],tests:["t"],risks:[],rollback:"r"}')" "facts_sha256=$fs"
+  pm_write "$ev" "$cfg" review "$key" "$rr" "$ru" "$re" "$tier" "$(jq -cn --arg key "$key" '{gate:"review",head_sha:$key,verdict:"pass",summary:"ok",findings:[]}')"
+  if [[ $extra == *security* ]]; then
+    local sroute seff sui=false
+    sroute=$(jq -r '.gates.security.route' "$cfg"); seff=$(jq -r '.gates.security.efforts.high' "$cfg")
+    [[ $extra == *ui-sec* ]] && sui=true
+    pm_write "$ev" "$cfg" security "$key" "$sroute" "$sui" "$seff" "$tier" "$(jq -cn --arg key "$key" '{gate:"security",head_sha:$key,verdict:"pass",summary:"ok",findings:[]}')"
+  fi
 }
 pmrun() { ( cd "$T" && EVID="$T/$1" bash "$2" --diff "$T/pdiff" >"$T/pout" 2>&1 ); PRC=$?; }
 pmc() { local n=$1 w=$2 s=$3; shift 3; pm_ev "$n" "$@"; pmrun "$n" "$s"; if [ "$w" = 0 ]; then chk "$n" test "$PRC" = 0; else chk "$n" test "$PRC" = 1; fi; }
@@ -191,5 +196,5 @@ pmc "premerge rejects ui=true on epoch" 1 "$PM" high "$ROOT/routing.json" "$P1RO
 pmc "premerge rejects non-boolean ui" 1 "$PM" medium "$ROOT/routing.json" "$P1ROUTE" '"yes"' "$OP_EFF" medium "$R1ROUTE" true "$RV_M" -; chk "premerge non-boolean ui failure names the ui flag" grep -q 'plan ui flag is not valid' "$T/pout"
 pmc "premerge rejects a non-UI UI-only plan route" 1 "$APM" medium "$ALT/routing.json" "$A1R" absent "$AE1" medium "$A2R" absent "$AE2" -
 pmc "premerge rejects a non-UI deepseek review" 1 "$PM" medium "$ROOT/routing.json" "$P1ROUTE" absent "$OP_EFF" medium deepseek absent medium -
-pm_ev "pm-ui-dk" medium "$ROOT/routing.json" "$P1ROUTE" true "$OP_EFF" medium "$R1ROUTE" true "$RV_M" -; python3 -c 'import json,sys; p=sys.argv[1]; dk=sys.argv[2]; r=[json.loads(l) for l in open(p)]; [x.update(driver_kind=dk) for x in r if x.get("route")==sys.argv[3]]; open(p,"w").write("".join(json.dumps(x)+"\n" for x in r))' "$T/pm-ui-dk/gates.log" foreign-driver "$P1ROUTE"; pmrun "pm-ui-dk" "$PM"; chk "premerge rejects $DESC on a foreign driver_kind" bash -c "[ $PRC = 1 ] && grep -q 'provenance' '$T/pout'"
+pm_ev "pm-ui-dk" medium "$ROOT/routing.json" "$P1ROUTE" true "$OP_EFF" medium "$R1ROUTE" true "$RV_M" -; jq -c --arg dk foreign-driver --arg route "$P1ROUTE" 'if .route==$route then .driver_kind=$dk else . end' "$T/pm-ui-dk/gates.log" > "$T/pm-ui-dk/gates.tmp" && mv "$T/pm-ui-dk/gates.tmp" "$T/pm-ui-dk/gates.log"; pmrun "pm-ui-dk" "$PM"; chk "premerge rejects $DESC on a foreign driver_kind" bash -c "[ $PRC = 1 ] && grep -q 'provenance' '$T/pout'"
 printf '\n%s\n' "$([ $FAILED = 0 ] && echo 'UI ROUTING TESTS PASSED' || echo 'UI ROUTING TESTS FAILED')"; exit $FAILED

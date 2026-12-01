@@ -2,13 +2,14 @@
 # tests/implement-smoke.sh - fakes-only tests for the routing-driven scripts/implement.sh; temp HOME, no model call, no network.
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P); IM=$ROOT/scripts/implement.sh
+command -v jq >/dev/null || { printf 'implement-smoke.sh: jq not on PATH\n' >&2; exit 1; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/impl-smoke.XXXXXX"); T=$(cd "$T" && pwd -P); FAILED=0 OUTSIDE=0; trap '[ "$OUTSIDE" = 0 ] || kill "$OUTSIDE" 2>/dev/null; rm -rf "$T"' EXIT
 ok() { printf 'ok   impl: %s\n' "$1"; }; bad() { printf 'FAIL impl: %s\n' "$1"; FAILED=1; [ -z "${CI:-}" ] || [ ! -f "$T/out" ] || sed 's/^/  | /' "$T/out" | tail -n 20; }
 chk() { local d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
 . "$(dirname "$0")/ds-skills-env.sh"; rt() { ds_skills routing --skill-dir "$ROOT" "$@"; }; IFS=$'\t' read -r IR IP IMDL ID IE IPIN IDK ICM <<< "$(rt impl-tsv)"; IFS=$'\t' read -r PN PR PM PO PDK <<< "$(rt gate-tsv plan)"
 export T HOME=$T/home; EVR=$HOME/.local/state/dev-evidence; E=$EVR/task; PLANEFF=$(rt effort plan medium); PA0=neon-a; PMODEL=$PM
 export DEF_PROVIDER="$IP" DEF_ID="$ID" DEF_VARIANT="$IE" PM PR PA0 PDK PLANEFF
-mkdir -p "$E" "$T/bin" "$T/oc" "$T/sys"; ln -s "$(command -v python3)" "$T/sys/python3"; TO=$(command -v timeout) || { echo "implement-smoke: timeout(1) not on PATH" >&2; exit 1; }; case $TO in /usr/bin/timeout|/bin/timeout) ;; *) ln -s "$TO" "$T/sys/timeout" ;; esac
+mkdir -p "$E" "$T/bin" "$T/oc" "$T/sys"; TO=$(command -v timeout) || { echo "implement-smoke: timeout(1) not on PATH" >&2; exit 1; }; case $TO in /usr/bin/timeout|/bin/timeout) ;; *) ln -s "$TO" "$T/sys/timeout" ;; esac
 cat > "$T/oc/opencode" <<'FAKE'
 #!/bin/bash
 printf 'opencode %s | cfg=%s free=%s cc=%s xdg=%s state=%s tmp=%s pwd=%s\n' "$*" "${OPENCODE_CONFIG_DIR:-}" "${OPENCODE_DISABLE_FREE_MODELS:-}" "${OPENCODE_DISABLE_CLAUDE_CODE:-}" "${XDG_CACHE_HOME:-}" "${XDG_STATE_HOME:-}" "${TMPDIR:-}" "$PWD" >> "$T/calls.log"
@@ -32,7 +33,7 @@ elif [ "$resume" = 1 ]; then c=${FAKE_RESUME_COST:-0}; [ -z "${FAKE_RESUME_ACTIO
 else [ -z "${FAKE_ACTION:-}" ] || eval "$FAKE_ACTION"; fi
 case $n in
   1) [ -z "${FAKE_PROBE_LEAK:-}" ] || leak=1 ;;
-  3) [ -z "${FAKE_LEAK_RESUME:-}" ] || leak=1; [ -z "${FAKE_RESUME_SLEEP:-}" ] || exec sleep "$FAKE_RESUME_SLEEP"; [ -z "${FAKE_DEEP_RESUME:-}" ] || python3 -c 'print("{\"type\": \"tool\", \"part\": {\"input\": " + "[" * 600 + "]" * 600 + "}}")' ;;
+  3) [ -z "${FAKE_LEAK_RESUME:-}" ] || leak=1; [ -z "${FAKE_RESUME_SLEEP:-}" ] || exec sleep "$FAKE_RESUME_SLEEP"; [ -z "${FAKE_DEEP_RESUME:-}" ] || printf '{"type": "tool", "part": {"input": %s%s}}\n' "$(printf '%600s' | tr ' ' '[')" "$(printf '%600s' | tr ' ' ']')" ;;
   *) [ -z "${FAKE_LEAK:-}" ] || leak=1 ;;
 esac
 # A leak is the delimiter in THIS turn's own assistant text; a tool output quoting it is not.
@@ -51,17 +52,12 @@ export W=$T/wt; R=$T/repo; git init -q -b main "$R"; mkdir -p "$R/src" "$R/tests
 printf "it('x', () => {})\n" > "$R/tests/a.test.js"; printf '{"devDependencies": {}}\n' > "$R/package.json"; printf 'lock\n' > "$R/bun.lock"
 printf '*.ok\nignored.txt\n' > "$R/.gitignore"; git -C "$R" add -A; git -C "$R" -c user.name=t -c user.email=t@e commit -qm base; git -C "$R" worktree add -q --detach "$W"
 # mkplan NAME [field=value ...]: a T3-verified Neon plan row (route/model/provenance/engine) that `ds-skills implement plan` accepts.
-mkplan() { local f=plan-$1.json; shift; local fs fld
+mkplan() { local f=plan-$1.json; shift; local fs row kv
   printf '{"structured_output": {"gate": "plan", "tier": "medium", "acceptance_criteria": ["ac"], "design": "d-%s", "files": ["src/a.txt", "src/b.txt", "tests/", "docs/", "package.json", "bun.lock", ".github/"], "tests": ["t"]}}\n' "${f%.json}" > "$E/$f"; fs=$(shasum -a 256 "$E/$f" | awk '{print $1}')
-  python3 - "$E/gates.log" "$f" "$fs" "$@" <<'PY'
-import json, os, sys
-p, f, fs = sys.argv[1:4]
-d = {"gate": "plan", "status": "ok", "route": os.environ["PR"], "model": os.environ["PM"], "effort": os.environ["PLANEFF"], "driver_kind": os.environ["PDK"], "provenance_mode": "t3-verified",
-     "engine": "t3-delegate", "file": f, "file_sha256": fs, "key": fs, "session_id": "child-1", "parent_thread_id": "parent-1", "account": os.environ["PA0"]}
-for kv in sys.argv[4:]:
-    k, v = kv.split("=", 1); d[k] = v
-open(p, "a").write(json.dumps(d) + "\n")
-PY
+  row=$(jq -cn --arg route "$PR" --arg model "$PM" --arg effort "$PLANEFF" --arg dk "$PDK" --arg file "$f" --arg fs "$fs" --arg acct "$PA0" \
+    '{gate:"plan",status:"ok",route:$route,model:$model,effort:$effort,driver_kind:$dk,provenance_mode:"t3-verified",engine:"t3-delegate",file:$file,file_sha256:$fs,key:$fs,session_id:"child-1",parent_thread_id:"parent-1",account:$acct}')
+  for kv in "$@"; do row=$(printf '%s' "$row" | jq -c --arg k "${kv%%=*}" --arg v "${kv#*=}" '.[$k]=$v'); done
+  printf '%s\n' "$row" >> "$E/gates.log"
 }
 fresh() { rm -f "$T/taint" "$T/nolsof" "$T/nops" "$T/runseq"; git -C "$W" reset -q --hard; git -C "$W" clean -qffdx; rm -rf "$E"; mkdir -p "$E"; mkplan p1; : > "$T/calls.log"; unset FAKE_ACTION FAKE_RESUME_ACTION FAKE_COST FAKE_RESUME_COST FAKE_ERR FAKE_ERR_RESUME FAKE_PROBE_MODEL FAKE_PROBE_LEAK FAKE_LEAK FAKE_LEAK_RESUME FAKE_DEEP_RESUME FAKE_TIN FAKE_TOOLQUOTE FAKE_RESUME_SLEEP IMPL_DEADLINE NOOC NOEV CWD XDG_CACHE_HOME XDG_STATE_HOME; }
 im() { local p="$T/bin:$T/sys:/usr/bin:/bin:/usr/sbin:/sbin"; [ -n "${NOOC:-}" ] || p="$T/oc:$p"
@@ -87,13 +83,7 @@ badplan "effort xhigh rejected" effort=xhigh; badplan "effort empty rejected" ef
 badplan "provenance_mode must be t3-verified" provenance_mode=provisional; badplan "engine must be t3-delegate" engine=claude-delegate
 badplan "driver_kind mismatch rejected" driver_kind=wrong-driver; badplan "driver_kind empty rejected" driver_kind=; badplan "missing account rejected" account=
 # --- happy DeepSeek run ---
-fresh; : > "$E/gates.log"; mkplan p1; python3 - "$E/gates.log" <<'PY'
-import json, sys
-p = sys.argv[1]; out = []
-for line in open(p):
-    d = json.loads(line); d.pop("driver_kind", None); out.append(json.dumps(d))
-open(p, "w").write("\n".join(out) + "\n")
-PY
+fresh; : > "$E/gates.log"; mkplan p1; jq -c 'del(.driver_kind)' "$E/gates.log" > "$E/gates.tmp" && mv "$E/gates.tmp" "$E/gates.log"
 NOOC=1 im medium --bootstrap none; chk "legacy plan row without driver_kind accepted" test "$IRC" = 3
 fresh; mkdir -p "$T/xc" "$T/xs" "$T/tmpx"; FAKE_ACTION="echo b > src/a.txt; echo x > ignored.txt; $RES" IMPL_MODEL=x OPENCODE_MODEL=y XDG_CACHE_HOME=$T/xc XDG_STATE_HOME=$T/xs TMPDIR=$T/tmpx im medium --bootstrap none
 chk "happy: exit 0" test "$IRC" = 0

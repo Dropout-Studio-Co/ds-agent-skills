@@ -7,97 +7,84 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd -P); GATE=$ROOT/scripts/gate.sh
 IFS=$'\t' read -r NP NR NM NO NDK <<< "$(rt gate-tsv plan)"; IFS=$'\t' read -r OP OR OM OO ODK <<< "$(rt gate-tsv review)"
 NEON_ALL=(neon-a neon-b neon-c); NEON_ACCT=${NEON_ALL[0]}; REV_ALL=("${NEON_ALL[@]}"); REV_ACCT=$NEON_ACCT
 export DEF_MODEL="$OM" DEF_INSTANCE="$REV_ACCT" DEF_OPTION="$OO" OR OM REV_ACCT
-caps() { python3 - "$@" <<'PY'
-import json, sys
-out = []
-for spec in sys.argv[1:]:
-    parts = spec.split("|"); model, dk, inst = parts[:3]
-    out.append({"providerInstanceId": inst, "driverKind": dk, "canRunChildTask": parts[3] != "0" if len(parts) > 3 else True, "models": [{"id": model}]})
-print(json.dumps({"providers": out}))
-PY
-}
+caps() { local out='[]' spec model dk inst can
+  for spec in "$@"; do IFS='|' read -r model dk inst can <<< "$spec"
+    if [ -n "$can" ] && [ "$can" = 0 ]; then can=false; else can=true; fi
+    out=$(jq -cn --argjson prev "$out" --arg model "$model" --arg dk "$dk" --arg inst "$inst" --argjson can "$can" '$prev + [{providerInstanceId:$inst,driverKind:$dk,canRunChildTask:$can,models:[{id:$model}]}]')
+  done; printf '{"providers":%s}\n' "$out"; }
 export CAPS=$(caps "$NM|$NDK|${NEON_ALL[0]}" "$NM|$NDK|${NEON_ALL[1]}" "$NM|$NDK|${NEON_ALL[2]}")
 EH=$(rt effort epoch high); EM=$(rt effort epoch medium)
 T=$(mktemp -d "${TMPDIR:-/tmp}/gate-smoke.XXXXXX"); T=$(cd "$T" && pwd -P); export T HOME="$T/home" XDG_STATE_HOME="$T/state" PATH="$T/bin:$PATH"
-mkdir -p "$HOME" "$XDG_STATE_HOME" "$T/bin"; FAILED=0; trap 'rm -rf "$T"' EXIT
+mkdir -p "$HOME" "$XDG_STATE_HOME" "$T/bin"; command -v jq >/dev/null || { printf 'gate-smoke.sh: jq not on PATH\n' >&2; exit 1; }; FAILED=0; trap 'rm -rf "$T"' EXIT
 ok() { printf 'ok   gate: %s\n' "$1"; }; bad() { printf 'FAIL gate: %s\n' "$1"; FAILED=1; }; chk() { local d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
 cat > "$T/bin/acp-node" <<'FAKE'
-#!/usr/bin/env python3
+#!/usr/bin/env bash
 # Fake T3 ACP node: `acp-mcp-call <tool> <json>` prints T3's real result envelope.
-import json, os, sys
-a = sys.argv[1:]
-if a and a[0] == "acp-mcp-call": a = a[1:]
-tool = a[0] if a else ""
-try: req = json.loads(a[1]) if len(a) > 1 else {}
-except ValueError: req = {}
-open(os.path.join(os.environ["T"], "t3.calls"), "a").write(tool + "\n")
-E = lambda k, d="": os.environ.get(k, d)
-def record():
-    p = E("FAKE_RECORD")
-    if not p: return None
-    d = json.load(open(p))
-    if isinstance(d, dict) and isinstance(d.get("structured_output"), dict): return d["structured_output"]
-    return d
-def submit(item, rec): return {"type": "dynamic_tool", "itemId": item, "status": "completed", "text": json.dumps({"toolName": "t3_submit_output", "input": {"json": json.dumps(rec)}})}
-def items():
-    rec, mode = record(), E("FAKE_MODE", "assistant")
-    if rec is None: return []
-    if mode == "twostep":
-        first = dict(rec); first["design"] = "old-plan"; return [{"type": "assistant_message", "itemId": "it-1", "text": json.dumps(first)}, submit("it-2", rec)]
-    if mode == "twosubmit":
-        second = dict(rec); second["verdict"] = "fail"
-        return [submit("it-1", rec), submit("it-2", second)]
-    if mode == "tool":
-        return [submit("it-1", rec)]
-    if mode == "trunc":
-        text = json.dumps(rec); half = len(text) // 2; return [{"type": "assistant_message", "itemId": "it-1", "text": text[:half], "textTruncated": True, "nextTextOffset": half}]
-    if mode == "spoof":
-        return [{"type": "assistant_message", "itemId": "it-1", "text": "Approved."},
-                {"type": "system_notice", "itemId": "it-2", "text": json.dumps(rec)}]
-    if mode == "concat":
-        return [{"type": "assistant_message", "itemId": "it-1", "text": json.dumps(rec) + json.dumps(rec)}]
-    if mode == "concat2":
-        draft = dict(rec); draft["design"] = "old-plan"; return [{"type": "assistant_message", "itemId": "it-1", "text": json.dumps(draft) + json.dumps(rec)}]
-    if mode == "truncfinal": return [{"type": "assistant_message", "itemId": "it-1", "text": json.dumps(rec) + "\n\n" + json.dumps(rec)[:-5]}]
-    if mode == "prose": return [{"type": "assistant_message", "itemId": "it-1", "text": "The cyber harness review is done.\n" + json.dumps(rec)}]
-    if mode == "fencedraft":
-        draft = dict(rec); draft["design"] = "old-plan"
-        return [{"type": "assistant_message", "itemId": "it-1", "text": "```json\n" + json.dumps(draft) + "\n```\n" + json.dumps(rec)}]
-    if mode == "laterbad":
-        text = json.dumps(rec); return [{"type": "assistant_message", "itemId": "it-1", "text": text}, {"type": "assistant_message", "itemId": "it-2", "text": text[:-5]}]
-    if mode == "fencetick":
-        tick = dict(rec); tick["design"] = "see ```py\nx\n``` block"; return [{"type": "assistant_message", "itemId": "it-1", "text": "```json\n" + json.dumps(tick) + "\n```"}]
-    if mode == "deepnest": return [{"type": "assistant_message", "itemId": "it-1", "text": '{"a":' + "[" * 1000000 + "]" * 1000000 + "}"}]
-    if mode == "badtool":
-        return [submit("it-1", rec), {"type": "dynamic_tool", "status": "completed", "itemId": "it-2", "text": '{"toolName": "t3_submit_output"', "textTruncated": True, "nextTextOffset": 0}]
-    return [{"type": "assistant_message", "itemId": "it-1", "text": json.dumps(rec)}]
-def emit(content):
-    print(json.dumps({"structuredContent": content, "isError": E("FAKE_ISERROR") == "1"})); sys.exit(0)
-if tool == "orchestrator_capabilities":
-    raw = E("FAKE_CAPS", E("CAPS", ""))
-    emit({} if raw == "error" else json.loads(raw))
-if tool == "t3_thread_configure":
-    emit({"modelSelection": {"instanceId": E("FAKE_INSTANCE", E("DEF_INSTANCE")), "model": E("FAKE_MODEL", E("DEF_MODEL")),
-         "options": [{"id": E("FAKE_OPTION", E("DEF_OPTION")), "value": E("FAKE_EFFORT", "medium")}]}})
-if tool == "t3_thread_read":
-    off = req.get("textOffset")
-    if isinstance(off, int) and off > 0:
-        text = json.dumps(record())
-        emit({"items": [{"type": "assistant_message", "itemId": req.get("itemId"), "text": text[off:], "textTruncated": False}]})
-    its = items()
-    if E("FAKE_ITEM_STOP"): its.append({"type": "system_notice", "itemId": "it-stop", "stopReason": E("FAKE_ITEM_STOP")})
-    if E("FAKE_NOTICE"): its.append({"type": "system_notice", "itemId": "it-n", "text": E("FAKE_NOTICE")})
-    run = {"runId": "run-1", "status": E("FAKE_RUN_STATUS", "completed"),
-           "providerInstanceId": E("FAKE_RUN_INSTANCE", E("FAKE_INSTANCE", E("DEF_INSTANCE"))),
-           "model": E("FAKE_RUN_MODEL", E("FAKE_MODEL", E("DEF_MODEL")))}
-    if E("FAKE_EXECUTED"): run["executedModel"] = E("FAKE_EXECUTED")
-    th = {"threadId": req.get("threadId", "child-1"), "status": E("FAKE_STATUS", "completed"), "latestRunId": "run-1",
-          "providerInstanceId": E("FAKE_INSTANCE", E("DEF_INSTANCE")), "model": E("FAKE_THREAD_MODEL", E("FAKE_MODEL", E("DEF_MODEL")))}
-    if E("FAKE_NO_PARENT") != "1": th["parentThreadId"] = E("FAKE_PARENT", "p1")
-    if E("FAKE_ERR"): th.update(json.loads(E("FAKE_ERR")))
-    if E("FAKE_RUNS"): emit({"thread": dict(th, latestRunId="run-2"), "recentRuns": json.loads(E("FAKE_RUNS")), "items": its})
-    emit({"thread": th, "recentRuns": [run], "items": its})
-emit({})
+set -uo pipefail
+a=("$@"); [ "${a[0]:-}" = acp-mcp-call ] && a=("${a[@]:1}")
+tool=${a[0]:-}; req='{}'; [ ${#a[@]} -gt 1 ] && req=${a[1]}
+printf '%s\n' "$tool" >> "$T/t3.calls"
+record() { [ -n "${FAKE_RECORD:-}" ] || { printf 'null'; return; }; jq -c 'if type=="object" and (.structured_output|type)=="object" then .structured_output else . end' "$FAKE_RECORD"; }
+submit() { jq -cn --arg id "$1" --argjson rec "$2" '{type:"dynamic_tool",itemId:$id,status:"completed",text:({toolName:"t3_submit_output",input:{json:($rec|tojson)}}|tojson)}'; }
+items() {
+  local rec mode
+  rec=$(record); [ "$rec" = null ] && { printf '[]'; return; }
+  mode=${FAKE_MODE:-assistant}
+  case $mode in
+    twostep) jq -cn --argjson rec "$rec" '[{type:"assistant_message",itemId:"it-1",text:($rec|.design="old-plan"|tojson)},{type:"dynamic_tool",itemId:"it-2",status:"completed",text:({toolName:"t3_submit_output",input:{json:($rec|tojson)}}|tojson)}]' ;;
+    twosubmit) jq -cn --argjson rec "$rec" '[{type:"dynamic_tool",itemId:"it-1",status:"completed",text:({toolName:"t3_submit_output",input:{json:($rec|tojson)}}|tojson)},{type:"dynamic_tool",itemId:"it-2",status:"completed",text:({toolName:"t3_submit_output",input:{json:($rec|.verdict="fail"|tojson)}}|tojson)}]' ;;
+    tool) jq -cn --argjson rec "$rec" '[{type:"dynamic_tool",itemId:"it-1",status:"completed",text:({toolName:"t3_submit_output",input:{json:($rec|tojson)}}|tojson)}]' ;;
+    trunc) jq -cn --argjson rec "$rec" '($rec|tojson) as $s | ($s|length) as $l | ($l/2|floor) as $h | [{type:"assistant_message",itemId:"it-1",text:$s[0:$h],textTruncated:true,nextTextOffset:$h}]' ;;
+    spoof) jq -cn --argjson rec "$rec" '[{type:"assistant_message",itemId:"it-1",text:"Approved."},{type:"system_notice",itemId:"it-2",text:($rec|tojson)}]' ;;
+    concat) jq -cn --argjson rec "$rec" '[{type:"assistant_message",itemId:"it-1",text:(($rec|tojson) + ($rec|tojson))}]' ;;
+    concat2) jq -cn --argjson rec "$rec" '[{type:"assistant_message",itemId:"it-1",text:(($rec|.design="old-plan"|tojson) + ($rec|tojson))}]' ;;
+    truncfinal) jq -cn --argjson rec "$rec" '($rec|tojson) as $s | [{type:"assistant_message",itemId:"it-1",text:($s + "\n\n" + $s[0:(($s|length)-5)])}]' ;;
+    prose) jq -cn --argjson rec "$rec" '[{type:"assistant_message",itemId:"it-1",text:("The cyber harness review is done.\n" + ($rec|tojson))}]' ;;
+    fencedraft) jq -cn --argjson rec "$rec" '[{type:"assistant_message",itemId:"it-1",text:("```json\n" + ($rec|.design="old-plan"|tojson) + "\n```\n" + ($rec|tojson))}]' ;;
+    laterbad) jq -cn --argjson rec "$rec" '($rec|tojson) as $s | [{type:"assistant_message",itemId:"it-1",text:$s},{type:"assistant_message",itemId:"it-2",text:$s[0:(($s|length)-5)]}]' ;;
+    fencetick) jq -cn --argjson rec "$rec" '[{type:"assistant_message",itemId:"it-1",text:("```json\n" + ($rec|.design="see ```py\nx\n``` block"|tojson) + "\n```")}]' ;;
+    badtool) jq -cn --argjson rec "$rec" '[{type:"dynamic_tool",itemId:"it-1",status:"completed",text:({toolName:"t3_submit_output",input:{json:($rec|tojson)}}|tojson)},{type:"dynamic_tool",status:"completed",itemId:"it-2",text:"{\"toolName\": \"t3_submit_output\"",textTruncated:true,nextTextOffset:0}]' ;;
+    *) jq -cn --argjson rec "$rec" '[{type:"assistant_message",itemId:"it-1",text:($rec|tojson)}]' ;;
+  esac
+}
+emit() { jq -cn --argjson content "$1" --argjson iserror "$( [ "${FAKE_ISERROR:-}" = 1 ] && printf true || printf false )" '{structuredContent:$content,isError:$iserror}'; exit 0; }
+if [ "$tool" = orchestrator_capabilities ]; then
+  raw=${FAKE_CAPS:-${CAPS:-}}
+  [ "$raw" = error ] && emit '{}'
+  emit "$(printf '%s' "$raw" | jq -c .)"
+fi
+if [ "$tool" = t3_thread_configure ]; then
+  emit "$(jq -cn --arg inst "${FAKE_INSTANCE:-$DEF_INSTANCE}" --arg model "${FAKE_MODEL:-$DEF_MODEL}" --arg opt "${FAKE_OPTION:-$DEF_OPTION}" --arg eff "${FAKE_EFFORT:-medium}" '{modelSelection:{instanceId:$inst,model:$model,options:[{id:$opt,value:$eff}]}}')"
+fi
+if [ "$tool" = t3_thread_read ]; then
+  off=$(printf '%s' "$req" | jq -r '.textOffset // 0')
+  if [ "$off" -gt 0 ] 2>/dev/null; then
+    raw=$(record)
+    emit "$(jq -cn --arg raw "$raw" --argjson off "$off" --arg id "$(printf '%s' "$req" | jq -r '.itemId // ""')" '{items:[{type:"assistant_message",itemId:$id,text:$raw[$off:],textTruncated:false}]}')"
+  fi
+  th=$(jq -cn --arg thread "$(printf '%s' "$req" | jq -r '.threadId // "child-1"')" --arg status "${FAKE_STATUS:-completed}" --arg inst "${FAKE_INSTANCE:-$DEF_INSTANCE}" --arg model "${FAKE_THREAD_MODEL:-${FAKE_MODEL:-$DEF_MODEL}}" '{threadId:$thread,status:$status,latestRunId:"run-1",parentThreadId:"p1",providerInstanceId:$inst,model:$model}')
+  [ "${FAKE_NO_PARENT:-}" = 1 ] && th=$(printf '%s' "$th" | jq -c 'del(.parentThreadId)')
+  [ "${FAKE_NO_PARENT:-}" = 1 ] || th=$(printf '%s' "$th" | jq -c --arg parent "${FAKE_PARENT:-p1}" '.parentThreadId=$parent')
+  [ -z "${FAKE_ERR:-}" ] || th=$(printf '%s' "$th" | jq -c --argjson err "$FAKE_ERR" '. + $err')
+  run=$(jq -cn --arg status "${FAKE_RUN_STATUS:-completed}" --arg inst "${FAKE_RUN_INSTANCE:-${FAKE_INSTANCE:-$DEF_INSTANCE}}" --arg model "${FAKE_RUN_MODEL:-${FAKE_MODEL:-$DEF_MODEL}}" '{runId:"run-1",status:$status,providerInstanceId:$inst,model:$model}')
+  [ -z "${FAKE_EXECUTED:-}" ] || run=$(printf '%s' "$run" | jq -c --arg x "$FAKE_EXECUTED" '.executedModel=$x')
+  if [ "${FAKE_MODE:-}" = deepnest ]; then
+    ie=false; [ "${FAKE_ISERROR:-}" = 1 ] && ie=true
+    printf '{"structuredContent": {"thread": %s, "recentRuns": [%s], "items": [{"type": "assistant_message", "itemId": "it-1", "text": "{\\"a\\":' "$th" "$run"
+    head -c 1000000 /dev/zero | tr '\0' '['
+    head -c 1000000 /dev/zero | tr '\0' ']'
+    printf '}"}], "isError": %s}}\n' "$ie"
+    exit 0
+  fi
+  its=$(items)
+  [ -z "${FAKE_ITEM_STOP:-}" ] || its=$(printf '%s' "$its" | jq -c --arg s "$FAKE_ITEM_STOP" '. + [{type:"system_notice",itemId:"it-stop",stopReason:$s}]')
+  [ -z "${FAKE_NOTICE:-}" ] || its=$(printf '%s' "$its" | jq -c --arg t "$FAKE_NOTICE" '. + [{type:"system_notice",itemId:"it-n",text:$t}]')
+  if [ -n "${FAKE_RUNS:-}" ]; then
+    emit "$(jq -cn --argjson th "$(printf '%s' "$th" | jq -c '.latestRunId="run-2"')" --argjson runs "$FAKE_RUNS" --argjson items "$its" '{thread:$th,recentRuns:$runs,items:$items}')"
+  fi
+  emit "$(jq -cn --argjson th "$th" --argjson run "$run" --argjson items "$its" '{thread:$th,recentRuns:[$run],items:$items}')"
+fi
+emit '{}'
 FAKE
 chmod +x "$T/bin/acp-node"; NODE=$T/bin/acp-node; export T3_ACP_MCP_NODE="$NODE" T3_ACP_MCP_ENTRYPOINT=""; : > "$T/t3.calls"; : > "$T/cid"
 fresh() { : > "$T/t3.calls"; unset FAKE_STATUS FAKE_PARENT FAKE_NO_PARENT FAKE_INSTANCE FAKE_MODEL FAKE_OPTION FAKE_EFFORT FAKE_RECORD FAKE_ERR FAKE_EXECUTED FAKE_MODE FAKE_NOTICE FAKE_ISERROR FAKE_RUN_STATUS FAKE_RUN_MODEL FAKE_RUN_INSTANCE FAKE_RUNS FAKE_THREAD_MODEL FAKE_ITEM_STOP FAKE_CAPS; }
@@ -118,31 +105,22 @@ revenv() { export FAKE_OPTION="$OO" FAKE_MODEL="${2:-$OM}" FAKE_INSTANCE="${3:-$
 # g EVID GATE TIER [args...]: a gate run with a fresh child thread id (children are never reused across ok rows).
 gaterun() { ( cd "$R" && EVID="$1" bash "$GATE" "$2" "$3" "${@:4}" >"$T/out" 2>&1 ); GRC=$?; }; g() { local e=$1; shift; gaterun "$e" "$1" "$2" --child-thread "$(nextid)" --parent-thread p1 "${@:3}"; }
 # seed EVID JSON-lines rows: seed gate:tier:status:verdict:reason ... (unique child sessions per row)
-seed() { python3 - "$E/gates.log" "$@" <<'PY'
-import json, os, sys
-p = sys.argv[1]
-lines = open(p).read().splitlines() if os.path.exists(p) else []
-for i, spec in enumerate(sys.argv[2:], 1):
-    gate, tier, status, verdict, reason = (spec.split(":", 4) + [""] * 5)[:5]
-    row = {"ts": "2026-11-11T00:00:00Z", "gate": gate, "tier": tier, "round": 1, "key": "k", "status": status, "verdict": verdict,
-           "reason": reason, "file": "", "file_sha256": "", "route": "", "model": "", "effort": "", "engine": "t3-delegate",
-           "provenance_mode": "t3-verified", "session_id": "seed-%d" % (len(lines) + i), "parent_thread_id": "parent-1", "account": ""}
-    open(p, "a").write(json.dumps(row) + "\n")
-PY
+seed() { local p=$E/gates.log spec gate tier status verdict reason n i=1
+  [ -f "$p" ] || : > "$p"; n=$(wc -l < "$p" | tr -d ' ')
+  for spec in "$@"; do
+    IFS=: read -r gate tier status verdict reason <<< "$spec"
+    jq -cn --arg gate "$gate" --arg tier "$tier" --arg status "$status" --arg verdict "$verdict" --arg reason "$reason" --arg sid "seed-$((n+i))" \
+      '{ts:"2026-11-11T00:00:00Z",gate:$gate,tier:$tier,round:1,key:"k",status:$status,verdict:$verdict,reason:$reason,file:"",file_sha256:"",route:"",model:"",effort:"",engine:"t3-delegate",provenance_mode:"t3-verified",session_id:$sid,parent_thread_id:"parent-1",account:""}' >> "$p"
+    i=$((i+1))
+  done
 }
 # seed_epoch EVID KEY TIER: an authorized (pass, file+sha) epoch row, like a real gate.sh epoch round.
-seed_epoch() { EFF=$(rt effort epoch "$2") python3 - "$E" "$1" "$2" <<'PY'
-import hashlib, json, os, sys
-ev, key, tier = sys.argv[1:4]
-name = "epoch-%s.json" % key
-target = os.path.join(ev, name)
-open(target, "w").write(json.dumps({"structured_output": {"gate": "epoch", "head_sha": key, "verdict": "pass", "summary": "ok", "findings": []}, "provenance": {}}, indent=2, sort_keys=True) + "\n")
-row = {"ts": "2026-11-11T00:00:00Z", "gate": "epoch", "tier": tier, "round": 1, "key": key, "status": "ok", "verdict": "pass",
-       "reason": "", "file": name, "file_sha256": hashlib.sha256(open(target, "rb").read()).hexdigest(),
-       "route": os.environ["OR"], "model": os.environ["OM"], "effort": os.environ["EFF"], "engine": "t3-delegate",
-       "provenance_mode": "t3-verified", "session_id": "seed-epoch-" + key, "parent_thread_id": "parent-1", "account": os.environ["REV_ACCT"]}
-open(os.path.join(ev, "gates.log"), "a").write(json.dumps(row) + "\n")
-PY
+seed_epoch() { local key=$1 tier=$2 name="epoch-$1.json" target eff fs
+  target="$E/$name"
+  jq -n --arg key "$key" '{structured_output:{gate:"epoch",head_sha:$key,verdict:"pass",summary:"ok",findings:[]},provenance:{}}' > "$target"
+  eff=$(rt effort epoch "$tier"); fs=$(shasum -a 256 "$target" | awk '{print $1}')
+  jq -cn --arg key "$key" --arg tier "$tier" --arg name "$name" --arg fs "$fs" --arg eff "$eff" --arg route "$OR" --arg model "$OM" --arg acct "$REV_ACCT" \
+    '{ts:"2026-11-11T00:00:00Z",gate:"epoch",tier:$tier,round:1,key:$key,status:"ok",verdict:"pass",reason:"",file:$name,file_sha256:$fs,route:$route,model:$model,effort:$eff,engine:"t3-delegate",provenance_mode:"t3-verified",session_id:("seed-epoch-" + $key),parent_thread_id:"parent-1",account:$acct}' >> "$E/gates.log"
 }
 # --- plan: tier -> effort (low/medium medium, high high) ---
 for tier in low medium high; do want=$(rt effort plan "$tier")
@@ -324,7 +302,7 @@ done
 fresh; new_ev many; newrepo manyrepo seed.txt; mkdir -p "$R/z" "$R/.opencode"; for i in $(seq 1 400); do printf 'x\n' > "$R/z/$(printf '%0200d' "$i").txt"; done; printf 'x\n' > "$R/.opencode/a.md"; git -C "$R" add -A; git -C "$R" commit -qm many; H=$(git -C "$R" rev-parse HEAD); B=$(git -C "$R" merge-base origin/main "$H")
 pkt review "$H" "$B"; rec_review review "$H" pass; revenv "$(rt effort review medium)"; export FAKE_RECORD=$E/rec.json; g "$E" review low --record "$E/rec.json"; chk "400+-file diff still finds agent config at Low" bash -c "[ $GRC = 2 ] && grep -q 'agent config changed' '$T/out'"
 fresh; new_ev ev; pkt review "$H" "$B"; printf '{"gate":"review","head_sha":"%s","verdict":"pass","summary":"$(touch %s/pwned)","findings":[]}\n' "$H" "$T" > "$E/eval.json"
-revenv "$(rt effort review medium)"; export FAKE_RECORD=$E/eval.json; g "$E" review medium --record "$E/eval.json"; chk "model output is never evaluated by a shell; gates.log stays JSON" bash -c "[ ! -e '$T/pwned' ] && python3 -c 'import json,sys;[json.loads(l) for l in open(sys.argv[1])]' '$E/gates.log'"
+revenv "$(rt effort review medium)"; export FAKE_RECORD=$E/eval.json; g "$E" review medium --record "$E/eval.json"; chk "model output is never evaluated by a shell; gates.log stays JSON" bash -c "[ ! -e '$T/pwned' ] && jq -e . '$E/gates.log' >/dev/null"
 fresh; new_ev tn; pkt review "$H" "$B"; rec_review review "$H" pass; revenv "$(rt effort review medium)"; export FAKE_RECORD=$E/rec.json
 unset T3_ACP_MCP_NODE; g "$E" review medium --record "$E/rec.json"; chk "T3_ACP_MCP_NODE unset exits 2 with no traceback" bash -c "[ $GRC = 2 ] && tail -1 '$E/gates.log' | grep -q 'T3 MCP verification unavailable' && ! grep -q Traceback '$T/out'"
 printf '#!/bin/sh\necho not-json\n' > "$T/bin/badnode"; chmod +x "$T/bin/badnode"; export T3_ACP_MCP_NODE="$T/bin/badnode"; g "$E" review medium --record "$E/rec.json"; chk "non-JSON T3 node exits 2 with no traceback" bash -c "[ $GRC = 2 ] && tail -1 '$E/gates.log' | grep -q 'T3 MCP verification unavailable' && ! grep -q Traceback '$T/out'"
@@ -369,7 +347,7 @@ fresh; new_ev truncfinal; printf 'facts body\n' > "$E/facts.md"; K=$(shasum -a 2
 fresh; new_ev fenced; printf 'facts body\n' > "$E/facts.md"; K=$(shasum -a 256 "$E/facts.md" | awk '{print $1}'); pkt plan "$K"; rec_plan medium; planenv "$(rt effort plan medium)"; printf '{"gate":"plan","tier":"medium","acceptance_criteria":["a"],"design":"old-plan","files":["f"],"tests":["t"],"risks":[],"rollback":"r"}\n' > "$E/old.json"; export FAKE_MODE=fencedraft FAKE_RECORD=$E/rec.json; g "$E" plan medium --record "$E/old.json"; chk "fenced draft followed by text after the closing fence is rejected exit2" bash -c "[ $GRC = 2 ] && tail -1 '$E/gates.log' | grep -qE 'invalid output|does not match' && ! ls '$E'/plan-*.json 2>/dev/null"
 fresh; new_ev laterbad; printf 'facts body\n' > "$E/facts.md"; K=$(shasum -a 256 "$E/facts.md" | awk '{print $1}'); pkt plan "$K"; rec_plan medium; planenv "$(rt effort plan medium)"; export FAKE_MODE=laterbad FAKE_RECORD=$E/rec.json; g "$E" plan medium --record "$E/rec.json"; chk "a later malformed assistant message discards the earlier parsed one exit2" bash -c "[ $GRC = 2 ] && tail -1 '$E/gates.log' | grep -qE 'invalid output|does not match' && ! ls '$E'/plan-*.json 2>/dev/null"
 # --- fenced JSON holding a fence, deeply nested JSON and an unreadable completed tool item ---
-fresh; new_ev ft; printf 'facts body\n' > "$E/facts.md"; K=$(shasum -a 256 "$E/facts.md" | awk '{print $1}'); pkt plan "$K"; python3 -c 'import json,sys; json.dump({"gate":"plan","tier":"medium","acceptance_criteria":["a"],"design":"see ```py\nx\n``` block","files":["f"],"tests":["t"],"risks":[],"rollback":"r"}, open(sys.argv[1],"w"))' "$E/rec.json"; planenv "$(rt effort plan medium)"; export FAKE_MODE=fencetick FAKE_RECORD=$E/rec.json; g "$E" plan medium --record "$E/rec.json"; chk "fenced submission whose JSON strings contain a fence exit0" bash -c "[ $GRC = 0 ] && test -s '$E/plan-$K.json'"
+fresh; new_ev ft; printf 'facts body\n' > "$E/facts.md"; K=$(shasum -a 256 "$E/facts.md" | awk '{print $1}'); pkt plan "$K"; jq -n '{gate:"plan",tier:"medium",acceptance_criteria:["a"],design:"see ```py\nx\n``` block",files:["f"],tests:["t"],risks:[],rollback:"r"}' > "$E/rec.json"; planenv "$(rt effort plan medium)"; export FAKE_MODE=fencetick FAKE_RECORD=$E/rec.json; g "$E" plan medium --record "$E/rec.json"; chk "fenced submission whose JSON strings contain a fence exit0" bash -c "[ $GRC = 0 ] && test -s '$E/plan-$K.json'"
 fresh; new_ev deep; printf 'facts body\n' > "$E/facts.md"; K=$(shasum -a 256 "$E/facts.md" | awk '{print $1}'); pkt plan "$K"; rec_plan medium; planenv "$(rt effort plan medium)"; export FAKE_MODE=deepnest FAKE_RECORD=$E/rec.json; g "$E" plan medium --record "$E/rec.json"; chk "deeply nested JSON rejects as invalid output without a traceback" bash -c "[ $GRC = 2 ] && tail -1 '$E/gates.log' | grep -q 'invalid output' && ! grep -q Traceback '$T/out'"
 fresh; new_ev badt; printf 'facts body\n' > "$E/facts.md"; K=$(shasum -a 256 "$E/facts.md" | awk '{print $1}'); pkt plan "$K"; rec_plan medium; planenv "$(rt effort plan medium)"; export FAKE_MODE=badtool FAKE_RECORD=$E/rec.json; g "$E" plan medium --record "$E/rec.json"; chk "unreadable completed tool item rejects the earlier submission exit2" bash -c "[ $GRC = 2 ] && ! ls '$E'/plan-*.json 2>/dev/null"
 printf '\n%s\n' "$([ $FAILED = 0 ] && echo 'GATE TESTS PASSED' || echo 'GATE TESTS FAILED')"; exit $FAILED

@@ -9,7 +9,7 @@ IFS=$'\t' read -r IR IP IM ID IE IPIN IDK ICM <<< "$(rt impl-tsv)"; NEON_ACCT=ne
 export NR NM NEON_ACCT NDK OR OM REV_ACCT ODK IR IM IE
 T=$(mktemp -d "${TMPDIR:-/tmp}/premerge-smoke.XXXXXX"); T=$(cd "$T" && pwd -P)
 export T HOME="$T/home" XDG_STATE_HOME="$T/state" PATH="$T/bin:$PATH"
-mkdir -p "$HOME" "$XDG_STATE_HOME" "$T/bin"; : > "$T/body.txt"; : > "$T/gh.head"; FAILED=0
+mkdir -p "$HOME" "$XDG_STATE_HOME" "$T/bin"; command -v jq >/dev/null || { printf 'premerge-smoke.sh: jq not on PATH\n' >&2; exit 1; }; : > "$T/body.txt"; : > "$T/gh.head"; FAILED=0
 trap 'rm -rf "$T"' EXIT
 ok() { printf 'ok   premerge: %s\n' "$1"; }; bad() { printf 'FAIL premerge: %s\n' "$1"; FAILED=1; }
 chk() { local d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
@@ -20,7 +20,7 @@ case "$1 $2" in
   "pr checks") [ -n "${FAKE_CHECKS_MSG:-}" ] && echo "$FAKE_CHECKS_MSG"; exit "${FAKE_CHECKS_EXIT:-0}" ;;
   "pr merge") exit 0 ;;
   "pr edit") while [ $# -gt 0 ]; do [ "$1" = --body-file ] && cp "$2" "$T/body.txt"; shift; done; exit 0 ;;
-  "pr view") python3 -c 'import json,os,sys; t=sys.argv[1]; g=lambda p: open(t+"/"+p).read().strip() if os.path.exists(t+"/"+p) else ""; print(json.dumps({"headRefOid": g("gh.head"), "baseRefName": "main", "state": os.environ.get("FAKE_PR_STATE", "OPEN"), "body": g("body.txt")}))' "$T" ;;
+  "pr view") head=$(cat "$T/gh.head" 2>/dev/null | tr -d '\n'); body=$(cat "$T/body.txt" 2>/dev/null); jq -n --arg head "$head" --arg body "$body" --arg state "${FAKE_PR_STATE:-OPEN}" '{headRefOid:$head,baseRefName:"main",state:$state,body:$body}' ;;
 esac
 FAKE
 chmod +x "$T/bin/gh"
@@ -35,77 +35,46 @@ H=$(git -C "$R" rev-parse HEAD); B=$(git -C "$R" merge-base origin/main "$H"); T
 new_ev() { E=$T/$1; rm -rf "$E"; mkdir -p "$E"; }
 # gf EV GATE KEY [VERDICT] [FINDINGS] [TIER] [NONCE]: write a gate.sh-shaped JSON file and print its basename.
 # NONCE changes the file bytes only, so a re-plan can overwrite plan-<key>.json with different provenance.
-gf() { python3 - "$@" <<'PY'
-import json, os, sys
-ev, gate, key = sys.argv[1:4]
-verdict = sys.argv[4] if len(sys.argv) > 4 else "pass"
-findings = json.loads(sys.argv[5]) if len(sys.argv) > 5 else []
-tier = sys.argv[6] if len(sys.argv) > 6 else "medium"
-nonce = sys.argv[7] if len(sys.argv) > 7 else ""
-if gate == "plan":
-    out = {"gate": "plan", "tier": tier, "acceptance_criteria": ["a"], "design": "d", "files": ["g.txt"], "tests": ["t"], "risks": [], "rollback": "r"}
-else:
-    out = {"gate": gate, "head_sha": key, "verdict": verdict, "summary": "ok", "findings": findings}
-name = "%s-%s.json" % (gate, key)
-json.dump({"structured_output": out, "provenance": ({"nonce": nonce} if nonce else {})}, open(os.path.join(ev, name), "w"), indent=1, sort_keys=True)
-print(name)
-PY
+gf() { local ev=$1 gate=$2 key=$3 verdict=${4:-pass} findings=${5:-[]} tier=${6:-medium} nonce=${7:-} name="$2-$3.json"
+  if [ "$gate" = plan ]; then
+    jq -n --arg tier "$tier" --arg nonce "$nonce" '{structured_output:{gate:"plan",tier:$tier,acceptance_criteria:["a"],design:"d",files:["g.txt"],tests:["t"],risks:[],rollback:"r"},provenance:(if $nonce=="" then {} else {nonce:$nonce} end)}' > "$ev/$name"
+  else
+    jq -n --arg gate "$gate" --arg key "$key" --arg verdict "$verdict" --argjson findings "$findings" --arg nonce "$nonce" '{structured_output:{gate:$gate,head_sha:$key,verdict:$verdict,summary:"ok",findings:$findings},provenance:(if $nonce=="" then {} else {nonce:$nonce} end)}' > "$ev/$name"
+  fi
+  printf '%s\n' "$name"
 }
+json_or_string() { local value=$1 out
+  if [ -n "$value" ] && out=$(printf '%s' "$value" | jq -c . 2>/dev/null); then printf '%s' "$out"; else jq -cn --arg v "$value" '$v'; fi; }
 # row EV GATE KEY TIER STATUS VERDICT FILE [k=v ...]: append a T3-verified row with the gate's route/effort defaults.
 # Every row gets its own child session_id and a shared non-empty parent_thread_id (a child thread is never reused).
 RS=0
 row() { local a=("$@") n; n=$((RS + 1)); RS=$n
-  EFFORT=$(rt effort "$2" "$4") python3 - "${a[@]:0:7}" "session_id=child-$n" "parent_thread_id=parent-1" "${a[@]:7}" <<'PY'
-import hashlib, json, os, sys
-ev, gate, key, tier, status, verdict, fname = sys.argv[1:8]
-def sha(p): return hashlib.sha256(open(p, "rb").read()).hexdigest()
-effort = os.environ["EFFORT"]
-route, model, account = (os.environ["NR"], os.environ["NM"], os.environ["NEON_ACCT"]) if gate == "plan" else (os.environ["OR"], os.environ["OM"], os.environ["REV_ACCT"])
-dk = os.environ["NDK"] if gate == "plan" else os.environ["ODK"]
-d = {"ts": "2026-11-11T00:00:00Z", "gate": gate, "tier": tier, "round": 1, "key": key, "base_ref": "", "base_sha": "",
-     "diff_sha256": "", "head_sha": key, "facts_sha256": "", "route": route, "model": model, "effort": effort,
-     "session_id": "child-1", "parent_thread_id": "parent-1", "account": account, "driver_kind": dk, "input_tokens": 0, "output_tokens": 0,
-     "cost_usd": 0, "verdict": verdict, "status": status, "reason": "", "file": fname, "file_sha256": "",
-     "engine": "t3-delegate", "provenance_mode": "t3-verified"}
-for kv in sys.argv[8:]:
-    k, v = kv.split("=", 1)
-    try: d[k] = json.loads(v)
-    except ValueError: d[k] = v
-p = os.path.join(ev, fname) if fname else ""
-if p and os.path.isfile(p): d["file_sha256"] = sha(p)
-open(os.path.join(ev, "gates.log"), "a").write(json.dumps(d) + "\n")
-PY
+  local ev=${a[0]} gate=${a[1]} key=${a[2]} tier=${a[3]} status=${a[4]} verdict=${a[5]} fname=${a[6]}
+  local effort route model account dk fsha row kv k v parsed
+  effort=$(rt effort "$gate" "$tier")
+  if [ "$gate" = plan ]; then route=$NR; model=$NM; account=$NEON_ACCT; dk=$NDK; else route=$OR; model=$OM; account=$REV_ACCT; dk=$ODK; fi
+  fsha=""; [ -n "$fname" ] && [ -f "$ev/$fname" ] && fsha=$(shasum -a 256 "$ev/$fname" | awk '{print $1}')
+  row=$(jq -cn --arg gate "$gate" --arg key "$key" --arg tier "$tier" --arg status "$status" --arg verdict "$verdict" --arg route "$route" --arg model "$model" --arg effort "$effort" --arg account "$account" --arg dk "$dk" --arg fname "$fname" --arg fsha "$fsha" --arg sid "child-$n" \
+    '{ts:"2026-11-11T00:00:00Z",gate:$gate,tier:$tier,round:1,key:$key,base_ref:"",base_sha:"",diff_sha256:"",head_sha:$key,facts_sha256:"",route:$route,model:$model,effort:$effort,session_id:$sid,parent_thread_id:"parent-1",account:$account,driver_kind:$dk,input_tokens:0,output_tokens:0,cost_usd:0,verdict:$verdict,status:$status,reason:"",file:$fname,file_sha256:$fsha,engine:"t3-delegate",provenance_mode:"t3-verified"}')
+  for kv in "${a[@]:7}"; do
+    k=${kv%%=*}; v=${kv#*=}
+    parsed=$(json_or_string "$v")
+    row=$(printf '%s' "$row" | jq -c --arg k "$k" --argjson v "$parsed" '.[$k]=$v')
+  done
+  printf '%s\n' "$row" >> "$ev/gates.log"
 }
 rowb() { local ev=$1 gate=$2 key=$3 tier=$4 status=$5 verdict=$6 file=$7 bs ds; shift 7
   bs=$(git -C "$R" merge-base origin/main "$key"); ds=$(git -C "$R" diff --no-color --full-index "$bs" "$key" | shasum -a 256 | awk '{print $1}')
   row "$ev" "$gate" "$key" "$tier" "$status" "$verdict" "$file" "base_ref=origin/main" "base_sha=$bs" "diff_sha256=$ds" "$@"; }
-setrow() { python3 - "$E/gates.log" "$1" "$2" "$3" <<'PY'
-import json, sys
-p, gate, field, value = sys.argv[1:5]
-try: value = json.loads(value)
-except ValueError: pass
-out = []
-for line in open(p):
-    d = json.loads(line)
-    if d.get("gate") == gate: d[field] = value
-    out.append(json.dumps(d))
-open(p, "w").write("\n".join(out) + "\n")
-PY
+setrow() { local p=$E/gates.log gate=$1 field=$2 value=$3 parsed
+  parsed=$(json_or_string "$value")
+  jq -c --arg gate "$gate" --arg k "$field" --argjson v "$parsed" 'if .gate==$gate then .[$k]=$v else . end' "$p" > "$p.tmp" && mv "$p.tmp" "$p"
 }
-delrows() { python3 - "$E/gates.log" "$1" <<'PY'
-import json, sys
-p, gate = sys.argv[1:3]
-out = [json.loads(l) for l in open(p) if json.loads(l).get("gate") != gate]
-open(p, "w").write("".join(json.dumps(d) + "\n" for d in out))
-PY
+delrows() { local p=$E/gates.log gate=$1
+  jq -c --arg gate "$gate" 'select(.gate!=$gate)' "$p" > "$p.tmp" && mv "$p.tmp" "$p"
 }
-nodk() { python3 - "$E/gates.log" <<'PY'
-import json, sys
-p = sys.argv[1]; out = []
-for line in open(p):
-    d = json.loads(line); d.pop("driver_kind", None); out.append(json.dumps(d))
-open(p, "w").write("\n".join(out) + "\n")
-PY
+nodk() { local p=$E/gates.log
+  jq -c 'del(.driver_kind)' "$p" > "$p.tmp" && mv "$p.tmp" "$p"
 }
 # base_ev EV TIER KEY: facts, PLAN/tier re-check, plan row and review (plus security on High), all T3-verified.
 base_ev() { E=$T/$1; rm -rf "$E"; mkdir -p "$E"; local fs fname
@@ -179,7 +148,7 @@ chk "refuse:wrong base_ref binding" bash -c "[ $PRC = 1 ] && grep -q 'bound to a
 base_ev r-lowtier medium "$H"; setrow review tier low; pm_reset; pmrun "$E" "$R" 1
 chk "refuse:gate tier below the task tier" bash -c "[ $PRC = 1 ] && grep -q 'row tier' '$T/pm.out'"
 # --- child-thread identity: duplicate session_id and empty parent_thread_id are refused ---
-base_ev r-dupses medium "$H"; PSID=$(python3 -c 'import json,sys; print(json.loads(open(sys.argv[1]).readline())["session_id"])' "$E/gates.log")
+base_ev r-dupses medium "$H"; PSID=$(head -1 "$E/gates.log" | jq -r '.session_id')
 setrow review session_id "$PSID"; pm_reset; pmrun "$E" "$R" 1
 chk "refuse:duplicate session_id" bash -c "[ $PRC = 1 ] && grep -q 'reuses the child session' '$T/pm.out' && [ \$(grep -cE 'pr (edit|merge)' '$T/calls.log') = 0 ]"
 base_ev r-emptypar medium "$H"; setrow review parent_thread_id ""; pm_reset; pmrun "$E" "$R" 1
@@ -204,7 +173,7 @@ replan_ev() { E=$T/$1; rm -rf "$E"; mkdir -p "$E"; local fs f t
   f=$(gf "$E" plan "$fs" pass '[]' medium replan); row "$E" plan "$fs" medium ok pass "$f" "facts_sha256=$fs" "ts=2026-11-24T00:00:00Z"
   f=$(gf "$E" review "$H" pass '[]' medium); rowb "$E" review "$H" medium ok pass "$f" "ts=2026-11-25T00:00:00Z"; }
 replan_ev r-replan
-chk "re-plan overwrote plan-<key>.json (plan 1 sha is stale)" bash -c "python3 -c 'import json,sys; p=[d for d in (json.loads(l) for l in open(sys.argv[1])) if d[\"gate\"]==\"plan\"]; sys.exit(0 if len(p)==2 and p[0][\"file_sha256\"]!=p[1][\"file_sha256\"] else 1)' '$E/gates.log'"
+chk "re-plan overwrote plan-<key>.json (plan 1 sha is stale)" bash -c "jq -s -e '[.[]|select(.gate==\"plan\")] | length==2 and .[0].file_sha256 != .[1].file_sha256' '$E/gates.log' >/dev/null"
 pm_reset; pmrun "$E" "$R" 1
 chk "re-plan after 3 rounds passes code before plan" bash -c "[ $PRC = 0 ] && ! grep -q 'code before plan' '$T/pm.out'"
 epoch_replan() { E=$T/$1; rm -rf "$E"; mkdir -p "$E"; local fs f
@@ -276,26 +245,12 @@ raised() { local n=$1 drop=${2:-}; E=$T/$n; rm -rf "$E"; mkdir -p "$E"; local fs
   f=$(gf "$E" plan "$fs" pass '[]' medium); row "$E" plan "$fs" medium ok pass "$f" "facts_sha256=$fs" "ts=2026-11-05T00:00:00Z"
   f=$(gf "$E" review "$H" pass '[]' medium); rowb "$E" review "$H" medium ok pass "$f" "ts=2026-11-10T00:00:00Z"; }
 # lowts EV TS: move only the Low review row (a pre-code Low review is not a valid raised-from-Low excuse).
-lowts() { python3 - "$E/gates.log" "$1" <<'PY'
-import json, sys
-p, ts = sys.argv[1:3]; out = []
-for line in open(p):
-    d = json.loads(line)
-    if d.get("gate") == "review" and d.get("tier") == "low": d["ts"] = ts
-    out.append(json.dumps(d))
-open(p, "w").write("\n".join(out) + "\n")
-PY
+lowts() { local p=$E/gates.log ts=$1
+  jq -c --arg ts "$ts" 'if .gate=="review" and .tier=="low" then .ts=$ts else . end' "$p" > "$p.tmp" && mv "$p.tmp" "$p"
 }
 # barelow EV: forge bare Low rows (no T3 provenance); they must not excuse the chronology.
-barelow() { python3 - "$E/gates.log" <<'PY'
-import json, sys
-p = sys.argv[1]; out = []
-for line in open(p):
-    d = json.loads(line)
-    if d.get("tier") == "low": d.update(engine="", provenance_mode="", route="", model="", account="")
-    out.append(json.dumps(d))
-open(p, "w").write("\n".join(out) + "\n")
-PY
+barelow() { local p=$E/gates.log
+  jq -c 'if .tier=="low" then .engine="" | .provenance_mode="" | .route="" | .model="" | .account="" else . end' "$p" > "$p.tmp" && mv "$p.tmp" "$p"
 }
 raised raised-ok; pm_reset; pmrun "$E" "$R" 1
 chk "raised-from-Low passes" bash -c "[ $PRC = 0 ] && grep -q 'raised from Low' '$T/pm.out'"
