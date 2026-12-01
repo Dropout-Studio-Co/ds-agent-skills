@@ -933,16 +933,18 @@ fn cwd_targets(wt: &str, keep: &BTreeSet<String>) -> Result<BTreeSet<String>, St
     Ok(found)
 }
 
-/// PIDs in the child process group `pgid`, minus the excluded set.
+/// PIDs in the child process group `pgid`, minus the excluded set and zombies.
 ///
-/// POSIX `ps -u <uid> -o pid=,pgid=` prints the same columns on macOS BSD `ps`
-/// and Linux procps-ng `ps`. A `ps` that cannot run or exits non-zero is a hard
-/// error, and a `pgid` that names the caller's own group is refused: reaping it
-/// would signal the shell and the reaper itself.
+/// POSIX `ps -u <uid> -o pid=,pgid=,stat=` prints the same columns on macOS BSD
+/// `ps` and Linux procps-ng `ps`. A `ps` that cannot run or exits non-zero is a
+/// hard error, and a `pgid` that names the caller's own group is refused:
+/// reaping it would signal the shell and the reaper itself. A zombie (`Z`) row
+/// is never returned: it cannot run again, and counting it would keep the loop
+/// non-empty until it fired the pass cap.
 fn pgid_targets(pgid: &str, keep: &BTreeSet<String>) -> Result<BTreeSet<String>, String> {
     let account = uid()?;
     let output = Command::new("ps")
-        .args(["-u", &account, "-o", "pid=,pgid="])
+        .args(["-u", &account, "-o", "pid=,pgid=,stat="])
         .output()
         .map_err(|error| {
             format!(
@@ -957,16 +959,16 @@ fn pgid_targets(pgid: &str, keep: &BTreeSet<String>) -> Result<BTreeSet<String>,
         ));
     }
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
-    let mut groups: BTreeMap<String, String> = BTreeMap::new();
+    let mut groups: BTreeMap<String, (String, String)> = BTreeMap::new();
     for line in text.lines() {
         let mut parts = line.split_whitespace();
-        if let (Some(pid), Some(group)) = (parts.next(), parts.next()) {
-            groups.insert(pid.to_string(), group.to_string());
+        if let (Some(pid), Some(group), Some(stat)) = (parts.next(), parts.next(), parts.next()) {
+            groups.insert(pid.to_string(), (group.to_string(), stat.to_string()));
         }
     }
     if keep
         .iter()
-        .any(|pid| groups.get(pid).is_some_and(|group| group == pgid))
+        .any(|pid| groups.get(pid).is_some_and(|(group, _)| group == pgid))
     {
         return Err(format!(
             "refusing to signal the caller's process group {pgid}: the reaper protects its own ancestors"
@@ -974,7 +976,7 @@ fn pgid_targets(pgid: &str, keep: &BTreeSet<String>) -> Result<BTreeSet<String>,
     }
     Ok(groups
         .into_iter()
-        .filter(|(pid, group)| group == pgid && !keep.contains(pid))
+        .filter(|(pid, (group, stat))| group == pgid && !keep.contains(pid) && !stat.contains('Z'))
         .map(|(pid, _)| pid)
         .collect())
 }
@@ -1744,15 +1746,29 @@ fn manifest_guard(text: &str) -> Option<BTreeMap<String, Value>> {
         "patchedDependencies",
         "bundledDependencies",
         "bundleDependencies",
+        "trustedDependencies",
+        "packageManager",
     ] {
         if let Some(value) = document.get(field) {
             record_section(&mut found, field, value);
         }
     }
     if let Some(Value::Object(pnpm)) = document.get("pnpm") {
-        for field in ["overrides", "patchedDependencies"] {
+        for field in [
+            "overrides",
+            "patchedDependencies",
+            "packageExtensions",
+            "onlyBuiltDependencies",
+        ] {
             if let Some(value) = pnpm.get(field) {
                 record_section(&mut found, &format!("pnpm.{field}"), value);
+            }
+        }
+    }
+    if let Some(Value::Object(workspaces)) = document.get("workspaces") {
+        for field in ["catalog", "catalogs"] {
+            if let Some(value) = workspaces.get(field) {
+                record_section(&mut found, &format!("workspaces.{field}"), value);
             }
         }
     }
@@ -1787,6 +1803,89 @@ fn changed_manifest(
         .collect();
     keys.sort();
     keys
+}
+
+/// `HEAD:<path>` as the manifest guard sees it; empty text for a new file.
+fn head_manifest(worktree: &Path, path: &str) -> Option<BTreeMap<String, Value>> {
+    let mut spec = std::ffi::OsString::from("HEAD:");
+    spec.push(path);
+    manifest_guard(&utf8_text(&git_in(
+        worktree,
+        &[std::ffi::OsStr::new("show"), &spec],
+    )))
+}
+
+/// `:<path>` (the staged index blob) as the manifest guard sees it.
+fn staged_manifest(worktree: &Path, path: &str) -> Option<BTreeMap<String, Value>> {
+    let mut spec = std::ffi::OsString::from(":");
+    spec.push(path);
+    manifest_guard(&utf8_text(&git_in(
+        worktree,
+        &[std::ffi::OsStr::new("show"), &spec],
+    )))
+}
+
+/// A guarded manifest difference, or `None` when the two documents agree.
+fn manifest_problem(
+    current: Option<BTreeMap<String, Value>>,
+    previous: Option<BTreeMap<String, Value>>,
+    path: &str,
+) -> Option<String> {
+    let (Some(current), Some(previous)) = (current, previous) else {
+        return Some(format!("package.json is not parseable: {path}"));
+    };
+    let changed = changed_manifest(&previous, &current);
+    if changed.is_empty() {
+        None
+    } else {
+        Some(format!("new or changed dependency: {}", changed.join(",")))
+    }
+}
+
+/// One changed `package.json`: check the staged index blob as well as the
+/// working tree, so `MD`/`AD`/`MM`/`AM` cannot hide a dependency change behind a
+/// working-tree delete. `Err(())` is an unreadable working file (exit 1).
+fn manifest_violation(
+    worktree: &Path,
+    status: &str,
+    path: &str,
+    regular: &dyn Fn(&Path) -> Option<bool>,
+) -> Result<Option<String>, ()> {
+    let bytes = status.as_bytes();
+    let index = bytes.first().copied().unwrap_or(b' ');
+    let working = bytes.get(1).copied().unwrap_or(b' ');
+    // A staged blob (`M `, `MD`, `AD`, `MM`, `AM`) is guarded even when the
+    // working tree deletes the file, because the index is what a commit keeps.
+    if index != b' ' && index != b'?' && index != b'D' {
+        let problem = manifest_problem(
+            staged_manifest(worktree, path),
+            head_manifest(worktree, path),
+            path,
+        );
+        if problem.is_some() {
+            return Ok(problem);
+        }
+    }
+    if working == b'D' {
+        return Ok(None);
+    }
+    let full = worktree.join(path);
+    if regular(&full) != Some(true) {
+        return Ok(Some(format!("package.json is not a regular file: {path}")));
+    }
+    let Some(current_text) = pytext::read_text(&full) else {
+        return Err(());
+    };
+    let previous = if status == "??" {
+        Some(BTreeMap::new())
+    } else {
+        head_manifest(worktree, path)
+    };
+    Ok(manifest_problem(
+        manifest_guard(&current_text),
+        previous,
+        path,
+    ))
 }
 
 /// The added lines of one changed path (`??` reads the file).
@@ -1994,39 +2093,21 @@ fn final_command(setup: &Setup, argv: &[String]) -> u8 {
     }
     if why.is_empty() {
         for (status, path) in &changes {
-            if !is_package_manifest(path) || status.contains('D') {
+            if !is_package_manifest(path) {
                 continue;
             }
-            let full = worktree.join(path);
-            if regular(&full) != Some(true) {
-                why = format!("package.json is not a regular file: {path}");
-                break;
-            }
-            let Some(current_text) = pytext::read_text(&full) else {
-                // Python's `open(...).read()` raises here and the round fails;
-                // an empty document would pass the dependency guard.
-                eprintln!("implement_lib.py: final: PermissionError: cannot read {path}");
-                return 1;
-            };
-            let current = manifest_guard(&current_text);
-            let previous = if status != "??" {
-                let mut spec = std::ffi::OsString::from("HEAD:");
-                spec.push(path);
-                manifest_guard(&utf8_text(&git_in(
-                    &worktree,
-                    &[std::ffi::OsStr::new("show"), &spec],
-                )))
-            } else {
-                Some(BTreeMap::new())
-            };
-            let (Some(current), Some(previous)) = (current, previous) else {
-                why = format!("package.json is not parseable: {path}");
-                break;
-            };
-            let changed = changed_manifest(&previous, &current);
-            if !changed.is_empty() {
-                why = format!("new or changed dependency: {}", changed.join(","));
-                break;
+            match manifest_violation(&worktree, status, path, &regular) {
+                Ok(None) => {}
+                Ok(Some(problem)) => {
+                    why = problem;
+                    break;
+                }
+                Err(()) => {
+                    // Python's `open(...).read()` raises here and the round
+                    // fails; an empty document would pass the dependency guard.
+                    eprintln!("implement_lib.py: final: PermissionError: cannot read {path}");
+                    return 1;
+                }
             }
         }
     }
@@ -2567,6 +2648,36 @@ mod tests {
                 "pnpm.patchedDependencies.a",
             ),
             (
+                "pnpm.packageExtensions",
+                r#"{"pnpm":{"packageExtensions":{"a":"x"}}}"#,
+                "pnpm.packageExtensions.a",
+            ),
+            (
+                "pnpm.onlyBuiltDependencies",
+                r#"{"pnpm":{"onlyBuiltDependencies":["a"]}}"#,
+                "pnpm.onlyBuiltDependencies",
+            ),
+            (
+                "trustedDependencies",
+                r#"{"trustedDependencies":["a"]}"#,
+                "trustedDependencies",
+            ),
+            (
+                "packageManager",
+                r#"{"packageManager":"pnpm@9"}"#,
+                "packageManager",
+            ),
+            (
+                "workspaces.catalog",
+                r#"{"workspaces":{"catalog":{"a":"1"}}}"#,
+                "workspaces.catalog.a",
+            ),
+            (
+                "workspaces.catalogs",
+                r#"{"workspaces":{"catalogs":{"a":"1"}}}"#,
+                "workspaces.catalogs.a",
+            ),
+            (
                 "changed postinstall",
                 r#"{"scripts":{"test":"jest","postinstall":"new"}}"#,
                 "scripts.postinstall",
@@ -2612,10 +2723,74 @@ mod tests {
             .is_empty(),
             "reordered dependency keys are not a change"
         );
+        assert!(
+            changed(base, r#"{"workspaces":["packages/*"]}"#).is_empty(),
+            "an array workspaces value is not a guarded field"
+        );
         assert!(manifest_guard("").is_some_and(|found| found.is_empty()));
         for text in ["[1]", "\"text\"", "{", "null"] {
             assert_eq!(manifest_guard(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn staged_manifest_changes_fail_even_when_the_worktree_deletes_or_reverts() {
+        let dir = std::env::temp_dir().join(format!("ds-manifest-index-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@e"])
+                .args(args)
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        };
+        let write = |text: &str| fs::write(dir.join("package.json"), text).expect("write");
+        let status_of = || {
+            String::from_utf8_lossy(
+                &Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(["status", "--porcelain=v1", "--no-renames"])
+                    .output()
+                    .expect("git")
+                    .stdout,
+            )
+            .trim()
+            .to_string()
+        };
+        let regular = |path: &Path| {
+            fs::symlink_metadata(path)
+                .ok()
+                .map(|meta| meta.file_type().is_file())
+        };
+        git(&["init", "-q"]);
+        write(r#"{"dependencies":{"a":"1"}}"#);
+        git(&["add", "package.json"]);
+        git(&["commit", "-qm", "base"]);
+        let bad = r#"{"dependencies":{"a":"1","b":"github:owner/repo"}}"#;
+        // MD: staged dependency change, working tree deletes the file.
+        write(bad);
+        git(&["add", "package.json"]);
+        fs::remove_file(dir.join("package.json")).expect("remove");
+        assert_eq!(status_of(), "MD package.json");
+        assert_eq!(
+            manifest_violation(&dir, "MD", "package.json", &regular).expect("readable"),
+            Some("new or changed dependency: dependencies.b".to_string())
+        );
+        // MM: staged change, working tree reverted to HEAD.
+        write(bad);
+        git(&["add", "package.json"]);
+        write(r#"{"dependencies":{"a":"1"}}"#);
+        assert_eq!(status_of(), "MM package.json");
+        assert_eq!(
+            manifest_violation(&dir, "MM", "package.json", &regular).expect("readable"),
+            Some("new or changed dependency: dependencies.b".to_string())
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn pgid_of(pid: &str) -> String {
@@ -2626,15 +2801,23 @@ mod tests {
         String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
-    fn wait_pgid(pid: &str) -> String {
+    fn ps_stat(pid: &str) -> String {
+        let output = Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .expect("ps");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn wait_pgid(pid: &str, child: &str) -> String {
         for _ in 0..40 {
             let pgid = pgid_of(pid);
-            if !pgid.is_empty() {
+            if pgid == child {
                 return pgid;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        panic!("process {pid} did not start");
+        panic!("process {pid} did not lead process group {child}");
     }
 
     fn wait_pidfile(path: &Path) -> String {
@@ -2780,13 +2963,17 @@ mod tests {
     #[test]
     fn reap_catches_a_child_that_leaves_the_worktree() {
         let mut sandbox = ReapSandbox::new("cd");
-        let child = sandbox.spawn("cd / && exec timeout -k 5 60 sleep 30", None);
-        let pgid = wait_pgid(&child);
+        let child = sandbox.spawn(
+            "cd / && exec perl -MPOSIX -e 'POSIX::setpgid(0,0); chdir q{/}; exec q{sleep}, q{30}'",
+            None,
+        );
+        let my_pgid = pgid_of(&std::process::id().to_string());
+        let pgid = wait_pgid(&child, &child);
+        assert_ne!(pgid, my_pgid, "the child did not lead its own group");
         sandbox.cleanup.push(format!("-{pgid}"));
         let keep = ancestors(&std::process::id().to_string()).expect("ancestors");
         let dir = sandbox.dir.to_string_lossy().into_owned();
-        let sentinel = sandbox.sentinel.to_string_lossy().into_owned();
-        let found = targets(&dir, &keep, Some(&pgid), Some(&sentinel)).expect("scan");
+        let found = targets(&dir, &keep, Some(&pgid), None).expect("scan");
         let outside = sandbox.outside.id().to_string();
         assert!(found.contains(&child), "found {found:?}");
         assert!(!found.contains(&outside), "outside in {found:?}");
@@ -2795,11 +2982,9 @@ mod tests {
             std::process::id().to_string(),
             "--pgid".into(),
             pgid.clone(),
-            "--sentinel".into(),
-            sentinel.clone(),
         ];
         assert_eq!(pids_or_reap("reap", &argv), 0);
-        let left = targets(&dir, &keep, Some(&pgid), Some(&sentinel)).expect("rescan");
+        let left = targets(&dir, &keep, Some(&pgid), None).expect("rescan");
         assert!(left.is_empty(), "left {left:?}");
         assert!(
             Command::new("kill")
@@ -2807,6 +2992,42 @@ mod tests {
                 .status()
                 .is_ok_and(|status| status.success()),
             "outside process was signalled"
+        );
+    }
+
+    #[test]
+    fn pgid_targets_skips_zombies_but_keeps_live_rows() {
+        let mut sandbox = ReapSandbox::new("zombie");
+        let pidfile = sandbox.dir.join("zombie.pid");
+        sandbox.spawn(
+            "cd / && exec perl -MPOSIX -e 'POSIX::setpgid(0,0); my $pid = fork(); if ($pid == 0) { exit 0; } open my $f, q{>}, $ENV{PIDFILE} or die; print $f $$, q{ }, $pid; close $f; sleep 30;'",
+            Some(&pidfile),
+        );
+        let written = wait_pidfile(&pidfile);
+        let mut parts = written.split_whitespace();
+        let leader = parts.next().expect("leader pid").to_string();
+        let zombie = parts.next().expect("zombie pid").to_string();
+        let pgid = wait_pgid(&leader, &leader);
+        assert_ne!(pgid, pgid_of(&std::process::id().to_string()));
+        sandbox.cleanup.push(format!("-{pgid}"));
+        let mut stat = String::new();
+        for _ in 0..40 {
+            stat = ps_stat(&zombie);
+            if stat.contains('Z') {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(stat.contains('Z'), "child is not a zombie: {stat:?}");
+        let keep = ancestors(&std::process::id().to_string()).expect("ancestors");
+        let found = pgid_targets(&pgid, &keep).expect("scan");
+        assert!(found.contains(&leader), "found {found:?}");
+        assert!(!found.contains(&zombie), "zombie in {found:?}");
+        let mut with_leader = keep.clone();
+        with_leader.insert(leader.clone());
+        assert!(
+            pgid_targets(&pgid, &with_leader).is_err(),
+            "caller-PGID refusal must still trigger"
         );
     }
 

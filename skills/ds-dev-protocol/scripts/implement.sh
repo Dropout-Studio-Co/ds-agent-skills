@@ -22,7 +22,9 @@ EOF
 die() { printf 'implement.sh: %s\n' "$*" >&2; exit 2; }
 SKILL=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P); . "$SKILL/scripts/ds-skills.sh"
 # py pins the resolved ds-skills binary: a mid-round replacement is refused before it executes.
-py() { if [ -n "${PINSHA:-}" ]; then local sha; sha=$(shasum -a 256 "$PINBIN" 2>/dev/null | awk '{print $1}'); if [ "$sha" != "$PINSHA" ]; then TAINT=1; printf 'implement.sh: ds-skills binary changed during run: %s\n' "$PINBIN" >&2; exit 6; fi; DS_SKILLS_BIN=$PINBIN ds_skills implement --skill-dir "$SKILL" "$@"; else ds_skills implement --skill-dir "$SKILL" "$@"; fi; }
+# hash_line is the absolute system hasher resolved before the round; no PATH lookup mid-round.
+hash_line() { case ${HASHBIN##*/} in shasum) "$HASHBIN" -a 256 "$1" ;; *) "$HASHBIN" "$1" ;; esac; }
+py() { if [ -n "${PINSHA:-}" ]; then local line sha; line=$(hash_line "$PINBIN" 2>/dev/null); sha=${line%%[[:space:]]*}; if [ "$sha" != "$PINSHA" ]; then TAINT=1; printf 'implement.sh: ds-skills binary changed during run: %s\n' "$PINBIN" >&2; exit 6; fi; DS_SKILLS_BIN=$PINBIN ds_skills implement --skill-dir "$SKILL" "$@"; else ds_skills implement --skill-dir "$SKILL" "$@"; fi; }
 # main runs only after bash has parsed the whole file, so an edit to this file during a run cannot change what runs.
 main() {
 if [ "${1:-}" = --help ]; then usage; exit 0; fi
@@ -52,7 +54,7 @@ H=$(cd "$HOME" && pwd -P); EVROOT=$H/.local/state/dev-evidence
 inside() { case $1 in "$2"|"$2"/*) return 0 ;; esac; return 1; }
 if inside "$H" "$WT" || inside "$WT" "$EVROOT" || inside "$EVROOT" "$WT"; then die "refusing worktree $WT: it is HOME or its ancestor, or overlaps the evidence root"; fi
 # reap: stop every process whose cwd is in the worktree or under it; fails closed (exit 6).
-RT=""; RM=""; RE=""; TAINT=0; BASE=""; PINBIN=""; PINSHA=""; PGID=""; SENTINEL=""
+RT=""; RM=""; RE=""; TAINT=0; BASE=""; PINBIN=""; PINSHA=""; HASHBIN=""; PGID=""; SENTINEL=""
 reap() { REAPED=$(cd / && py reap "$WT" "$$" ${PGID:+--pgid} ${PGID:+"$PGID"} ${SENTINEL:+--sentinel} ${SENTINEL:+"$SENTINEL"}); }
 tainted() { TAINT=1; local why=${1:-worktree processes survived: $REAPED}; [ -n "${1:-}$REAPED" ] || why="the process reaper could not confirm the worktree is clear (see the reason above)"; if [ -n "$RT" ]; then py row "$EVID" "$step" "${round:-0}" "${ps:-}" "$tier" "$RT" "$RM" "$RE" failed "$why" "${SID:--}" 0 0 0
   else py row "$EVID" "$step" 0 "" "" "" "" "" discarded "$why" "" 0 0 0; fi
@@ -92,7 +94,13 @@ RUN=$(mktemp -d "${TMPDIR:-/tmp}/implement.XXXXXX"); RUN=$(cd "$RUN" && pwd -P);
 if [ -n "${DS_SKILLS_BIN:-}" ]; then PINBIN=$DS_SKILLS_BIN
 elif PINBIN=$(command -v ds-skills 2>/dev/null); then :
 else PINBIN=${HOME:-/nonexistent}/.cargo/bin/ds-skills; fi
-PINSHA=$(shasum -a 256 "$PINBIN" 2>/dev/null | awk '{print $1}'); [ -n "$PINSHA" ] || die "cannot pin the ds-skills binary: $PINBIN"
+if [ -x /usr/bin/shasum ]; then HASHBIN=/usr/bin/shasum
+elif [ -x /usr/bin/sha256sum ]; then HASHBIN=/usr/bin/sha256sum
+elif [ -x /bin/sha256sum ]; then HASHBIN=/bin/sha256sum
+elif HASHBIN=$(command -v shasum 2>/dev/null); then :
+elif HASHBIN=$(command -v sha256sum 2>/dev/null); then :
+else die "cannot pin the ds-skills binary: no sha256 tool"; fi
+line=$(hash_line "$PINBIN" 2>/dev/null); PINSHA=${line%%[[:space:]]*}; [ -n "$PINSHA" ] || die "cannot pin the ds-skills binary: $PINBIN"
 trap 'rm -rf "$RUN"; [ "$TAINT" = 1 ] || rm -rf "$WT/.impl"' EXIT; trap 'trap - INT TERM HUP; reap || tainted; printf "implement.sh: interrupted; run implement.sh --discard next\n" >&2; exit 130' INT TERM HUP
 brief=$EVID/impl-$tag-brief.md; err=$EVID/impl-$tag.err; : > "$err"; py brief "$SKILL/implementer-brief.md" "$pf" "$WT" "$notes" "$brief" || die "cannot build the brief"
 mkimpl() { mkdir "$WT/.impl" && cp "$brief" "$WT/.impl/brief.md"; }; mkimpl

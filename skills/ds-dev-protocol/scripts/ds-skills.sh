@@ -9,7 +9,7 @@
 # cache so the binary is always re-checked.
 unset _DS_SKILLS_CONTRACT_OK _DS_SKILLS_CONTRACT_KEY
 ds_skills() {
-  local bin version id key
+  local bin version id key sbin
   if [ -n "${DS_SKILLS_BIN:-}" ]; then bin=$DS_SKILLS_BIN
   elif bin=$(command -v ds-skills 2>/dev/null); then :
   else bin=${HOME:-/nonexistent}/.cargo/bin/ds-skills; fi
@@ -17,7 +17,8 @@ ds_skills() {
     printf 'ds-skills missing or older than contract 5: run cargo install --locked --path crates/ds-skills from the ds-agent-skills checkout\n' >&2
     exit 127
   fi
-  id=$(stat -L -c '%d:%i:%Y:%s' "$bin" 2>/dev/null || stat -L -f '%d:%i:%m:%z' "$bin" 2>/dev/null)
+  if [ -x /usr/bin/stat ]; then sbin=/usr/bin/stat; elif [ -x /bin/stat ]; then sbin=/bin/stat; else sbin=stat; fi
+  id=$("$sbin" -L -c '%d:%i:%Y:%s' "$bin" 2>/dev/null || "$sbin" -L -f '%d:%i:%m:%z' "$bin" 2>/dev/null) || id=""
   case $id in ''|*[!0-9:]*) id="" ;; esac
   if [ -n "$id" ]; then key="$bin|$id"; else key=""; fi
   if [ -z "$key" ] || [ "${_DS_SKILLS_CONTRACT_KEY:-}" != "$key" ]; then
