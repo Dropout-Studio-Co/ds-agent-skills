@@ -46,14 +46,15 @@ const ERR_KEYS: [&str; 13] = [
     "details",
     "finishReason",
 ];
-const USAGE_PAT: [&str; 6] = [
+const USAGE_PAT: [&str; 5] = [
     "usage_limit",
     "rate_limit",
     "rate limit",
     "usage limit",
     "quota",
-    "429",
 ];
+/// Numeric HTTP-style status fields a provider may put a `429` in.
+const CODE_KEYS: [&str; 3] = ["code", "errorCode", "status"];
 const STOP_KEYS: [&str; 4] = ["stop_reason", "stopReason", "finish_reason", "finishReason"];
 const REFUSALS: [&str; 6] = [
     "refusal",
@@ -647,6 +648,7 @@ struct ThreadInfo {
     meta: String,
     notice: String,
     refusal: bool,
+    status_429: bool,
 }
 
 fn id_of(node: &Value) -> Option<Value> {
@@ -679,6 +681,33 @@ fn first_truthy(pairs: [Option<&Value>; 2]) -> Value {
         }
     }
     Value::String(String::new())
+}
+
+/// A `429` carried by one of [`CODE_KEYS`]: an exact integer or a token bounded
+/// by non-alphanumeric/non-dot ASCII in a string.
+///
+/// `"HTTP 429"`, `"HTTP_429"` and `"429 Too Many Requests"` are rate limits;
+/// `"1429"`, `"4290"`, `"429.5"`, `"1.429"` and a hex SHA that merely contains
+/// `429` are not.
+fn has_code_429(value: &Value) -> bool {
+    match value {
+        Value::Number(_) => pytext::py_str(value) == "429",
+        Value::String(text) => {
+            let bytes = text.as_bytes();
+            text.match_indices("429").any(|(index, _)| {
+                let before = index
+                    .checked_sub(1)
+                    .map(|before| bytes[before])
+                    .unwrap_or(b' ');
+                let after = bytes.get(index + 3).copied().unwrap_or(b' ');
+                !before.is_ascii_alphanumeric()
+                    && before != b'.'
+                    && !after.is_ascii_alphanumeric()
+                    && after != b'.'
+            })
+        }
+        _ => false,
+    }
 }
 
 /// `thread_info(read, cfg, option_keys)`.
@@ -740,6 +769,11 @@ fn thread_info(read: &Value, cfg: &Value, keys: &[String]) -> ThreadInfo {
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase();
+    let status_429 = [read, &thread, &run].iter().any(|node| {
+        CODE_KEYS
+            .iter()
+            .any(|key| node.get(*key).is_some_and(has_code_429))
+    });
 
     let mut options = Map::new();
     for source in [
@@ -877,6 +911,7 @@ fn thread_info(read: &Value, cfg: &Value, keys: &[String]) -> ThreadInfo {
         meta,
         notice,
         refusal,
+        status_429,
     }
 }
 
@@ -1953,9 +1988,10 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
     }
     let meta_lower = info.meta.clone();
     let notice_lower = info.notice.clone();
-    if USAGE_PAT
-        .iter()
-        .any(|pattern| meta_lower.contains(pattern) || notice_lower.contains(pattern))
+    if info.status_429
+        || USAGE_PAT
+            .iter()
+            .any(|pattern| meta_lower.contains(pattern) || notice_lower.contains(pattern))
     {
         let mut tried: Vec<(Option<String>, Option<String>)> = Vec::new();
         for row in rows
@@ -3118,5 +3154,100 @@ mod tests {
         ] {
             assert_eq!(check(text), Err(SOURCE_NOT_LOCATED.to_string()), "{label}");
         }
+    }
+
+    #[test]
+    fn code_429_is_bounded() {
+        for value in [
+            json!(429),
+            json!("429"),
+            json!("HTTP 429"),
+            json!("HTTP_429"),
+            json!("429 Too Many Requests"),
+        ] {
+            assert!(has_code_429(&value), "{value}");
+        }
+        for value in [
+            json!(1429),
+            json!(4290),
+            json!(429.5),
+            json!("1429"),
+            json!("4290"),
+            json!("429.5"),
+            json!("1.429"),
+            json!("abc429def"),
+            json!(["429"]),
+            json!(null),
+        ] {
+            assert!(!has_code_429(&value), "{value}");
+        }
+    }
+
+    #[test]
+    fn thread_info_limits_bare_429_to_code_fields() {
+        let info = |read: Value| thread_info(&read, &json!({}), &[]);
+        let with_thread = |key: &str, value: Value| {
+            let mut thread = Map::new();
+            thread.insert(key.to_string(), value);
+            json!({ "thread": thread })
+        };
+        for key in CODE_KEYS {
+            for value in [json!(429), json!("429"), json!("HTTP_429")] {
+                assert!(
+                    info(with_thread(key, value.clone())).status_429,
+                    "{key} {value}"
+                );
+            }
+        }
+        for key in ["message", "detail", "error", "system_notice"] {
+            assert!(
+                !info(with_thread(key, json!("HTTP 429 Too Many Requests"))).status_429,
+                "{key}"
+            );
+        }
+        let notice = json!({
+            "thread": {},
+            "items": [{"type": "system_notice", "text": "429 Too Many Requests"}]
+        });
+        assert!(!info(notice).status_429);
+        let sha = json!({
+            "thread": {"diff_sha256": "0123456789abcdef0123456789abcdef01242900"}
+        });
+        assert!(!info(sha).status_429);
+        let run = json!({ "thread": { "recentRuns": [{ "code": "HTTP 429" }] } });
+        assert!(info(run).status_429);
+    }
+
+    #[test]
+    fn textual_usage_patterns_stay_active() {
+        assert_eq!(
+            USAGE_PAT,
+            [
+                "usage_limit",
+                "rate_limit",
+                "rate limit",
+                "usage limit",
+                "quota"
+            ]
+        );
+        let with_thread = |key: &str, value: Value| {
+            let mut thread = Map::new();
+            thread.insert(key.to_string(), value);
+            json!({ "thread": thread })
+        };
+        for pattern in USAGE_PAT {
+            let info = thread_info(
+                &with_thread("error", Value::String(pattern.to_string())),
+                &json!({}),
+                &[],
+            );
+            assert!(info.meta.contains(pattern), "{pattern}");
+        }
+        let notice = thread_info(
+            &json!({"thread": {}, "items": [{"type": "system_notice", "text": "Rate Limit"}]}),
+            &json!({}),
+            &[],
+        );
+        assert!(notice.notice.contains("rate limit"));
     }
 }

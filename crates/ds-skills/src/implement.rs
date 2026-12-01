@@ -6,7 +6,7 @@
 //! `EVID/impl.log` in the Python helper's key order, and the route, model,
 //! effort and cost cap come only from `routing.json` through [`crate::routing`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -899,7 +899,7 @@ fn ancestors(me: &str) -> Result<BTreeSet<String>, String> {
 /// clean run that matched nothing is an empty set. In practice the filter always
 /// matches at least the calling process, whose `cwd` is open, so the refusal
 /// fires only when the process list is genuinely unavailable.
-fn targets(wt: &str, keep: &BTreeSet<String>) -> Result<BTreeSet<String>, String> {
+fn cwd_targets(wt: &str, keep: &BTreeSet<String>) -> Result<BTreeSet<String>, String> {
     let account = uid()?;
     let output = Command::new("lsof")
         .args(["-a", "-u", &account, "-d", "cwd", "-Fpn"])
@@ -929,6 +929,122 @@ fn targets(wt: &str, keep: &BTreeSet<String>) -> Result<BTreeSet<String>, String
         {
             found.insert(current.clone());
         }
+    }
+    Ok(found)
+}
+
+/// PIDs in the child process group `pgid`, minus the excluded set and zombies.
+///
+/// POSIX `ps -u <uid> -o pid=,pgid=,stat=` prints the same columns on macOS BSD
+/// `ps` and Linux procps-ng `ps`. A `ps` that cannot run or exits non-zero is a
+/// hard error, and a `pgid` that names the caller's own group is refused:
+/// reaping it would signal the shell and the reaper itself. A zombie (`Z`) row
+/// is never returned: it cannot run again, and counting it would keep the loop
+/// non-empty until it fired the pass cap.
+fn pgid_targets(pgid: &str, keep: &BTreeSet<String>) -> Result<BTreeSet<String>, String> {
+    let account = uid()?;
+    let output = Command::new("ps")
+        .args(["-u", &account, "-o", "pid=,pgid=,stat="])
+        .output()
+        .map_err(|error| {
+            format!(
+                "cannot run ps ({}): the worktree cannot be confirmed clear",
+                pytext::os_error(&error, Path::new("ps"))
+            )
+        })?;
+    if !output.status.success() {
+        return Err(format!(
+            "ps cannot list process groups (exit {}): the worktree cannot be confirmed clear",
+            return_code(&output.status)
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let mut groups: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(pid), Some(group), Some(stat)) = (parts.next(), parts.next(), parts.next()) {
+            groups.insert(pid.to_string(), (group.to_string(), stat.to_string()));
+        }
+    }
+    if keep
+        .iter()
+        .any(|pid| groups.get(pid).is_some_and(|(group, _)| group == pgid))
+    {
+        return Err(format!(
+            "refusing to signal the caller's process group {pgid}: the reaper protects its own ancestors"
+        ));
+    }
+    Ok(groups
+        .into_iter()
+        .filter(|(pid, (group, stat))| group == pgid && !keep.contains(pid) && !stat.contains('Z'))
+        .map(|(pid, _)| pid)
+        .collect())
+}
+
+/// PIDs that hold the round sentinel file open, minus the excluded set.
+///
+/// The sentinel must be a regular file: a missing path or a symlink makes the
+/// scan fail closed instead of silently finding nothing. The reaper opens the
+/// sentinel itself for the duration of the scan, so a healthy `lsof` always
+/// sees at least one holder (in `keep`) and exits 0; a non-zero `lsof` is
+/// therefore a real failure. `File::open` sets `O_CLOEXEC`, so the child `lsof`
+/// never sees its own inherited descriptor.
+fn sentinel_targets(sentinel: &str, keep: &BTreeSet<String>) -> Result<BTreeSet<String>, String> {
+    let meta = fs::symlink_metadata(sentinel)
+        .map_err(|error| format!("cannot stat sentinel {sentinel}: {error}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("sentinel is not a regular file: {sentinel}"));
+    }
+    let real = realpath(sentinel);
+    let _guard = fs::File::open(Path::new(&real))
+        .map_err(|error| format!("cannot open sentinel {real}: {error}"))?;
+    let account = uid()?;
+    let output = Command::new("lsof")
+        .args(["-a", "-u", &account, "-Fpn", "--", &real])
+        .output()
+        .map_err(|error| {
+            format!(
+                "cannot run lsof ({}): the worktree cannot be confirmed clear",
+                pytext::os_error(&error, Path::new("lsof"))
+            )
+        })?;
+    if !output.status.success() {
+        return Err(format!(
+            "lsof cannot list sentinel holders (exit {}): the worktree cannot be confirmed clear",
+            return_code(&output.status)
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let mut found: BTreeSet<String> = BTreeSet::new();
+    let mut pid: Option<String> = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix('p') {
+            pid = Some(rest.to_string());
+        } else if let Some(name) = line.strip_prefix('n')
+            && let Some(current) = &pid
+            && !keep.contains(current)
+            && name == real.as_str()
+        {
+            found.insert(current.clone());
+        }
+    }
+    Ok(found)
+}
+
+/// Every reaper signal source, unioned: worktree cwd, child process group and
+/// the round sentinel FD. Any scan failure fails closed.
+fn targets(
+    wt: &str,
+    keep: &BTreeSet<String>,
+    pgid: Option<&str>,
+    sentinel: Option<&str>,
+) -> Result<BTreeSet<String>, String> {
+    let mut found = cwd_targets(wt, keep)?;
+    if let Some(pgid) = pgid {
+        found.extend(pgid_targets(pgid, keep)?);
+    }
+    if let Some(sentinel) = sentinel {
+        found.extend(sentinel_targets(sentinel, keep)?);
     }
     Ok(found)
 }
@@ -982,20 +1098,104 @@ fn realpath(path: &str) -> String {
         .to_string()
 }
 
+/// The optional reaper flags parsed off `pids`/`reap`.
+struct ReapFlags {
+    pgid: Option<String>,
+    sentinel: Option<String>,
+}
+
+/// `WORKTREE PID [--pgid N] [--sentinel PATH]`: `None` is a usage error.
+///
+/// Unknown flags, duplicates and missing values are refused here, before any
+/// process list is read, so a contract-4 caller that passes a flag it cannot
+/// understand never reaches a scan.
+fn reap_flags(argv: &[String]) -> Option<(String, String, ReapFlags)> {
+    let mut positional: Vec<&String> = Vec::new();
+    let mut flags = ReapFlags {
+        pgid: None,
+        sentinel: None,
+    };
+    let mut index = 0;
+    while index < argv.len() {
+        match argv[index].as_str() {
+            "--pgid" | "--sentinel" => {
+                let value = argv.get(index + 1)?;
+                if argv[index] == "--pgid" {
+                    if flags.pgid.is_some() {
+                        return None;
+                    }
+                    flags.pgid = Some(value.clone());
+                } else {
+                    if flags.sentinel.is_some() {
+                        return None;
+                    }
+                    flags.sentinel = Some(value.clone());
+                }
+                index += 2;
+            }
+            other if other.starts_with("--") => return None,
+            _ => {
+                positional.push(&argv[index]);
+                index += 1;
+            }
+        }
+    }
+    let [worktree, me] = positional.as_slice() else {
+        return None;
+    };
+    Some(((*worktree).clone(), (*me).clone(), flags))
+}
+
 fn pids_or_reap(command: &str, argv: &[String]) -> u8 {
-    let (Some(worktree), Some(me)) = (argv.first(), argv.get(1)) else {
-        eprintln!("implement_lib.py: {command} needs WORKTREE PID");
+    let Some((worktree, me, flags)) = reap_flags(argv) else {
+        eprintln!("implement_lib.py: {command} needs WORKTREE PID [--pgid N] [--sentinel PATH]");
         return 2;
     };
-    let wt = realpath(worktree);
-    let keep = match ancestors(me) {
+    let pgid = match flags.pgid {
+        None => None,
+        Some(text) => {
+            if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                eprintln!(
+                    "implement_lib.py: {command}: --pgid must be a positive decimal process group"
+                );
+                return 2;
+            }
+            match text.parse::<u64>() {
+                Ok(value) if value > 0 => Some(value.to_string()),
+                _ => {
+                    eprintln!(
+                        "implement_lib.py: {command}: --pgid must be a positive decimal process group"
+                    );
+                    return 2;
+                }
+            }
+        }
+    };
+    let sentinel = match flags.sentinel {
+        None => None,
+        Some(text) if text.is_empty() => {
+            eprintln!("implement_lib.py: {command}: --sentinel needs a path");
+            return 2;
+        }
+        Some(text) => Some(text),
+    };
+    let wt = realpath(&worktree);
+    let mut keep = match ancestors(&me) {
         Ok(keep) => keep,
         Err(problem) => {
             eprintln!("implement_lib.py: {command}: {problem}");
             return 1;
         }
     };
-    let found = match targets(&wt, &keep) {
+    let own = std::process::id().to_string();
+    match ancestors(&own) {
+        Ok(more) => keep.extend(more),
+        Err(problem) => {
+            eprintln!("implement_lib.py: {command}: {problem}");
+            return 1;
+        }
+    }
+    let found = match targets(&wt, &keep, pgid.as_deref(), sentinel.as_deref()) {
         Ok(found) => found,
         Err(problem) => {
             eprintln!("implement_lib.py: {command}: {problem}");
@@ -1013,7 +1213,7 @@ fn pids_or_reap(command: &str, argv: &[String]) -> u8 {
     std::thread::sleep(Duration::from_secs(3));
     let mut capped = true;
     for _ in 0..20 {
-        let remaining = match targets(&wt, &keep) {
+        let remaining = match targets(&wt, &keep, pgid.as_deref(), sentinel.as_deref()) {
             Ok(found) => found,
             Err(problem) => {
                 eprintln!("implement_lib.py: {command}: {problem}");
@@ -1049,7 +1249,7 @@ fn pids_or_reap(command: &str, argv: &[String]) -> u8 {
         }
         signal(&unstopped, "STOP");
     }
-    let before_kill = match targets(&wt, &keep) {
+    let before_kill = match targets(&wt, &keep, pgid.as_deref(), sentinel.as_deref()) {
         Ok(found) => found,
         Err(problem) => {
             eprintln!("implement_lib.py: {command}: {problem}");
@@ -1058,7 +1258,7 @@ fn pids_or_reap(command: &str, argv: &[String]) -> u8 {
     };
     signal(&before_kill, "KILL");
     std::thread::sleep(Duration::from_millis(500));
-    let left = match targets(&wt, &keep) {
+    let left = match targets(&wt, &keep, pgid.as_deref(), sentinel.as_deref()) {
         Ok(found) => found,
         Err(problem) => {
             eprintln!("implement_lib.py: {command}: {problem}");
@@ -1149,22 +1349,44 @@ fn is_test_path(path: &str) -> bool {
     after("_test.").is_some_and(|rest| !rest.is_empty())
 }
 
-/// `\.skip\(|\bxit\(|\bxdescribe\(|\bit\.todo\b|\btest\.todo\b|@pytest\.mark\.skip|@Disabled\b|\bt\.Skip\(`.
+/// True when `rest[prefix_len..]` (after Python whitespace) opens a call.
+fn follows_open_paren(rest: &str, prefix_len: usize) -> bool {
+    rest.get(prefix_len..)
+        .is_some_and(|tail| tail.trim_start_matches(pytext::py_isspace).starts_with('('))
+}
+
+/// `.skip(`/`.only(`, `xit(`, `xdescribe(`, `fdescribe(`, `t.Skip(`, `t.Skipf(`,
+/// `t.SkipNow(`, `it.todo`, `test.todo`, `@pytest.mark.skip` and `@Disabled`.
 ///
-/// Each `\b…\b` alternative needs its own trailing offset: `it.todo` is seven
-/// characters and `test.todo` is nine.
+/// A skip marker is only a marker when the call opens after optional Python
+/// whitespace (`test.skip (`, `test.skip\n(`). `.skip`/`.only` must be joined
+/// to their dot, so prose like `// done. skip (optional)` never matches.
+/// `fit(` is deliberately absent: `model.fit(x)` is a common non-test call.
 fn has_skip_marker(text: &str) -> bool {
     for (index, _) in text.char_indices() {
         let rest = &text[index..];
-        if rest.starts_with(".skip(") || rest.starts_with("@pytest.mark.skip") {
+        if rest.starts_with("@pytest.mark.skip") {
             return true;
         }
-        if (rest.starts_with("xit(")
-            || rest.starts_with("xdescribe(")
-            || rest.starts_with("t.Skip("))
-            && boundary_before(text, index)
-        {
-            return true;
+        for marker in [".skip", ".only"] {
+            if rest.starts_with(marker) && follows_open_paren(rest, marker.len()) {
+                return true;
+            }
+        }
+        for marker in [
+            "xit",
+            "xdescribe",
+            "fdescribe",
+            "t.SkipNow",
+            "t.Skipf",
+            "t.Skip",
+        ] {
+            if rest.starts_with(marker)
+                && boundary_before(text, index)
+                && follows_open_paren(rest, marker.len())
+            {
+                return true;
+            }
         }
         for marker in ["it.todo", "test.todo"] {
             if rest.starts_with(marker)
@@ -1437,31 +1659,332 @@ fn utf8_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// The `(section, name)` pairs a `package.json` declares, `None` when the text is
-/// not JSON at all.
+/// CPython's `re.IGNORECASE` fold for a whole name ([`pytext::ignore_case`]).
+fn fold_name(text: &str) -> String {
+    text.chars().map(pytext::ignore_case).collect()
+}
+
+/// A lockfile basename under the reaper's case-folded comparison.
+fn is_lockfile(path: &str) -> bool {
+    let name = fold_name(&pytext::basename(Path::new(path)));
+    LOCKS.iter().any(|lock| fold_name(lock) == name)
+}
+
+/// A `package.json` basename under the reaper's case-folded comparison.
 ///
-/// Python's `deps()` used to fold a parse failure into an empty set, so a document
-/// an attacker made unparsable (for example by nesting it past the reader's depth
-/// cap) hid every new dependency. A parse failure is now a refusal: the caller
-/// fails the round instead of finding nothing.
-fn deps(text: &str) -> Option<BTreeSet<(String, String)>> {
-    if text.is_empty() {
-        // `git show HEAD:<path>` for a path that does not exist at HEAD.
-        return Some(BTreeSet::new());
+/// `Package.json`, `pacKage.json` (U+212A) and `package.jſon` (U+017F) all fold
+/// onto `package.json`, so a case-insensitive filesystem cannot hide a manifest
+/// from the dependency guard.
+fn is_package_manifest(path: &str) -> bool {
+    fold_name(&pytext::basename(Path::new(path))) == "package.json"
+}
+
+/// Objects sorted by key, recursively, so formatting and key order never look
+/// like a dependency change.
+fn canonical(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut sorted = Map::new();
+            for key in keys {
+                sorted.insert(key.clone(), canonical(map.get(key).unwrap_or(&Value::Null)));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
+        other => other.clone(),
     }
-    let document = match pytext::loads(text)? {
-        Value::Object(document) => document,
-        _ => return Some(BTreeSet::new()),
+}
+
+/// Record one override/resolution/patch/bundle field: per-key entries when it is
+/// an object, the whole value otherwise, so a malformed array replacement fails.
+fn record_section(found: &mut BTreeMap<String, Value>, prefix: &str, value: &Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, entry) in map {
+                found.insert(format!("{prefix}.{key}"), canonical(entry));
+            }
+        }
+        other => {
+            found.insert(prefix.to_string(), canonical(other));
+        }
+    }
+}
+
+/// Every dependency-bearing fact a `package.json` declares, `None` when the text
+/// is unparseable or not a JSON object.
+///
+/// An empty blob is an empty manifest. Sections that are not objects record the
+/// section key itself, so replacing a malformed section can never pass as a
+/// removal. Install/prepare hooks under `scripts` are recorded because they
+/// execute arbitrary commands at install.
+fn manifest_guard(text: &str) -> Option<BTreeMap<String, Value>> {
+    let mut found: BTreeMap<String, Value> = BTreeMap::new();
+    if text.is_empty() {
+        return Some(found);
+    }
+    let Value::Object(document) = pytext::loads(text)? else {
+        return None;
     };
-    let mut found = BTreeSet::new();
     for section in DEP_SECTIONS {
-        if let Some(map) = document.get(section).and_then(Value::as_object) {
-            for key in map.keys() {
-                found.insert((section.to_string(), key.clone()));
+        match document.get(section) {
+            None => {}
+            Some(Value::Object(map)) => {
+                for (name, value) in map {
+                    found.insert(format!("{section}.{name}"), canonical(value));
+                }
+            }
+            Some(value) => {
+                found.insert(section.to_string(), canonical(value));
+            }
+        }
+    }
+    for field in [
+        "overrides",
+        "resolutions",
+        "patchedDependencies",
+        "bundledDependencies",
+        "bundleDependencies",
+        "trustedDependencies",
+        "packageManager",
+    ] {
+        if let Some(value) = document.get(field) {
+            record_section(&mut found, field, value);
+        }
+    }
+    if let Some(Value::Object(pnpm)) = document.get("pnpm") {
+        for field in [
+            "overrides",
+            "patchedDependencies",
+            "packageExtensions",
+            "onlyBuiltDependencies",
+        ] {
+            if let Some(value) = pnpm.get(field) {
+                record_section(&mut found, &format!("pnpm.{field}"), value);
+            }
+        }
+    }
+    if let Some(Value::Object(workspaces)) = document.get("workspaces") {
+        for field in ["catalog", "catalogs"] {
+            if let Some(value) = workspaces.get(field) {
+                record_section(&mut found, &format!("workspaces.{field}"), value);
+            }
+        }
+    }
+    if let Some(Value::Object(scripts)) = document.get("scripts") {
+        for hook in [
+            "preinstall",
+            "install",
+            "postinstall",
+            "preprepare",
+            "prepare",
+            "postprepare",
+            "dependencies",
+        ] {
+            if let Some(value) = scripts.get(hook) {
+                found.insert(format!("scripts.{hook}"), canonical(value));
             }
         }
     }
     Some(found)
+}
+
+/// The keys a manifest gained or whose canonical value changed. Removals and
+/// unrelated edits (`version`, `scripts.test`, reordered keys) are allowed.
+fn changed_manifest(
+    previous: &BTreeMap<String, Value>,
+    current: &BTreeMap<String, Value>,
+) -> Vec<String> {
+    let mut keys: Vec<String> = current
+        .iter()
+        .filter(|(key, value)| previous.get(key.as_str()).is_none_or(|old| old != *value))
+        .map(|(key, _)| key.clone())
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// True for a 40- or 64-char ASCII hex object id (SHA-1 or SHA-256).
+///
+/// Also rejects anything `cat-file` could read as an option or a revision.
+fn is_git_oid(oid: &str) -> bool {
+    (oid.len() == 40 || oid.len() == 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// The metadata of one complete NUL-terminated `git -z` record whose path is
+/// `expected_path` verbatim; `None` for a truncated record, a second record, an
+/// invalid UTF-8 answer or a path that only matched a pathspec pattern.
+fn single_nul_entry<'a>(stdout: &'a [u8], expected_path: &str) -> Option<&'a str> {
+    let text = std::str::from_utf8(stdout).ok()?;
+    let body = text.strip_suffix('\0')?;
+    if body.contains('\0') {
+        return None;
+    }
+    let (meta, entry_path) = body.split_once('\t')?;
+    if entry_path != expected_path {
+        return None;
+    }
+    Some(meta)
+}
+
+/// The exact blob `oid` as text; `None` when the id is not an object id or git
+/// cannot read it. `cat-file` takes a bare object id, so no path or revision
+/// syntax can redirect the read.
+fn git_blob_text(worktree: &Path, oid: &str) -> Option<String> {
+    if !is_git_oid(oid) {
+        return None;
+    }
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(["cat-file", "blob", oid])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(utf8_text(&output.stdout))
+}
+
+/// `HEAD:<path>` as the manifest guard sees it; empty text for a file that HEAD
+/// does not hold, `None` when HEAD or git cannot be read.
+///
+/// The path is looked up with `--literal-pathspecs` and `--`, then matched
+/// verbatim, so brackets, globs and `:(magic)` stay literal.
+fn head_manifest(worktree: &Path, path: &str) -> Option<BTreeMap<String, Value>> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--"])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    if output.stdout.is_empty() {
+        return Some(BTreeMap::new());
+    }
+    let meta = single_nul_entry(&output.stdout, path)?;
+    let mut fields = meta.split(' ');
+    let mode = fields.next()?;
+    let object_type = fields.next()?;
+    let oid = fields.next()?;
+    if fields.next().is_some()
+        || object_type != "blob"
+        || !matches!(mode, "100644" | "100755")
+        || !is_git_oid(oid)
+    {
+        return None;
+    }
+    manifest_guard(&git_blob_text(worktree, oid)?)
+}
+
+/// The mode and object id of the one stage-0 index entry for `path`; `None` when
+/// the index does not hold exactly one stage-0 entry or `git ls-files` failed.
+fn staged_blob_entry(worktree: &Path, path: &str) -> Option<(String, String)> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(["--literal-pathspecs", "ls-files", "-s", "-z", "--"])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let meta = single_nul_entry(&output.stdout, path)?;
+    let mut fields = meta.split(' ');
+    let mode = fields.next()?;
+    let oid = fields.next()?;
+    let stage = fields.next()?;
+    if fields.next().is_some() || stage != "0" || !is_git_oid(oid) {
+        return None;
+    }
+    Some((mode.to_string(), oid.to_string()))
+}
+
+/// The staged index blob as the manifest guard sees it.
+///
+/// The index entry must be one stage-0 regular file (`100644`/`100755`): a
+/// staged symlink or gitlink cannot hide a dependency change behind a clean
+/// working file. A failed `git ls-files` or `git cat-file` fails closed.
+fn staged_manifest(worktree: &Path, path: &str) -> Result<BTreeMap<String, Value>, String> {
+    let Some((mode, oid)) = staged_blob_entry(worktree, path) else {
+        return Err(format!("package.json is not a regular file: {path}"));
+    };
+    if !matches!(mode.as_str(), "100644" | "100755") {
+        return Err(format!("package.json is not a regular file: {path}"));
+    }
+    git_blob_text(worktree, &oid)
+        .and_then(|text| manifest_guard(&text))
+        .ok_or_else(|| format!("package.json is not parseable: {path}"))
+}
+
+/// A guarded manifest difference, or `None` when the two documents agree.
+fn manifest_problem(
+    current: Option<BTreeMap<String, Value>>,
+    previous: Option<BTreeMap<String, Value>>,
+    path: &str,
+) -> Option<String> {
+    let (Some(current), Some(previous)) = (current, previous) else {
+        return Some(format!("package.json is not parseable: {path}"));
+    };
+    let changed = changed_manifest(&previous, &current);
+    if changed.is_empty() {
+        None
+    } else {
+        Some(format!("new or changed dependency: {}", changed.join(",")))
+    }
+}
+
+/// One changed `package.json`: check the staged index blob as well as the
+/// working tree, so `MD`/`AD`/`MM`/`AM` cannot hide a dependency change behind a
+/// working-tree delete. `Err(())` is an unreadable working file (exit 1).
+fn manifest_violation(
+    worktree: &Path,
+    status: &str,
+    path: &str,
+    regular: &dyn Fn(&Path) -> Option<bool>,
+) -> Result<Option<String>, ()> {
+    let bytes = status.as_bytes();
+    let index = bytes.first().copied().unwrap_or(b' ');
+    let working = bytes.get(1).copied().unwrap_or(b' ');
+    // A staged blob (`M `, `MD`, `AD`, `MM`, `AM`) is guarded even when the
+    // working tree deletes the file, because the index is what a commit keeps.
+    if index != b' ' && index != b'?' && index != b'D' {
+        let current = match staged_manifest(worktree, path) {
+            Ok(current) => current,
+            Err(problem) => return Ok(Some(problem)),
+        };
+        let problem = manifest_problem(Some(current), head_manifest(worktree, path), path);
+        if problem.is_some() {
+            return Ok(problem);
+        }
+    }
+    // A staged deletion (`D `) or a working-tree deletion leaves no manifest to
+    // read; `git rm --cached` still emits a `??` entry for the working file.
+    if working == b'D' || (index == b'D' && working == b' ') {
+        return Ok(None);
+    }
+    let full = worktree.join(path);
+    if regular(&full) != Some(true) {
+        return Ok(Some(format!("package.json is not a regular file: {path}")));
+    }
+    let Some(current_text) = pytext::read_text(&full) else {
+        return Err(());
+    };
+    let previous = if status == "??" {
+        Some(BTreeMap::new())
+    } else {
+        head_manifest(worktree, path)
+    };
+    Ok(manifest_problem(
+        manifest_guard(&current_text),
+        previous,
+        path,
+    ))
 }
 
 /// The added lines of one changed path (`??` reads the file).
@@ -1654,7 +2177,7 @@ fn final_command(setup: &Setup, argv: &[String]) -> u8 {
     }
     let locks: Vec<&String> = changes
         .iter()
-        .filter(|(_, path)| LOCKS.contains(&pytext::basename(Path::new(path)).as_str()))
+        .filter(|(_, path)| is_lockfile(path))
         .map(|(_, path)| path)
         .collect();
     if why.is_empty() && !locks.is_empty() {
@@ -1669,43 +2192,21 @@ fn final_command(setup: &Setup, argv: &[String]) -> u8 {
     }
     if why.is_empty() {
         for (status, path) in &changes {
-            if pytext::basename(Path::new(path)) != "package.json" || status.contains('D') {
+            if !is_package_manifest(path) {
                 continue;
             }
-            let full = worktree.join(path);
-            if regular(&full) != Some(true) {
-                why = format!("package.json is not a regular file: {path}");
-                break;
-            }
-            let Some(current_text) = pytext::read_text(&full) else {
-                // Python's `open(...).read()` raises here and the round fails;
-                // an empty document would pass the dependency guard.
-                eprintln!("implement_lib.py: final: PermissionError: cannot read {path}");
-                return 1;
-            };
-            let current = deps(&current_text);
-            let previous = if status != "??" {
-                let mut spec = std::ffi::OsString::from("HEAD:");
-                spec.push(path);
-                deps(&utf8_text(&git_in(
-                    &worktree,
-                    &[std::ffi::OsStr::new("show"), &spec],
-                )))
-            } else {
-                Some(BTreeSet::new())
-            };
-            let (Some(current), Some(previous)) = (current, previous) else {
-                why = format!("package.json is not parseable: {path}");
-                break;
-            };
-            let mut added: Vec<String> = current
-                .difference(&previous)
-                .map(|(_, key)| key.clone())
-                .collect();
-            added.sort();
-            if !added.is_empty() {
-                why = format!("new dependency: {}", added.join(","));
-                break;
+            match manifest_violation(&worktree, status, path, &regular) {
+                Ok(None) => {}
+                Ok(Some(problem)) => {
+                    why = problem;
+                    break;
+                }
+                Err(()) => {
+                    // Python's `open(...).read()` raises here and the round
+                    // fails; an empty document would pass the dependency guard.
+                    eprintln!("implement_lib.py: final: PermissionError: cannot read {path}");
+                    return 1;
+                }
             }
         }
     }
@@ -2102,5 +2603,937 @@ mod tests {
         assert_eq!(integer(-0.9), Some(0));
         assert_eq!(integer(f64::NAN), None);
         assert_eq!(integer(f64::INFINITY), None);
+    }
+
+    #[test]
+    fn skip_markers_follow_the_call_paren() {
+        for text in [
+            "test.only('x')",
+            "it.only (() => {})",
+            "describe.only\n(() => {})",
+            "test.skip (() => {})",
+            "test.skip\n(() => {})",
+            "xit (() => {})",
+            "xdescribe\n(() => {})",
+            "fdescribe (() => {})",
+            "t.Skip (\"x\")",
+            "t.Skipf\n(\"x\")",
+            "t.SkipNow ()",
+        ] {
+            assert!(has_skip_marker(text), "{text}");
+        }
+        for text in [
+            "it.todo('x')",
+            "test.todo('x')",
+            "@pytest.mark.skip",
+            "@Disabled",
+            "t.Skip(\"x\")",
+        ] {
+            assert!(has_skip_marker(text), "{text}");
+        }
+        for text in [
+            "fit(x)",
+            "model.fit(x)",
+            "test.skipped(x)",
+            "test.onlyIf(x)",
+            "// done. skip (x)",
+            "mytest.todo('x')",
+            "test.todoes",
+            "mit.todo('x')",
+            "\u{e9}test.todo('x')",
+            "@Disabledx",
+            "xitx",
+        ] {
+            assert!(!has_skip_marker(text), "{text}");
+        }
+        assert!(has_skip_marker("\u{e9} test.todo('x')"));
+        assert!(has_skip_marker("\u{24b6}xit(1)"));
+        assert!(has_skip_marker("test.todo\u{24b6}(1)"));
+        assert!(has_skip_marker("\u{93e}xit(1)"));
+        assert!(has_skip_marker("\u{345}xit(1)"));
+    }
+
+    #[test]
+    fn lockfiles_and_manifests_fold_like_re_ignorecase() {
+        for path in [
+            "package.json",
+            "Package.json",
+            "pac\u{212a}age.json",
+            "package.j\u{17f}on",
+        ] {
+            assert!(is_package_manifest(path), "{path}");
+        }
+        assert!(!is_package_manifest("package.json.bak"));
+        assert!(!is_package_manifest("src/package.json.bak"));
+        for path in [
+            "Bun.lock",
+            "bun.lockb",
+            "bun.loc\u{212a}",
+            "package-lock.json",
+            "pnpm-lock.yaml",
+            "yarn.lock",
+            "CARGO.LOCK",
+            "Cargo.lock",
+            "poetry.lock",
+            "uv.lock",
+            "go.sum",
+        ] {
+            assert!(is_lockfile(path), "{path}");
+        }
+        assert!(!is_lockfile("notbun.lock"));
+    }
+
+    fn manifest(text: &str) -> BTreeMap<String, Value> {
+        manifest_guard(text).expect("manifest parses")
+    }
+
+    fn changed(previous: &str, current: &str) -> Vec<String> {
+        changed_manifest(&manifest(previous), &manifest(current))
+    }
+
+    #[test]
+    fn manifest_guard_catches_hidden_dependencies() {
+        let base = r#"{"version":"1.0.0","dependencies":{"a":"^1.0.0"},"scripts":{"test":"jest","postinstall":"old"}}"#;
+        for (label, current, key) in [
+            (
+                "new dependency",
+                r#"{"dependencies":{"a":"^1.0.0","b":"^2.0.0"}}"#,
+                "dependencies.b",
+            ),
+            (
+                "github specifier",
+                r#"{"dependencies":{"a":"github:owner/repo"}}"#,
+                "dependencies.a",
+            ),
+            (
+                "npm specifier",
+                r#"{"dependencies":{"a":"npm:pkg@1.0.0"}}"#,
+                "dependencies.a",
+            ),
+            (
+                "version bump",
+                r#"{"dependencies":{"a":"^1.0.1"}}"#,
+                "dependencies.a",
+            ),
+            ("overrides", r#"{"overrides":{"a":"1"}}"#, "overrides.a"),
+            (
+                "resolutions",
+                r#"{"resolutions":{"a":"1"}}"#,
+                "resolutions.a",
+            ),
+            (
+                "patchedDependencies",
+                r#"{"patchedDependencies":{"a":"p"}}"#,
+                "patchedDependencies.a",
+            ),
+            (
+                "bundledDependencies",
+                r#"{"bundledDependencies":["a"]}"#,
+                "bundledDependencies",
+            ),
+            (
+                "bundleDependencies",
+                r#"{"bundleDependencies":["a"]}"#,
+                "bundleDependencies",
+            ),
+            (
+                "pnpm.overrides",
+                r#"{"pnpm":{"overrides":{"a":"1"}}}"#,
+                "pnpm.overrides.a",
+            ),
+            (
+                "pnpm.patchedDependencies",
+                r#"{"pnpm":{"patchedDependencies":{"a":"p"}}}"#,
+                "pnpm.patchedDependencies.a",
+            ),
+            (
+                "pnpm.packageExtensions",
+                r#"{"pnpm":{"packageExtensions":{"a":"x"}}}"#,
+                "pnpm.packageExtensions.a",
+            ),
+            (
+                "pnpm.onlyBuiltDependencies",
+                r#"{"pnpm":{"onlyBuiltDependencies":["a"]}}"#,
+                "pnpm.onlyBuiltDependencies",
+            ),
+            (
+                "trustedDependencies",
+                r#"{"trustedDependencies":["a"]}"#,
+                "trustedDependencies",
+            ),
+            (
+                "packageManager",
+                r#"{"packageManager":"pnpm@9"}"#,
+                "packageManager",
+            ),
+            (
+                "workspaces.catalog",
+                r#"{"workspaces":{"catalog":{"a":"1"}}}"#,
+                "workspaces.catalog.a",
+            ),
+            (
+                "workspaces.catalogs",
+                r#"{"workspaces":{"catalogs":{"a":"1"}}}"#,
+                "workspaces.catalogs.a",
+            ),
+            (
+                "changed postinstall",
+                r#"{"scripts":{"test":"jest","postinstall":"new"}}"#,
+                "scripts.postinstall",
+            ),
+            (
+                "malformed section",
+                r#"{"dependencies":[]}"#,
+                "dependencies",
+            ),
+        ] {
+            assert_eq!(changed(base, current), vec![key.to_string()], "{label}");
+        }
+        for hook in [
+            "preinstall",
+            "install",
+            "postinstall",
+            "preprepare",
+            "prepare",
+            "postprepare",
+            "dependencies",
+        ] {
+            let current = format!("{{\"scripts\":{{\"test\":\"jest\",\"{hook}\":\"x\"}}}}");
+            assert_eq!(
+                changed(base, &current),
+                vec![format!("scripts.{hook}")],
+                "{hook}"
+            );
+        }
+        for current in [
+            r#"{"version":"2.0.0"}"#,
+            r#"{"scripts":{"test":"vitest"}}"#,
+            r#"{"dependencies":{}}"#,
+            r#"{"dependencies":{"a":"^1.0.0"},"scripts":{"test":"jest","postinstall":"old"},"version":"1.0.0"}"#,
+            r#"{"version":"1.0.0","dependencies":{"a":"^1.0.0"}}"#,
+        ] {
+            assert!(changed(base, current).is_empty(), "{current}");
+        }
+        assert!(
+            changed(
+                r#"{"dependencies":{"a":"1","b":"2"}}"#,
+                r#"{"dependencies":{"b":"2","a":"1"}}"#
+            )
+            .is_empty(),
+            "reordered dependency keys are not a change"
+        );
+        assert!(
+            changed(base, r#"{"workspaces":["packages/*"]}"#).is_empty(),
+            "an array workspaces value is not a guarded field"
+        );
+        assert!(manifest_guard("").is_some_and(|found| found.is_empty()));
+        for text in ["[1]", "\"text\"", "{", "null"] {
+            assert_eq!(manifest_guard(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn staged_manifest_changes_fail_even_when_the_worktree_deletes_or_reverts() {
+        let dir = std::env::temp_dir().join(format!("ds-manifest-index-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@e"])
+                .args(args)
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        };
+        let write = |text: &str| fs::write(dir.join("package.json"), text).expect("write");
+        let status_of = || {
+            String::from_utf8_lossy(
+                &Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(["status", "--porcelain=v1", "--no-renames"])
+                    .output()
+                    .expect("git")
+                    .stdout,
+            )
+            .trim()
+            .to_string()
+        };
+        let regular = |path: &Path| {
+            fs::symlink_metadata(path)
+                .ok()
+                .map(|meta| meta.file_type().is_file())
+        };
+        git(&["init", "-q"]);
+        write(r#"{"dependencies":{"a":"1"}}"#);
+        git(&["add", "package.json"]);
+        git(&["commit", "-qm", "base"]);
+        let bad = r#"{"dependencies":{"a":"1","b":"github:owner/repo"}}"#;
+        // MD: staged dependency change, working tree deletes the file.
+        write(bad);
+        git(&["add", "package.json"]);
+        fs::remove_file(dir.join("package.json")).expect("remove");
+        assert_eq!(status_of(), "MD package.json");
+        assert_eq!(
+            manifest_violation(&dir, "MD", "package.json", &regular).expect("readable"),
+            Some("new or changed dependency: dependencies.b".to_string())
+        );
+        // MM: staged change, working tree reverted to HEAD.
+        write(bad);
+        git(&["add", "package.json"]);
+        write(r#"{"dependencies":{"a":"1"}}"#);
+        assert_eq!(status_of(), "MM package.json");
+        assert_eq!(
+            manifest_violation(&dir, "MM", "package.json", &regular).expect("readable"),
+            Some("new or changed dependency: dependencies.b".to_string())
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_manifest_deletion_is_allowed() {
+        let dir = std::env::temp_dir().join(format!("ds-manifest-rm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@e"])
+                .args(args)
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        };
+        let status_of = || {
+            String::from_utf8_lossy(
+                &Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(["status", "--porcelain=v1", "--no-renames"])
+                    .output()
+                    .expect("git")
+                    .stdout,
+            )
+            .trim()
+            .to_string()
+        };
+        let regular = |path: &Path| {
+            fs::symlink_metadata(path)
+                .ok()
+                .map(|meta| meta.file_type().is_file())
+        };
+        git(&["init", "-q"]);
+        fs::write(dir.join("package.json"), r#"{"dependencies":{"a":"1"}}"#).expect("write");
+        git(&["add", "package.json"]);
+        git(&["commit", "-qm", "base"]);
+        git(&["rm", "-q", "package.json"]);
+        assert_eq!(status_of(), "D  package.json");
+        assert_eq!(
+            manifest_violation(&dir, "D ", "package.json", &regular).expect("readable"),
+            None
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_symlink_manifest_is_not_a_regular_file() {
+        let dir = std::env::temp_dir().join(format!("ds-manifest-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@e"])
+                .args(args)
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        };
+        let status_of = || {
+            String::from_utf8_lossy(
+                &Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(["status", "--porcelain=v1", "--no-renames"])
+                    .output()
+                    .expect("git")
+                    .stdout,
+            )
+            .trim()
+            .to_string()
+        };
+        let regular = |path: &Path| {
+            fs::symlink_metadata(path)
+                .ok()
+                .map(|meta| meta.file_type().is_file())
+        };
+        git(&["init", "-q"]);
+        fs::write(dir.join("package.json"), r#"{"dependencies":{"a":"1"}}"#).expect("write");
+        git(&["add", "package.json"]);
+        git(&["commit", "-qm", "base"]);
+        // The staged blob is a symlink whose target text is a valid object, so
+        // only the index mode (`120000`) reveals it is not a regular file.
+        fs::remove_file(dir.join("package.json")).expect("remove");
+        std::os::unix::fs::symlink("{}", dir.join("package.json")).expect("symlink");
+        git(&["add", "package.json"]);
+        // TD: staged symlink, working tree deletes it.
+        fs::remove_file(dir.join("package.json")).expect("remove");
+        assert_eq!(status_of(), "TD package.json");
+        assert_eq!(
+            manifest_violation(&dir, "TD", "package.json", &regular).expect("readable"),
+            Some("package.json is not a regular file: package.json".to_string())
+        );
+        // TT: staged symlink, working tree is a clean regular file again.
+        fs::write(dir.join("package.json"), "{}").expect("write");
+        assert_eq!(status_of(), "TT package.json");
+        assert_eq!(
+            manifest_violation(&dir, "TT", "package.json", &regular).expect("readable"),
+            Some("package.json is not a regular file: package.json".to_string())
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A throwaway repository for the `package.json` guard tests. Git runs with
+    /// direct arguments (no shell), so bracketed and magic-looking names reach
+    /// git exactly as written.
+    struct ManifestSandbox {
+        dir: PathBuf,
+    }
+
+    impl ManifestSandbox {
+        fn new(label: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("ds-manifest-{label}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("dir");
+            let sandbox = Self { dir };
+            sandbox.git(&["init", "-q"]);
+            sandbox
+        }
+
+        fn git(&self, args: &[&str]) {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&self.dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@e"])
+                .args(args)
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        }
+
+        fn write(&self, path: &str, text: &str) {
+            let full = self.dir.join(path);
+            fs::create_dir_all(full.parent().expect("parent")).expect("parent dir");
+            fs::write(&full, text).expect("write");
+        }
+
+        fn symlink(&self, path: &str, target: &str) {
+            let full = self.dir.join(path);
+            fs::create_dir_all(full.parent().expect("parent")).expect("parent dir");
+            let _ = fs::remove_file(&full);
+            std::os::unix::fs::symlink(target, &full).expect("symlink");
+        }
+
+        fn status(&self) -> String {
+            String::from_utf8_lossy(
+                &Command::new("git")
+                    .arg("-C")
+                    .arg(&self.dir)
+                    .args(["status", "--porcelain=v1", "--no-renames"])
+                    .output()
+                    .expect("git")
+                    .stdout,
+            )
+            .trim_end()
+            .to_string()
+        }
+
+        fn code(&self) -> String {
+            let status = self.status();
+            status.get(..2).expect("status code").to_string()
+        }
+
+        fn violation(&self, status: &str, path: &str) -> Option<String> {
+            let regular = |path: &Path| {
+                fs::symlink_metadata(path)
+                    .ok()
+                    .map(|meta| meta.file_type().is_file())
+            };
+            manifest_violation(&self.dir, status, path, &regular).expect("readable")
+        }
+    }
+
+    impl Drop for ManifestSandbox {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn staged_symlink_manifest_at_a_literal_bracketed_path_is_rejected() {
+        let repo = ManifestSandbox::new("bracket-link");
+        repo.write(
+            "packages/app/package.json",
+            r#"{"name":"app","version":"1.0.0","dependencies":{"a":"^1.0.0"}}"#,
+        );
+        repo.git(&[
+            "--literal-pathspecs",
+            "add",
+            "--",
+            "packages/app/package.json",
+        ]);
+        repo.git(&["commit", "-qm", "base"]);
+        let path = "packages/[a]pp/package.json";
+        repo.symlink(path, "{}");
+        repo.git(&["--literal-pathspecs", "add", "--", path]);
+        assert_eq!(repo.status(), format!("A  {path}"));
+        assert_eq!(
+            repo.violation("A ", path),
+            Some(format!("package.json is not a regular file: {path}"))
+        );
+        fs::remove_file(repo.dir.join(path)).expect("remove");
+        assert_eq!(repo.status(), format!("AD {path}"));
+        assert_eq!(
+            repo.violation("AD", path),
+            Some(format!("package.json is not a regular file: {path}"))
+        );
+        repo.write(path, r#"{"name":"replaced","version":"2.0.0"}"#);
+        let code = repo.code();
+        assert!(code.starts_with('A'), "{code}");
+        assert_eq!(
+            repo.violation(&code, path),
+            Some(format!("package.json is not a regular file: {path}"))
+        );
+    }
+
+    #[test]
+    fn staged_bracketed_manifest_without_dependency_changes_is_allowed() {
+        let repo = ManifestSandbox::new("bracket-clean");
+        repo.write(
+            "src/routes/i/package.json",
+            r#"{"name":"sibling","version":"1.0.0"}"#,
+        );
+        repo.git(&[
+            "--literal-pathspecs",
+            "add",
+            "--",
+            "src/routes/i/package.json",
+        ]);
+        repo.git(&["commit", "-qm", "base"]);
+        let path = "src/routes/[id]/package.json";
+        repo.write(path, r#"{"name":"route","version":"1.0.0"}"#);
+        repo.git(&["--literal-pathspecs", "add", "--", path]);
+        assert_eq!(repo.status(), format!("A  {path}"));
+        assert_eq!(repo.violation("A ", path), None);
+    }
+
+    #[test]
+    fn staged_bracketed_manifest_dependency_changes_are_rejected() {
+        let repo = ManifestSandbox::new("bracket-dep");
+        repo.write(
+            "src/routes/i/package.json",
+            r#"{"name":"sibling","version":"1.0.0"}"#,
+        );
+        repo.git(&[
+            "--literal-pathspecs",
+            "add",
+            "--",
+            "src/routes/i/package.json",
+        ]);
+        repo.write(
+            "packages/app/package.json",
+            r#"{"name":"app","version":"1.0.0","dependencies":{"a":"^1.0.0"}}"#,
+        );
+        repo.git(&[
+            "--literal-pathspecs",
+            "add",
+            "--",
+            "packages/app/package.json",
+        ]);
+        repo.git(&["commit", "-qm", "base"]);
+
+        let route = "src/routes/[id]/package.json";
+        repo.write(route, r#"{"dependencies":{"evil":"1"}}"#);
+        repo.git(&["--literal-pathspecs", "add", "--", route]);
+        assert_eq!(repo.status(), format!("A  {route}"));
+        assert_eq!(
+            repo.violation("A ", route),
+            Some("new or changed dependency: dependencies.evil".to_string())
+        );
+        fs::remove_file(repo.dir.join(route)).expect("remove");
+        assert_eq!(repo.status(), format!("AD {route}"));
+        assert_eq!(
+            repo.violation("AD", route),
+            Some("new or changed dependency: dependencies.evil".to_string())
+        );
+
+        let copy = "packages/[a]pp/package.json";
+        repo.write(
+            copy,
+            r#"{"name":"app","version":"1.0.0","dependencies":{"a":"^1.0.0"}}"#,
+        );
+        repo.git(&["--literal-pathspecs", "add", "--", copy]);
+        assert_eq!(
+            repo.violation("A ", copy),
+            Some("new or changed dependency: dependencies.a".to_string())
+        );
+        fs::remove_file(repo.dir.join(copy)).expect("remove");
+        assert_eq!(
+            repo.violation("AD", copy),
+            Some("new or changed dependency: dependencies.a".to_string())
+        );
+    }
+
+    #[test]
+    fn committed_bracketed_manifest_allows_version_edits_and_rejects_repointed_dependencies() {
+        let repo = ManifestSandbox::new("bracket-edit");
+        repo.write(
+            "src/routes/i/package.json",
+            r#"{"name":"sibling","version":"1.0.0"}"#,
+        );
+        repo.git(&[
+            "--literal-pathspecs",
+            "add",
+            "--",
+            "src/routes/i/package.json",
+        ]);
+        let path = "src/routes/[id]/package.json";
+        repo.write(
+            path,
+            r#"{"name":"route","version":"1.0.0","dependencies":{"a":"^1.0.0"}}"#,
+        );
+        repo.git(&["--literal-pathspecs", "add", "--", path]);
+        repo.git(&["commit", "-qm", "base"]);
+
+        repo.write(
+            path,
+            r#"{"name":"route","version":"2.0.0","dependencies":{"a":"^1.0.0"}}"#,
+        );
+        assert_eq!(repo.status(), format!(" M {path}"));
+        assert_eq!(repo.violation(" M", path), None);
+        repo.git(&["--literal-pathspecs", "add", "--", path]);
+        assert_eq!(repo.status(), format!("M  {path}"));
+        assert_eq!(repo.violation("M ", path), None);
+
+        repo.write(
+            path,
+            r#"{"name":"route","version":"2.0.0","dependencies":{"a":"github:evil/repo"}}"#,
+        );
+        repo.git(&["--literal-pathspecs", "add", "--", path]);
+        assert_eq!(repo.status(), format!("M  {path}"));
+        assert_eq!(
+            repo.violation("M ", path),
+            Some("new or changed dependency: dependencies.a".to_string())
+        );
+    }
+
+    #[test]
+    fn pathspec_magic_and_wildcard_manifest_paths_are_matched_literally() {
+        let magic = ManifestSandbox::new("pathspec-magic");
+        magic.symlink("package.json", "{}");
+        magic.git(&["add", "--", "package.json"]);
+        magic.git(&["commit", "-qm", "base"]);
+        let literal = ":(icase)package.json";
+        magic.write(literal, r#"{"name":"literal","version":"1.0.0"}"#);
+        magic.git(&["--literal-pathspecs", "add", "--", literal]);
+        assert_eq!(magic.violation("A ", literal), None);
+        magic.write(literal, r#"{"dependencies":{"evil":"1"}}"#);
+        magic.git(&["--literal-pathspecs", "add", "--", literal]);
+        assert_eq!(
+            magic.violation("A ", literal),
+            Some("new or changed dependency: dependencies.evil".to_string())
+        );
+
+        let wildcard = ManifestSandbox::new("pathspec-wildcard");
+        wildcard.symlink("packages/ab/package.json", "{}");
+        wildcard.git(&["add", "--", "packages/ab/package.json"]);
+        wildcard.git(&["commit", "-qm", "base"]);
+        let path = "packages/a*b/package.json";
+        wildcard.write(path, r#"{"name":"literal","version":"1.0.0"}"#);
+        wildcard.git(&["--literal-pathspecs", "add", "--", path]);
+        assert_eq!(wildcard.violation("A ", path), None);
+        wildcard.write(path, r#"{"dependencies":{"evil":"1"}}"#);
+        wildcard.git(&["--literal-pathspecs", "add", "--", path]);
+        assert_eq!(
+            wildcard.violation("A ", path),
+            Some("new or changed dependency: dependencies.evil".to_string())
+        );
+    }
+
+    fn pgid_of(pid: &str) -> String {
+        let output = Command::new("ps")
+            .args(["-o", "pgid=", "-p", pid])
+            .output()
+            .expect("ps");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn ps_stat(pid: &str) -> String {
+        let output = Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .expect("ps");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn wait_pgid(pid: &str, child: &str) -> String {
+        for _ in 0..40 {
+            let pgid = pgid_of(pid);
+            if pgid == child {
+                return pgid;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("process {pid} did not lead process group {child}");
+    }
+
+    fn wait_pidfile(path: &Path) -> String {
+        for _ in 0..40 {
+            if let Ok(text) = fs::read_to_string(path) {
+                let pid = text.trim().to_string();
+                if !pid.is_empty() {
+                    return pid;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("{} was never written", path.display());
+    }
+
+    struct ReapSandbox {
+        dir: PathBuf,
+        sentinel: PathBuf,
+        outside: std::process::Child,
+        launchers: Vec<std::process::Child>,
+        cleanup: Vec<String>,
+    }
+
+    impl ReapSandbox {
+        fn new(label: &str) -> Self {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default();
+            let dir = std::env::temp_dir().join(format!(
+                "ds-reap-unit-{}-{label}-{stamp}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("reap dir");
+            let sentinel = dir.join("reap-sentinel");
+            fs::write(&sentinel, b"x").expect("sentinel");
+            let outside = Command::new("sleep")
+                .arg("60")
+                .current_dir(std::env::temp_dir())
+                .spawn()
+                .expect("outside process");
+            Self {
+                dir,
+                sentinel,
+                outside,
+                launchers: Vec::new(),
+                cleanup: Vec::new(),
+            }
+        }
+
+        fn spawn(&mut self, script: &str, pidfile: Option<&Path>) -> String {
+            let spawned = self
+                .dir
+                .join(format!("spawned-{}.pid", self.launchers.len()));
+            let mut command = Command::new("bash");
+            command
+                .arg("-c")
+                .arg(format!("({script}) 9<\"$1\" & echo $! > \"$2\"; wait"))
+                .arg("bash")
+                .arg(&self.sentinel)
+                .arg(&spawned)
+                .current_dir(std::env::temp_dir())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            if let Some(pidfile) = pidfile {
+                command.env("PIDFILE", pidfile);
+            }
+            let launcher = command.spawn().expect("spawn sentinel holder");
+            self.launchers.push(launcher);
+            wait_pidfile(&spawned)
+        }
+    }
+
+    impl Drop for ReapSandbox {
+        fn drop(&mut self) {
+            for target in &self.cleanup {
+                let _ = Command::new("kill").args(["-9", target]).output();
+            }
+            for launcher in &mut self.launchers {
+                let _ = launcher.kill();
+                let _ = launcher.wait();
+            }
+            let _ = self.outside.kill();
+            let _ = self.outside.wait();
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn reap_flags_refuse_bad_input_and_the_callers_group() {
+        let pid = std::process::id().to_string();
+        let base = vec!["/tmp/wt".to_string(), pid.clone()];
+        for extra in [
+            vec!["--bogus"],
+            vec!["--pgid"],
+            vec!["--sentinel"],
+            vec!["--pgid", "0"],
+            vec!["--pgid", "abc"],
+            vec!["--pgid", "1", "--pgid", "2"],
+            vec!["--sentinel", "a", "--sentinel", "b"],
+        ] {
+            let mut argv = base.clone();
+            argv.extend(extra.iter().map(|value| value.to_string()));
+            assert_eq!(pids_or_reap("reap", &argv), 2, "{argv:?}");
+        }
+        assert_eq!(pids_or_reap("reap", &["only".to_string()]), 2);
+
+        let dir = std::env::temp_dir().join(format!("ds-reap-flags-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("flags dir");
+        let missing = dir.join("missing");
+        let argv = vec![
+            dir.to_string_lossy().into_owned(),
+            pid.clone(),
+            "--sentinel".into(),
+            missing.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(pids_or_reap("reap", &argv), 1, "missing sentinel");
+
+        let target = dir.join("target");
+        fs::write(&target, b"x").expect("sentinel target");
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&target, &link).expect("sentinel symlink");
+        let argv = vec![
+            dir.to_string_lossy().into_owned(),
+            pid.clone(),
+            "--sentinel".into(),
+            link.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(pids_or_reap("reap", &argv), 1, "symlink sentinel");
+
+        let argv = vec![
+            dir.to_string_lossy().into_owned(),
+            pid.clone(),
+            "--pgid".into(),
+            pgid_of(&pid),
+        ];
+        assert_eq!(pids_or_reap("reap", &argv), 1, "caller pgid");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reap_catches_a_child_that_leaves_the_worktree() {
+        let mut sandbox = ReapSandbox::new("cd");
+        let child = sandbox.spawn(
+            "cd / && exec perl -MPOSIX -e 'POSIX::setpgid(0,0); chdir q{/}; exec q{sleep}, q{30}'",
+            None,
+        );
+        let my_pgid = pgid_of(&std::process::id().to_string());
+        let pgid = wait_pgid(&child, &child);
+        assert_ne!(pgid, my_pgid, "the child did not lead its own group");
+        sandbox.cleanup.push(format!("-{pgid}"));
+        let keep = ancestors(&std::process::id().to_string()).expect("ancestors");
+        let dir = sandbox.dir.to_string_lossy().into_owned();
+        let found = targets(&dir, &keep, Some(&pgid), None).expect("scan");
+        let outside = sandbox.outside.id().to_string();
+        assert!(found.contains(&child), "found {found:?}");
+        assert!(!found.contains(&outside), "outside in {found:?}");
+        let argv = vec![
+            dir.clone(),
+            std::process::id().to_string(),
+            "--pgid".into(),
+            pgid.clone(),
+        ];
+        assert_eq!(pids_or_reap("reap", &argv), 0);
+        let left = targets(&dir, &keep, Some(&pgid), None).expect("rescan");
+        assert!(left.is_empty(), "left {left:?}");
+        assert!(
+            Command::new("kill")
+                .args(["-0", &outside])
+                .status()
+                .is_ok_and(|status| status.success()),
+            "outside process was signalled"
+        );
+    }
+
+    #[test]
+    fn pgid_targets_skips_zombies_but_keeps_live_rows() {
+        let mut sandbox = ReapSandbox::new("zombie");
+        let pidfile = sandbox.dir.join("zombie.pid");
+        sandbox.spawn(
+            "cd / && exec perl -MPOSIX -e 'POSIX::setpgid(0,0); my $pid = fork(); if ($pid == 0) { exit 0; } open my $f, q{>}, $ENV{PIDFILE} or die; print $f $$, q{ }, $pid; close $f; sleep 30;'",
+            Some(&pidfile),
+        );
+        let written = wait_pidfile(&pidfile);
+        let mut parts = written.split_whitespace();
+        let leader = parts.next().expect("leader pid").to_string();
+        let zombie = parts.next().expect("zombie pid").to_string();
+        let pgid = wait_pgid(&leader, &leader);
+        assert_ne!(pgid, pgid_of(&std::process::id().to_string()));
+        sandbox.cleanup.push(format!("-{pgid}"));
+        let mut stat = String::new();
+        for _ in 0..40 {
+            stat = ps_stat(&zombie);
+            if stat.contains('Z') {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(stat.contains('Z'), "child is not a zombie: {stat:?}");
+        let keep = ancestors(&std::process::id().to_string()).expect("ancestors");
+        let found = pgid_targets(&pgid, &keep).expect("scan");
+        assert!(found.contains(&leader), "found {found:?}");
+        assert!(!found.contains(&zombie), "zombie in {found:?}");
+        let mut with_leader = keep.clone();
+        with_leader.insert(leader.clone());
+        assert!(
+            pgid_targets(&pgid, &with_leader).is_err(),
+            "caller-PGID refusal must still trigger"
+        );
+    }
+
+    #[test]
+    fn reap_catches_a_child_that_detaches_into_a_new_session() {
+        let mut sandbox = ReapSandbox::new("setsid");
+        let pidfile = sandbox.dir.join("detached.pid");
+        sandbox.spawn(
+            "cd / && if command -v setsid >/dev/null 2>&1; then exec setsid sh -c 'echo $$ > \"$PIDFILE\"; exec sleep 30'; else exec perl -MPOSIX -e 'POSIX::setsid(); open my $f, q{>}, $ENV{PIDFILE} or die; print $f $$; close $f; chdir q{/}; exec q{sleep}, q{30}'; fi",
+            Some(&pidfile),
+        );
+        let detached = wait_pidfile(&pidfile);
+        sandbox.cleanup.push(detached.clone());
+        let keep = ancestors(&std::process::id().to_string()).expect("ancestors");
+        assert_ne!(
+            pgid_of(&detached),
+            pgid_of(&std::process::id().to_string()),
+            "the child did not detach"
+        );
+        let dir = sandbox.dir.to_string_lossy().into_owned();
+        let sentinel = sandbox.sentinel.to_string_lossy().into_owned();
+        let found = targets(&dir, &keep, None, Some(&sentinel)).expect("scan");
+        assert!(
+            found.contains(&detached),
+            "found {found:?} detached {detached}"
+        );
+        let argv = vec![
+            dir.clone(),
+            std::process::id().to_string(),
+            "--sentinel".into(),
+            sentinel.clone(),
+        ];
+        assert_eq!(pids_or_reap("reap", &argv), 0);
+        let left = targets(&dir, &keep, None, Some(&sentinel)).expect("rescan");
+        assert!(left.is_empty(), "left {left:?}");
     }
 }
