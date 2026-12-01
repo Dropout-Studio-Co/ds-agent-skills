@@ -1989,9 +1989,11 @@ fn manifest_violation(
 
 /// The added lines of one changed path (`??` reads the file).
 ///
-/// `Err` is `open(...).read()`'s failure (an unreadable untracked file). Python
-/// raises there, so the round fails; reading it as `""` would report "no skip
-/// marker" for a file whose contents are unknown.
+/// `Err` is `open(...).read()`'s failure (an unreadable untracked file) or a
+/// failed `git diff` invocation (unspawnable git, unborn HEAD, corrupt or
+/// non-git worktree). Python raises on the read, so the round fails; a failed
+/// diff would otherwise read as `""` and report "no skip marker" for text git
+/// never produced.
 fn added(
     status: &str,
     path: &str,
@@ -2006,18 +2008,18 @@ fn added(
             Ok(String::new())
         };
     }
-    let diff = git_in(
-        worktree,
-        &[
-            std::ffi::OsStr::new("diff"),
-            std::ffi::OsStr::new("-U0"),
-            std::ffi::OsStr::new("HEAD"),
-            std::ffi::OsStr::new("--"),
-            std::ffi::OsStr::new(path),
-        ],
-    );
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(["--literal-pathspecs", "diff", "-U0", "HEAD", "--"])
+        .arg(path)
+        .output()
+        .map_err(|_| ())?;
+    if !output.status.success() {
+        return Err(());
+    }
     // The path was validated as UTF-8 before the call, so the diff body is text.
-    Ok(utf8_text(&diff)
+    Ok(utf8_text(&output.stdout)
         .lines()
         .filter(|line| line.starts_with('+') && !line.starts_with("+++"))
         .map(|line| line[1..].to_string())
@@ -3263,6 +3265,102 @@ mod tests {
             wildcard.violation("A ", path),
             Some("new or changed dependency: dependencies.evil".to_string())
         );
+    }
+
+    #[test]
+    fn added_lines_for_a_literal_bracketed_test_path() {
+        let repo = ManifestSandbox::new("added-bracket");
+        let path = "src/routes/[id]/+page.test.ts";
+        repo.write(path, "test('route', () => {});\n");
+        repo.write("src/routes/i/+page.test.ts", "test('sibling', () => {});\n");
+        repo.git(&["--literal-pathspecs", "add", "--", path]);
+        repo.git(&[
+            "--literal-pathspecs",
+            "add",
+            "--",
+            "src/routes/i/+page.test.ts",
+        ]);
+        repo.git(&["commit", "-qm", "base"]);
+        repo.write(
+            path,
+            "test('route', () => {});\ntest.skip('route', () => {});\n",
+        );
+        repo.write(
+            "src/routes/i/+page.test.ts",
+            "test('sibling', () => {});\ntest.skip('sibling', () => {});\n",
+        );
+        assert_eq!(
+            repo.status(),
+            format!(" M {path}\n M src/routes/i/+page.test.ts")
+        );
+        let regular = |path: &Path| {
+            fs::symlink_metadata(path)
+                .ok()
+                .map(|meta| meta.file_type().is_file())
+        };
+        let text = added(" M", path, &repo.dir, &regular).expect("added lines");
+        assert_eq!(text, "test.skip('route', () => {});");
+        assert!(has_skip_marker(&text), "{text}");
+    }
+
+    #[test]
+    fn added_lines_for_a_literal_wildcard_test_path_do_not_bleed_from_a_sibling() {
+        let repo = ManifestSandbox::new("added-wildcard");
+        let path = "tests/a*b.test.ts";
+        let sibling = "tests/axb.test.ts";
+        repo.write(path, "test('wild', () => {});\n");
+        repo.write(sibling, "test('sibling', () => {});\n");
+        repo.git(&["--literal-pathspecs", "add", "--", path]);
+        repo.git(&["--literal-pathspecs", "add", "--", sibling]);
+        repo.git(&["commit", "-qm", "base"]);
+        repo.write(path, "test('wild', () => { expect(1).toBe(1); });\n");
+        repo.write(sibling, "test.skip('sibling', () => {});\n");
+        let regular = |path: &Path| {
+            fs::symlink_metadata(path)
+                .ok()
+                .map(|meta| meta.file_type().is_file())
+        };
+        let text = added(" M", path, &repo.dir, &regular).expect("added lines");
+        assert_eq!(text, "test('wild', () => { expect(1).toBe(1); });");
+        assert!(!has_skip_marker(&text), "{text}");
+        repo.write(path, "test.skip('wild', () => {});\n");
+        let text = added(" M", path, &repo.dir, &regular).expect("added lines");
+        assert!(has_skip_marker(&text), "{text}");
+    }
+
+    #[test]
+    fn added_lines_for_a_literal_pathspec_magic_test_path() {
+        let repo = ManifestSandbox::new("added-magic");
+        let path = ":(icase)foo.test.ts";
+        repo.write(path, "test('magic', () => {});\n");
+        repo.write("Foo.test.ts", "test('sibling', () => {});\n");
+        repo.git(&["--literal-pathspecs", "add", "--", path]);
+        repo.git(&["--literal-pathspecs", "add", "--", "Foo.test.ts"]);
+        repo.git(&["commit", "-qm", "base"]);
+        repo.write(
+            path,
+            "test('magic', () => {});\ntest.skip('magic', () => {});\n",
+        );
+        let regular = |path: &Path| {
+            fs::symlink_metadata(path)
+                .ok()
+                .map(|meta| meta.file_type().is_file())
+        };
+        let text = added(" M", path, &repo.dir, &regular).expect("added lines");
+        assert_eq!(text, "test.skip('magic', () => {});");
+        assert!(has_skip_marker(&text), "{text}");
+    }
+
+    #[test]
+    fn added_lines_fail_closed_when_git_diff_fails() {
+        let repo = ManifestSandbox::new("added-unborn");
+        repo.write("src/a.test.ts", "test('a', () => {});\n");
+        let regular = |path: &Path| {
+            fs::symlink_metadata(path)
+                .ok()
+                .map(|meta| meta.file_type().is_file())
+        };
+        assert_eq!(added(" M", "src/a.test.ts", &repo.dir, &regular), Err(()));
     }
 
     fn pgid_of(pid: &str) -> String {
