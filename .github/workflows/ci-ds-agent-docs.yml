@@ -25,7 +25,7 @@ env:
 
 jobs:
   test:
-    name: Test (fmt, clippy, cargo, python)
+    name: Test (fmt, clippy, cargo)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -54,9 +54,6 @@ jobs:
 
       - name: cargo test
         run: cargo test --manifest-path "$MANIFEST_PATH" --locked
-
-      - name: Python helper tests
-        run: python3 -m unittest discover -s skills/ds-agent-docs/tests -t skills/ds-agent-docs
 
   build:
     name: Build ${{ matrix.target }}

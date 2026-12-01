@@ -1,8 +1,7 @@
 //! Integration tests for `ds-agent-docs audit`.
 //!
-//! Ports every scenario from `skills/ds-agent-docs/tests/test_check_instructions.py`
-//! and adds a differential test that compares the Rust payload with the Python
-//! reference helper on the same tree.
+//! Ports every scenario from the retired Python checker tests and keeps the
+//! rich-fixture coverage on the pure-Rust binary.
 
 #![cfg(unix)]
 
@@ -1449,81 +1448,6 @@ fn build_rich_fixture(fixture: &Fixture) {
     symlink(&external, fixture.repo.join("linked")).expect("symlink");
 }
 
-fn mask_timestamps(value: &Value) -> Value {
-    let mut value = value.clone();
-    if let Some(commands) = value
-        .get_mut("delivery")
-        .and_then(|delivery| delivery.get_mut("commands"))
-        .and_then(Value::as_array_mut)
-    {
-        for command in commands.iter_mut() {
-            if let Some(text) = command.as_str() {
-                *command = Value::String(mask_stamp(text));
-            }
-        }
-    }
-    value
-}
-
-fn mask_stamp(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if looks_like_stamp(bytes, index) {
-            out.push_str("<STAMP>");
-            index += 16;
-            continue;
-        }
-        let character = text[index..].chars().next().expect("char boundary");
-        out.push(character);
-        index += character.len_utf8();
-    }
-    out
-}
-
-fn looks_like_stamp(bytes: &[u8], start: usize) -> bool {
-    let end = start + 16;
-    if end > bytes.len() {
-        return false;
-    }
-    let stamp = &bytes[start..end];
-    stamp[..8].iter().all(u8::is_ascii_digit)
-        && stamp[8] == b'T'
-        && stamp[9..15].iter().all(u8::is_ascii_digit)
-        && stamp[15] == b'Z'
-}
-
-/// Path to the Python reference helper.
-fn python_script() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../skills/ds-agent-docs/scripts/check_instructions.py")
-}
-
-/// Run the Python reference audit, or `None` when it cannot run here.
-fn run_python(repo: &Path, extra: &[&str]) -> Option<(i32, Value)> {
-    let script = python_script();
-    if !script.is_file() {
-        eprintln!("skipping parity: {} is missing", script.display());
-        return None;
-    }
-    let output = Command::new("python3")
-        .arg(&script)
-        .arg("audit")
-        .arg("--repo")
-        .arg(repo)
-        .arg("--json")
-        .args(extra)
-        .current_dir(repo)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .ok()?;
-    let code = output.status.code().unwrap_or(-1);
-    let value = serde_json::from_slice(&output.stdout).ok()?;
-    Some((code, value))
-}
-
 /// Run the Rust audit with the same clean git environment.
 fn run_rust(repo: &Path, extra: &[&str]) -> (i32, Value) {
     let output = Command::new(BIN)
@@ -1542,30 +1466,76 @@ fn run_rust(repo: &Path, extra: &[&str]) -> (i32, Value) {
     (code, value)
 }
 
-fn assert_parity(repo: &Path, extra: &[&str]) {
-    let Some((python_code, python)) = run_python(repo, extra) else {
-        return;
-    };
-    let (rust_code, rust) = run_rust(repo, extra);
-    assert_eq!(python_code, rust_code, "exit codes differ");
-    assert_eq!(
-        mask_timestamps(&python),
-        mask_timestamps(&rust),
-        "payloads differ for {repo:?} {extra:?}"
+#[test]
+fn rich_fixture_audits_without_python() {
+    let fixture = Fixture::new();
+    build_rich_fixture(&fixture);
+
+    let (code, rich) = run_rust(&fixture.repo, &[]);
+    assert_eq!(code, 0, "{rich}");
+    assert_eq!(rich["status"], "ok");
+    assert_eq!(rich["scope"], Value::Null);
+    assert_eq!(rich["delivery"]["action"], "patch_only");
+    assert_eq!(rich["delivery"]["reason"], "dirty memory file");
+    assert_eq!(rich["delivery"]["dirty"], true);
+
+    let paths: Vec<String> = rich["inventory"]
+        .as_array()
+        .expect("inventory array")
+        .iter()
+        .map(|item| item["path"].as_str().expect("item path").to_string())
+        .collect();
+    for expected in [
+        "AGENTS.md",
+        "GEMINI.md",
+        ".claude/rules/scoped.md",
+        ".cursor/rules/ui.mdc",
+        ".codex/skills/codex-helper/SKILL.md",
+    ] {
+        assert!(
+            paths.iter().any(|path| path == expected),
+            "{expected} missing from {paths:?}"
+        );
+    }
+
+    let stale = stale_refs(&rich);
+    for expected in [
+        "missing.md",
+        "./missing/file.py",
+        "npm run nope",
+        "make nope",
+        "python3 scripts/missing.py",
+    ] {
+        assert!(
+            stale.iter().any(|reference| reference == expected),
+            "{expected} missing from {stale:?}"
+        );
+    }
+    assert!(
+        all_refs(&rich).contains(&"https://example.dev/path".to_string()),
+        "external URL must still be inventoried"
+    );
+
+    let (code, scoped) = run_rust(&fixture.repo, &["--scope", ".claude/rules"]);
+    assert_eq!(code, 0, "{scoped}");
+    assert_eq!(scoped["status"], "ok");
+    assert_eq!(scoped["scope"], ".claude/rules");
+
+    let (code, tight) = run_rust(&fixture.repo, &["--budget-tokens", "10"]);
+    assert_eq!(code, 0, "{tight}");
+    assert_eq!(tight["status"], "ok");
+    assert_eq!(tight["context_load"]["over_budget"], true);
+    assert!(
+        !tight["context_load"]["oversized"]
+            .as_array()
+            .expect("oversized array")
+            .is_empty(),
+        "a 10-token budget must report oversized files"
     );
 }
 
 #[test]
-fn parity_with_the_python_reference_on_a_rich_fixture() {
-    let fixture = Fixture::new();
-    build_rich_fixture(&fixture);
-    assert_parity(&fixture.repo, &[]);
-    assert_parity(&fixture.repo, &["--scope", ".claude/rules"]);
-    assert_parity(&fixture.repo, &["--budget-tokens", "10"]);
-}
-
-#[test]
-fn parity_on_a_plain_directory_and_invalid_inputs() {
+fn plain_directory_and_invalid_inputs_audit_without_python() {
     let fixture = Fixture::new();
     let plain = fixture.tmp.path().join("plain");
     fs::create_dir_all(&plain).expect("plain dir");
@@ -1575,42 +1545,27 @@ fn parity_on_a_plain_directory_and_invalid_inputs() {
         &format!("{DEFAULT_AGENTS}\n- [gone](./gone/missing.md)\n"),
     );
     fixture.write_at(&plain, "CLAUDE.md", "@AGENTS.md\n");
-    assert_parity(&plain, &[]);
-    assert_parity(&fixture.repo, &["--scope", "does/not/exist"]);
-    assert_parity(&fixture.repo, &["--budget-tokens", "0"]);
-}
 
-#[test]
-fn parity_with_the_python_reference_on_this_repository() {
-    // The worktree can be mutated by sibling agents between the two runs, so a
-    // transient disagreement is retried before it counts as a real difference.
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .expect("repository root")
-        .to_path_buf();
-    if !python_script().is_file() {
-        eprintln!("skipping parity: {} is missing", python_script().display());
-        return;
-    }
-    let extra = ["--skills-dir", "skills"];
-    let mut last: Option<(Value, Value)> = None;
-    for _attempt in 0..3 {
-        let Some((python_code, python)) = run_python(&repo_root, &extra) else {
-            return;
-        };
-        let (rust_code, rust) = run_rust(&repo_root, &extra);
-        assert_eq!(python_code, rust_code, "exit codes differ");
-        let (python, rust) = (mask_timestamps(&python), mask_timestamps(&rust));
-        if python == rust {
-            return;
-        }
-        last = Some((python, rust));
-    }
-    let (python, rust) = last.expect("attempted parity");
-    panic!(
-        "payloads differ\npython: {}\nrust:   {}",
-        serde_json::to_string(&python).expect("python json"),
-        serde_json::to_string(&rust).expect("rust json")
+    let (code, data) = run_rust(&plain, &[]);
+    assert_eq!(code, 0, "{data}");
+    assert_eq!(data["status"], "ok");
+    assert_eq!(data["repo"]["kind"], "dir");
+    assert_eq!(data["delivery"]["action"], "in_place");
+    assert!(
+        stale_refs(&data).contains(&"./gone/missing.md".to_string()),
+        "{data}"
     );
+
+    for (extra, error) in [
+        (&["--scope", "does/not/exist"][..], "scope does not exist"),
+        (
+            &["--budget-tokens", "0"][..],
+            "budget tokens must be a positive integer",
+        ),
+    ] {
+        let (code, invalid) = run_rust(&fixture.repo, extra);
+        assert_eq!(code, 2, "{invalid}");
+        assert_eq!(invalid["status"], "invalid");
+        assert_eq!(invalid["error"], error);
+    }
 }

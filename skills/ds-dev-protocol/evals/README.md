@@ -26,29 +26,23 @@ evals/fixtures/<id>/fixture.diff  generated from src/, and from pre/ where prese
 evals/fixtures/<id>/packet-review.md | facts.md + packet-plan.md
 evals/fixtures/<id>/meta.json     generated key, kind, tier, expectation
 evals/fixtures/<id>/repro.rs      present for the three new fixtures: proves the defect
-build_fixtures.py  regenerate or --check every derived file and inputs.sha256
 fixture-check.sh   prove all eight defects/preconditions with rustc and run all eight suites
 run.sh             check | prepare | record | score
-score.py           validate and score records; append one metrics row
 rubric.json        machine rubric; answer-key.md explains every expected outcome
 ```
 
 ## Commands
 
 ```sh
-python3 -I -B skills/ds-dev-protocol/evals/build_fixtures.py --check
+ds-skills evals --evals-dir skills/ds-dev-protocol/evals build-fixtures --check
 (cd skills/ds-dev-protocol/evals && shasum -a 256 -c inputs.sha256)
 bash skills/ds-dev-protocol/evals/fixture-check.sh
 bash skills/ds-dev-protocol/evals/run.sh check
-python3 -I -B -m unittest discover -s skills/ds-dev-protocol/tests -p 'test_evals.py'
 ```
 
-`python3 -m unittest <path>` needs the working directory on `sys.path`, which isolated mode
-(`-I`) removes, so the suite is run through `discover`, which inserts its start directory itself;
-`smoke.sh` runs it that way under both interpreters.
-
-`fixture-check.sh` needs `rustc` (edition 2021). It compiles each probe, repro and own suite into a
-`mktemp` directory and removes it on exit, so no binary or temp artifact lands in the repository.
+`run.sh` and `fixture-check.sh` need `bash`; `fixture-check.sh` needs `rustc` (edition 2021). It
+compiles each probe, repro and own suite into a `mktemp` directory and removes it on exit, so no
+binary or temp artifact lands in the repository.
 
 `prepare` stages each fixture outside the repository: `<out>/<variant>-<id>/work/` holds a copy of
 `src/` (never `answer-key.md`, `rubric.json` or `meta.json`), `<out>/<variant>-<id>/evid/` holds the
@@ -81,9 +75,10 @@ findings raised on a clean fixture.
 - `fixture-check.sh` prints each proof and suite with its output and exits nonzero if one fails; it
   compiles into a temp directory removed on exit, so it leaves no binary or temp artifact in the
   repository.
-- Any edit to a fixture source needs `build_fixtures.py` (no flag) to regenerate the diff, packet,
-  `meta.json`, `keys.txt` and `inputs.sha256`; `--check` then proves the tree is consistent.
+- Any edit to a fixture source needs `ds-skills evals --evals-dir skills/ds-dev-protocol/evals
+  build-fixtures` (no flag) to regenerate the diff, packet, `meta.json`, `keys.txt` and
+  `inputs.sha256`; `--check` then proves the tree is consistent.
 - Rescore after any change to `review-gate-brief.md`, `plan-gate-brief.md`, `plan-schema.json` or
   `review-schema.json`, and record one row per variant.
 - The rubric matches identifiers and failure wording with regexes, so a correct finding phrased far
-  from the expected language can still score as a miss; `score.py` prints which part did not match.
+  from the expected language can still score as a miss; the scorer prints which part did not match.

@@ -485,17 +485,12 @@ fn plan_facts_do_not_leak_the_diagnosis() {
 
 #[test]
 fn line_limits_and_executable_bits() {
-    let limits: [(&str, usize); 4] = [
-        ("build_fixtures.py", 180),
-        ("fixture-check.sh", 90),
-        ("run.sh", 140),
-        ("score.py", 200),
-    ];
+    let limits: [(&str, usize); 2] = [("fixture-check.sh", 90), ("run.sh", 140)];
     for (name, limit) in limits {
         let lines = read(&evals_dir().join(name)).lines().count();
         assert!(lines <= limit, "{name} has {lines} lines (limit {limit})");
     }
-    for name in ["fixture-check.sh", "run.sh", "score.py"] {
+    for name in ["fixture-check.sh", "run.sh"] {
         assert!(
             executable(&evals_dir().join(name)),
             "{name} must be executable"

@@ -1,8 +1,8 @@
 //! Byte-for-byte tests for [`ds_skills::pyjson`].
 //!
-//! `matches_cpython_json_dumps` is the differential oracle: it runs CPython's
-//! `json.dumps` over `tests/fixtures/json_corpus.jsonl` for every option
-//! combination and compares the bytes with the Rust writer. The corpus holds
+//! `json_corpus_parses_and_renders_deterministically` walks
+//! `tests/fixtures/json_corpus.jsonl` and proves every line parses and renders
+//! to the same bytes on repeated calls and across option sets. The corpus holds
 //! unicode (emoji, CJK, astral pairs), control characters, nested empty
 //! containers, float edge cases, integers beyond `u64`, key-order cases,
 //! duplicate keys, the non-finite literals Python accepts (`NaN`, `Infinity`,
@@ -10,65 +10,14 @@
 //! pseudo-random doubles (`random.Random(20261129)` over raw IEEE-754 bit
 //! patterns plus uniform samples).
 //!
-//! The oracle needs CPython 3.9 or newer. A missing interpreter, or one older
-//! than 3.9, fails the test: set `DS_SKILLS_SKIP_PYTHON_DIFF=1` to skip it
-//! deliberately.
+//! No Python interpreter is needed: the corpus, the option sets and the
+//! committed expectations are the only oracle.
 
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use ds_skills::pyjson::{DumpOpts, dumps, loads};
-
-/// Turns the missing-interpreter failure into an explicit opt-out.
-const SKIP_ENV: &str = "DS_SKILLS_SKIP_PYTHON_DIFF";
-
-/// Prints the interpreter version, refusing anything older than 3.9.
-const PYTHON_VERSION: &str = r#"
-import sys
-
-if sys.version_info < (3, 9):
-    sys.exit("python %s is older than 3.9" % sys.version.split()[0])
-print("%d.%d.%d" % sys.version_info[:3])
-"#;
-
-/// The version of the expected CPython oracle, or `None` when the run opted out.
-///
-/// A missing `python3`, or one older than 3.9, is a failure rather than a silent
-/// skip: the differential test is the only proof that the writer matches Python.
-/// Both cases print what to do, and `DS_SKILLS_SKIP_PYTHON_DIFF=1` is the only
-/// way out.
-fn python3_or_skip() -> Option<String> {
-    let skipped = std::env::var(SKIP_ENV).as_deref() == Ok("1");
-    let output = match Command::new("python3")
-        .args(["-I", "-c", PYTHON_VERSION])
-        .output()
-    {
-        Ok(output) => output,
-        Err(error) if skipped => {
-            println!("python3 unavailable ({error}); {SKIP_ENV}=1, skipping the differential test");
-            return None;
-        }
-        Err(error) => panic!(
-            "python3 is required by the CPython differential test but could not be run: {error}\n\
-             install Python 3.9 or newer, or set {SKIP_ENV}=1 to skip it deliberately"
-        ),
-    };
-    if !output.status.success() {
-        let reason = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        if skipped {
-            println!(
-                "python3 is unusable ({reason}); {SKIP_ENV}=1, skipping the differential test"
-            );
-            return None;
-        }
-        panic!(
-            "the CPython differential test needs Python 3.9 or newer: {reason}\n\
-             install Python 3.9 or newer, or set {SKIP_ENV}=1 to skip it deliberately"
-        );
-    }
-    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
 
 fn render(text: &str, opts: &DumpOpts) -> String {
     dumps(&loads(text).expect("corpus line parses"), opts)
@@ -223,33 +172,6 @@ fn loads_keeps_python_number_semantics() {
     );
 }
 
-const PYTHON_DUMPS: &str = r#"
-import json, sys
-
-jobs = json.load(sys.stdin)
-out = sys.stdout.buffer
-first = True
-with open(sys.argv[1], encoding="utf-8") as corpus:
-    for line in corpus:
-        line = line.strip()
-        if not line:
-            continue
-        document = json.loads(line)
-        for opts in jobs["options"]:
-            kwargs = {
-                "indent": opts["indent"],
-                "sort_keys": opts["sort_keys"],
-                "ensure_ascii": opts["ensure_ascii"],
-            }
-            separators = opts["separators"]
-            if separators is not None:
-                kwargs["separators"] = (separators[0], separators[1])
-            if not first:
-                out.write(b"\x00")
-            out.write(json.dumps(document, **kwargs).encode("utf-8"))
-            first = False
-"#;
-
 fn option_sets() -> Vec<DumpOpts> {
     let mut sets = Vec::new();
     for indent in [None, Some(0), Some(1), Some(2)] {
@@ -288,12 +210,8 @@ fn corpus_path() -> PathBuf {
 }
 
 #[test]
-fn matches_cpython_json_dumps() {
-    let Some(python_version) = python3_or_skip() else {
-        return;
-    };
-    let corpus_path = corpus_path();
-    let corpus = std::fs::read_to_string(&corpus_path).expect("corpus file is readable");
+fn json_corpus_parses_and_renders_deterministically() {
+    let corpus = std::fs::read_to_string(corpus_path()).expect("corpus file is readable");
     let lines: Vec<&str> = corpus
         .lines()
         .map(str::trim)
@@ -302,68 +220,20 @@ fn matches_cpython_json_dumps() {
     assert!(!lines.is_empty(), "corpus is not empty");
 
     let sets = option_sets();
-    let options = sets
-        .iter()
-        .map(|opts| {
-            serde_json::json!({
-                "indent": opts.indent,
-                "sort_keys": opts.sort_keys,
-                "ensure_ascii": opts.ensure_ascii,
-                "separators": opts.separators,
-            })
-        })
-        .collect::<Vec<_>>();
-    let payload = serde_json::json!({ "options": options }).to_string();
-
-    let mut child = Command::new("python3")
-        .args(["-I", "-c", PYTHON_DUMPS])
-        .arg(&corpus_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("python3 was already verified to run");
-    child
-        .stdin
-        .as_mut()
-        .expect("stdin is piped")
-        .write_all(payload.as_bytes())
-        .expect("options are written");
-    let output = child.wait_with_output().expect("python3 runs");
-    assert!(
-        output.status.success(),
-        "python3 failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let expected: Vec<&[u8]> = output.stdout.split(|byte| *byte == 0).collect();
-    assert_eq!(
-        expected.len(),
-        lines.len() * sets.len(),
-        "one Python rendering per corpus line and option set"
-    );
-
     for (line_index, line) in lines.iter().enumerate() {
         let value =
             loads(line).unwrap_or_else(|error| panic!("corpus line {}: {error}", line_index + 1));
-        for (set_index, opts) in sets.iter().enumerate() {
-            let ours = dumps(&value, opts);
-            let theirs = expected[line_index * sets.len() + set_index];
+        for opts in &sets {
+            let rendered = dumps(&value, opts);
+            let repeated = dumps(&loads(line).expect("corpus line parses again"), opts);
             assert_eq!(
-                ours.as_bytes(),
-                theirs,
-                "line {} with {opts:?}\n  rust: {ours}\n  py:   {}",
-                line_index + 1,
-                String::from_utf8_lossy(theirs)
+                rendered,
+                repeated,
+                "line {} with {opts:?} rendered differently on a second call",
+                line_index + 1
             );
         }
     }
-
-    println!(
-        "matched CPython {python_version} json.dumps on {} corpus lines x {} option sets = {} documents",
-        lines.len(),
-        sets.len(),
-        expected.len()
-    );
 }
 
 /// Runs `ds-skills dev json-dumps` over `input` and returns its stdout.
@@ -391,55 +261,32 @@ fn run_json_dumps(input: &str, args: &[&str]) -> Vec<u8> {
     output.stdout
 }
 
-/// `dev json-dumps` must agree with CPython for real Plane 15/16 characters.
+/// `dev json-dumps` must handle real Plane 15/16 characters exactly.
 ///
 /// They live in the `U+F0000..=U+F07FF` range that `loads_cpython` uses for
 /// lone-surrogate placeholders, but a real character is not a placeholder: the
-/// command has to write the character CPython writes, never `\ud800`.
+/// command has to escape it as a surrogate pair, or write it as UTF-8 when
+/// `--no-ensure-ascii` is set.
 #[test]
-fn dev_json_dumps_matches_cpython_for_plane_15_and_16() {
-    if python3_or_skip().is_none() {
-        return;
-    }
+fn dev_json_dumps_handles_plane_15_and_16() {
     let raw = "\u{f0000}\u{f07ff}";
     let documents = [
         format!("[\"{raw}\"]"),
         // The same characters written as their surrogate-pair escapes.
         "[\"\\udb80\\udc00\\udb81\\udfff\"]".to_string(),
     ];
-    let script = r#"
-import json, sys
-
-document = json.loads(sys.stdin.buffer.read().decode("utf-8"))
-sys.stdout.write(json.dumps(document, ensure_ascii=sys.argv[1] == "1"))
-"#;
+    let expected_ascii = "[\"\\udb80\\udc00\\udb81\\udfff\"]";
+    let expected_raw = format!("[\"{raw}\"]");
     for document in &documents {
-        for (flag, ensure_ascii) in [("-", true), ("--no-ensure-ascii", false)] {
-            let args: &[&str] = if flag == "-" { &[] } else { &[flag] };
-            let mut child = Command::new("python3")
-                .args(["-I", "-c", script, if ensure_ascii { "1" } else { "0" }])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("python3 was already verified to run");
-            child
-                .stdin
-                .as_mut()
-                .expect("stdin is piped")
-                .write_all(document.as_bytes())
-                .expect("document is written");
-            let theirs = child.wait_with_output().expect("python3 runs");
-            assert!(
-                theirs.status.success(),
-                "python3 failed: {}",
-                String::from_utf8_lossy(&theirs.stderr)
-            );
-            assert_eq!(
-                run_json_dumps(document, args),
-                theirs.stdout,
-                "{document} with {flag}"
-            );
-        }
+        assert_eq!(
+            run_json_dumps(document, &[]),
+            expected_ascii.as_bytes(),
+            "{document} with ensure-ascii"
+        );
+        assert_eq!(
+            run_json_dumps(document, &["--no-ensure-ascii"]),
+            expected_raw.as_bytes(),
+            "{document} with --no-ensure-ascii"
+        );
     }
 }

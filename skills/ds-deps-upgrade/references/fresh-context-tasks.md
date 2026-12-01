@@ -23,7 +23,7 @@ override effort, probe providers or invoke an external model CLI.
 - **Never self-review in the authoring context** to satisfy a required independent review.
 - **Unavailable fresh context:** If the current harness has no fresh-context mechanism, or if the
   fresh-context task fails to return a valid result block, mark the task `unavailable` with the
-  reason (`review unavailable` / `planning unavailable` / `review_task.py unavailable`). Never
+  reason (`review unavailable` / `planning unavailable`). Never
   fabricate a receipt or merge/deliver past an unavailable required review.
 - **Parallel tasks:** Distinct `(kind, subject)` read-only review tasks on the same frozen candidate,
   and distinct `--kind architecture` tasks, may run concurrently. Keep the candidate tree frozen
@@ -76,8 +76,7 @@ override effort, probe providers or invoke an external model CLI.
 
 `ds-skills review-task` (crates/ds-skills/src/review_task.rs) gives skills without a depup run
 journal the same fresh-context prepare/record/unavailable workflow, candidate binding, reuse and
-required-review gate; `scripts/review_task.py` is the stdlib reference and fallback with the same
-commands, run layout and gate. Each sibling skill ships `<skill>/task-profile.json` (role, binding
+required-review gate. Each sibling skill ships `<skill>/task-profile.json` (role, binding
 rules, `plan_kinds`, `review_kinds` with focus text; `evidence: git-inventory` adds helper-collected
 Git facts; `rendered_evidence: required` needs `--rendered-evidence` or `--no-rendered-evidence`).
 Profiles declare no model, harness or effort overrides.

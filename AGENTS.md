@@ -6,19 +6,16 @@ kept in sync with `main` automatically (see [Automatic sync](#automatic-sync)).
 
 `crates/ds-agent-docs/` holds the Rust CLI that performs the `ds-agent-docs` audit and session
 collection (`audit`, `collect`). It lives outside `skills/` so `agent-skills-sync` stays text-only and
-under its 5 MB limit; the Python helpers remain the fallback implementation.
+under its 5 MB limit.
 
 ## Commands
 
 ```sh
-python3 -m unittest discover -s skills/ds-deps-upgrade/tests -t skills/ds-deps-upgrade  # ds-deps-upgrade + review_task tests (in-process Python)
-DS_IMPL=rust DS_SKILLS_BIN=crates/ds-skills/target/debug/ds-skills python3 -m unittest discover -s skills/ds-deps-upgrade/tests -t skills/ds-deps-upgrade  # same suite through ds-skills depup and review-task
-python3 -m unittest discover -s skills/ds-agent-docs/tests -t skills/ds-agent-docs  # collector + checker tests
 cargo test --manifest-path crates/ds-agent-docs/Cargo.toml  # Rust CLI tests
 cargo clippy --manifest-path crates/ds-agent-docs/Cargo.toml --all-targets -- -D warnings  # Rust lint gate
 cargo fmt --manifest-path crates/ds-agent-docs/Cargo.toml --check  # Rust formatting gate
 cargo install --path crates/ds-agent-docs  # install the ds-agent-docs CLI from this checkout
-cargo test --manifest-path crates/ds-skills/Cargo.toml  # ds-skills CLI tests (incl. the Python JSON differential)
+cargo test --manifest-path crates/ds-skills/Cargo.toml --locked  # ds-skills CLI tests (pure Rust)
 cargo clippy --manifest-path crates/ds-skills/Cargo.toml --all-targets -- -D warnings  # ds-skills lint gate
 cargo fmt --manifest-path crates/ds-skills/Cargo.toml --check  # ds-skills formatting gate
 cargo install --locked --path crates/ds-skills  # install the ds-skills CLI from this checkout
@@ -31,12 +28,9 @@ rsync -a --exclude '__pycache__/' --exclude 'graft/.cache/' skills/<name>/ ~/.ag
 ~/.agents/bin/agent-skills-sync --dry-run  # sync: show what the next run would do, change nothing
 ```
 
-`skills/ds-agent-docs/scripts/check_instructions.py` runs a read-only cross-agent instruction and
-documentation audit (`audit --repo R [--scope P]`); it never modifies a repository.
-`scripts/collect_sessions.py` collects and redacts session evidence. Both helpers are stdlib-only Python
-3.9+, and their tests live under `skills/ds-agent-docs/tests/`. The Rust CLI in `crates/ds-agent-docs/`
-provides the same `audit` and `collect` commands and is what `SKILL.md` invokes; the Python helpers stay
-as the fallback when the binary is not installed.
+The Rust CLI in `crates/ds-agent-docs/` runs a read-only cross-agent instruction and documentation
+audit (`audit --repo R [--scope P]`) and collects and redacts session evidence (`collect`); it is what
+`skills/ds-agent-docs/SKILL.md` invokes.
 
 Run the drift check from an up-to-date `main` before starting a change to a skill: it must print
 nothing (any difference is local drift; bring it into the repository first). After the change is
@@ -81,21 +75,18 @@ up as `Only in ~/.agents/skills/<name>` and are expected; any other difference i
 
 ```text
 skills/ds-consolidate/    SKILL.md, task-profile.json (plan/review prompt profiles)
-skills/ds-deps-upgrade/           SKILL.md, README.md, scripts/, references/, tests/
+skills/ds-deps-upgrade/           SKILL.md, README.md, references/ (ecosystems.md, fresh-context-tasks.md)
 skills/ds-dev-protocol/       SKILL.md, routing.json, reference.md, review-gate-brief.md, plan-gate-brief.md,
                           implementer-brief.md, plan-schema.json, review-schema.json, opencode/,
                           scripts/ (gate.sh, implement.sh, ds-skills.sh, build-packet.sh,
-                          premerge-and-merge.sh; gate_lib.py, implement_lib.py, premerge_lib.py and
-                          routing_lib.py are the reference ports, removed later),
-                          evals/ (fixtures/, build_fixtures.py, fixture-check.sh, run.sh, score.py,
+                          premerge-and-merge.sh),
+                          evals/ (fixtures/, fixture-check.sh, run.sh,
                           rubric.json, answer-key.md, keys.txt, inputs.sha256, README.md),
                           tests/ (smoke.sh, gate-smoke.sh, implement-smoke.sh, premerge-smoke.sh,
-                          ui-routing-smoke.sh, ds-skills-env.sh, test_evals.py)
+                          ui-routing-smoke.sh, ds-skills-env.sh)
 skills/ds-responsive/     SKILL.md, references/ (platforms.md)
 skills/ds-handoff/         SKILL.md
-skills/ds-agent-docs/           SKILL.md, references/ (audit-rubric.md, agent-surfaces.md),
-                          scripts/ (collect_sessions.py, check_instructions.py),
-                          tests/ (collector, checker)
+skills/ds-agent-docs/           SKILL.md, references/ (audit-rubric.md, agent-surfaces.md)
 skills/ds-ui-overhaul/             SKILL.md, task-profile.json, references/ (platforms.md, parallel-work.md)
 skills/ds-media-cleanup/           SKILL.md, references/ (naming-and-jargon.md)
 skills/ds-storage-audit/           SKILL.md, references/ (os-locations.md, safety-classification.md)
@@ -103,8 +94,8 @@ crates/ds-agent-docs/             Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs,
                           git.rs, redact.rs, repo.rs)
 crates/ds-skills/                Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, pyjson.rs, pytext.rs,
                           routing.rs, task_protocol.rs, review_task.rs, depup.rs, depup/, gate.rs,
-                          implement.rs, premerge.rs, evals.rs), tests/ (pyjson_tests.rs, routing_diff.rs,
-                          protocol_diff.rs, task_protocol_tests.rs, review_task_tests.rs, fixtures/,
+                          implement.rs, premerge.rs, evals.rs), tests/ (pyjson_tests.rs, evals_tests.rs,
+                          skill_contracts.rs, task_protocol_tests.rs, review_task_tests.rs, fixtures/,
                           depup_support/, depup_*.rs)
 ```
 
@@ -114,42 +105,38 @@ crates/ds-skills/                Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, 
 
 ## Invariants
 
-- `ds-skills review-task` (`crates/ds-skills/src/review_task.rs`, a 1:1 port of
-  `skills/ds-deps-upgrade/scripts/review_task.py`) is the primary fresh-context plan/review helper for
-  `ds-consolidate` and `ds-ui-overhaul`; `scripts/review_task.py` stays the stdlib-only Python 3.9+
-  reference and fallback with the same commands, run layout and gate. Both resolve sibling skills as
+- `ds-skills review-task` (`crates/ds-skills/src/review_task.rs`) is the primary fresh-context
+  plan/review helper for `ds-consolidate` and `ds-ui-overhaul`; it resolves sibling skills as
   `<parent>/<skill>/task-profile.json`. `ds-consolidate` and `ds-ui-overhaul` depend on that, so the three
   folders (`ds-deps-upgrade`, `ds-consolidate`, `ds-ui-overhaul`) stay siblings and keep their names. No other
   skill loads `task-profile.json`.
 - `SKILL.md` frontmatter keeps `name` (matching the `ds-*` folder name) and `description`;
   `ds-deps-upgrade` also declares `allowed-tools`, `license` and `disable-model-invocation`.
-- Python helpers under `skills/` are stdlib-only and must run on 3.9+. `crates/ds-agent-docs/` and
+- Skills under `skills/` are text-only (Markdown, JSON and POSIX shell). `crates/ds-agent-docs/` and
   `crates/ds-skills/` are the explicit exceptions: each is one Rust crate per directory with its own
   `Cargo.toml`, `Cargo.lock` and dependencies, and they stay outside `skills/` so the text-only skill
   sync never carries build output.
 - `skills/ds-dev-protocol/routing.json` (`schema_version` 1) is the only place a model route, provider, option
   key, driver kind, cost cap, tier/trigger effort or UI gate chain is defined; live instances come only from
-  T3 Code's `orchestrator_capabilities`. `ds-skills routing` (`crates/ds-skills/src/routing.rs`, a 1:1 port of
-  `scripts/routing_lib.py`) validates it, fails closed, and renders the `model` field of `opencode/opencode.json`
+  T3 Code's `orchestrator_capabilities`. `ds-skills routing` (`crates/ds-skills/src/routing.rs`) validates it,
+  fails closed, and renders the `model` field of `opencode/opencode.json`
   plus the frontmatter `description` and the single `<!-- routing:start -->..<!-- routing:end -->` block of
-  `SKILL.md`. `scripts/ds-skills.sh` resolves the binary for the shell runners; `scripts/routing_lib.py` stays only
-  as the reference implementation until its deletion step. The three runtime helpers are ports too: the runners call
-  `ds-skills gate|implement|premerge` (`crates/ds-skills/src/{gate,implement,premerge}.rs`, ports of `gate_lib.py`,
-  `implement_lib.py` and `premerge_lib.py`), and those `.py` files stay reference-only until the same deletion step.
+  `SKILL.md`. `scripts/ds-skills.sh` resolves the binary for the shell runners. The runtime helpers are
+  Rust too: the runners call `ds-skills gate|implement|premerge`
+  (`crates/ds-skills/src/{gate,implement,premerge}.rs`).
   Never hand-edit those derived regions or hardcode a model, instance or driver kind in a runtime script: change
   `routing.json`, then run `ds-skills routing --skill-dir skills/ds-dev-protocol sync`.
   `.githooks/pre-commit` (0755) enforces the same sync and is enabled with `git config core.hooksPath .githooks`.
-- Scripts keep their executable bit (`scripts/depup.py`, `scripts/review_task.py`,
-  `scripts/collect_sessions.py`, `scripts/check_instructions.py`, `ds-dev-protocol`
-  `scripts/gate.sh`, `scripts/build-packet.sh`, `scripts/premerge-and-merge.sh`, `scripts/implement.sh`, `evals/run.sh`,
-  `evals/fixture-check.sh`, `evals/score.py`, `tests/smoke.sh`, `tests/gate-smoke.sh`,
-  `tests/implement-smoke.sh`, `tests/premerge-smoke.sh` and `tests/ui-routing-smoke.sh`); the `*_lib.py` helpers and
-  the sourced `scripts/ds-skills.sh` resolver stay non-executable, and `tests/ds-skills-env.sh` is sourced too.
+- Scripts keep their executable bit (`ds-dev-protocol` `scripts/gate.sh`, `scripts/build-packet.sh`,
+  `scripts/premerge-and-merge.sh`, `scripts/implement.sh`, `evals/run.sh`, `evals/fixture-check.sh`,
+  `tests/smoke.sh`, `tests/gate-smoke.sh`, `tests/implement-smoke.sh`, `tests/premerge-smoke.sh` and
+  `tests/ui-routing-smoke.sh`); the sourced `scripts/ds-skills.sh` resolver stays non-executable, and
+  `tests/ds-skills-env.sh` is sourced too.
 
 ## Always
 
-- Run the test suite after touching `ds-deps-upgrade` scripts, tests or any `task-profile.json`.
-- Run the collector and checker tests after touching `ds-agent-docs` scripts or tests.
+- Run the `ds-skills` tests after touching any `task-profile.json`; they validate the `ds-consolidate`
+  and `ds-ui-overhaul` profiles.
 - Run `cargo test`, `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` after touching
   `crates/ds-agent-docs`.
 - Run `cargo test`, `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` after touching

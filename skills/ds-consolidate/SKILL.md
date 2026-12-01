@@ -10,10 +10,8 @@ question, never pause for confirmation, and never wait. Decide from the evidence
 repository's own instructions. When the evidence and these rules do not settle a decision, consult
 once (see CONSULT), then keep anything that stays uncertain.
 
-Fresh-context task helper: `ds-skills review-task` (primary; install with `cargo install --path
-crates/ds-skills`). The stdlib reference/fallback is
-`T=~/.agents/skills/ds-deps-upgrade/scripts/review_task.py`; both share the same runs, profiles and
-gate (see FRESH-CONTEXT TASKS).
+Fresh-context task helper: `ds-skills review-task` (install with `cargo install --path
+crates/ds-skills`). It writes the same runs, profiles and gate described in FRESH-CONTEXT TASKS.
 
 ## Scope
 
@@ -266,9 +264,8 @@ If planning, a consult or a required review is unavailable, apply BLOCKER (integ
 
 ## FRESH-CONTEXT TASKS (shared with ds-deps-upgrade; one implementation)
 
-`ds-skills review-task` is primary. The stdlib reference/fallback is
-`T=~/.agents/skills/ds-deps-upgrade/scripts/review_task.py` (`python3 "$T" <command>`); both write the
-same run directories and enforce the same profiles, candidate binding and gate.
+`ds-skills review-task` writes the run directories and enforces the profiles, candidate binding and
+gate.
 - `ds-skills review-task start` (STEP 1) → `run_dir`. Then
   `ds-skills review-task plan <run_dir> --context <handoff>` /
   `ds-skills review-task review <run_dir> --kind <k> ...` prepare self-contained prompts and inputs;

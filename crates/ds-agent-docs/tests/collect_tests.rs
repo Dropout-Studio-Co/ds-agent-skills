@@ -1,8 +1,7 @@
 //! Integration tests for the `collect` subcommand.
 //!
 //! Every test drives the real binary with an isolated HOME, OpenCode data dir
-//! and Claude config dir, mirroring the Python collector's fixtures. A final
-//! group runs the Python collector on the same fixtures and diffs the results.
+//! and Claude config dir, mirroring the retired Python collector's fixtures.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -244,18 +243,6 @@ impl Fixture {
         path
     }
 
-    fn write_document_session(
-        &self,
-        cwd: &Path,
-        name: &str,
-        records: &[Value],
-        mtime: Option<f64>,
-    ) -> PathBuf {
-        let path = self.project_dir(cwd).join(name);
-        write_records(&path, &[Value::Array(records.to_vec())], mtime);
-        path
-    }
-
     fn opencode_db(&self) -> PathBuf {
         self.data.join("opencode").join("opencode.db")
     }
@@ -335,13 +322,6 @@ fn read_evidence(path: &Path) -> Value {
     serde_json::from_str(&raw).expect("parse evidence")
 }
 
-fn comparable_evidence(mut value: Value) -> Value {
-    if let Some(object) = value.as_object_mut() {
-        object.insert("generated_at".to_string(), Value::String(String::new()));
-    }
-    value
-}
-
 fn git(cwd: &Path, args: &[&str]) {
     let output = Command::new("git")
         .args(args)
@@ -366,41 +346,6 @@ fn init_git_repo(root: &Path) {
     fs::write(root.join("README.md"), "fixture\n").expect("readme");
     git(root, &["add", "."]);
     git(root, &["commit", "-qm", "init"]);
-}
-
-fn python_script() -> Option<PathBuf> {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let script = manifest
-        .parent()?
-        .parent()?
-        .join("skills")
-        .join("ds-agent-docs")
-        .join("scripts")
-        .join("collect_sessions.py");
-    if !script.is_file() {
-        return None;
-    }
-    match Command::new("python3").arg("-c").arg("import sys").output() {
-        Ok(output) if output.status.success() => Some(script),
-        _ => None,
-    }
-}
-
-fn run_python(script: &Path, fixture: &Fixture, extra: &[&str]) -> Output {
-    let mut command = Command::new("python3");
-    command
-        .arg(script)
-        .env("HOME", &fixture.home)
-        .env("XDG_DATA_HOME", &fixture.data)
-        .env("CLAUDE_CONFIG_DIR", &fixture.claude)
-        .arg("--repo")
-        .arg(&fixture.root)
-        .arg("--days")
-        .arg("60");
-    for value in extra {
-        command.arg(value);
-    }
-    command.output().expect("python collector runs")
 }
 
 fn digest_labels(output: &Output) -> Vec<String> {
@@ -437,46 +382,6 @@ fn committed_corrections_are_flagged_and_controls_are_not() {
         false_positives.is_empty(),
         "controls must not be flagged: {false_positives:?}"
     );
-}
-
-/// The correction marker is diffed against Python for every fixture string.
-#[test]
-fn correction_marker_matches_python_for_every_fixture() {
-    let Some(script) = python_script() else {
-        eprintln!("python3 or the collector script is missing; skipping parity check");
-        return;
-    };
-    let mut texts: Vec<&str> = CORRECTIONS.to_vec();
-    texts.extend_from_slice(&NON_CORRECTIONS);
-    let payload = serde_json::to_string(&texts).expect("serialize fixtures");
-    let program = "import importlib.util, json, sys\n\
-        spec = importlib.util.spec_from_file_location('c', sys.argv[1])\n\
-        module = importlib.util.module_from_spec(spec)\n\
-        spec.loader.exec_module(module)\n\
-        texts = json.load(sys.stdin)\n\
-        print(json.dumps([module.is_correction(t) for t in texts]))\n";
-    let mut child = Command::new("python3")
-        .arg("-c")
-        .arg(program)
-        .arg(script)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn python");
-    {
-        use std::io::Write as _;
-        child
-            .stdin
-            .as_mut()
-            .expect("python stdin")
-            .write_all(payload.as_bytes())
-            .expect("write fixtures");
-    }
-    let output = child.wait_with_output().expect("python finishes");
-    assert!(output.status.success(), "python failed");
-    let expected: Vec<bool> = serde_json::from_slice(&output.stdout).expect("parse python result");
-    let actual: Vec<bool> = texts.iter().map(|text| is_correction(text)).collect();
-    assert_eq!(actual, expected, "correction marker diverged from Python");
 }
 
 #[test]
@@ -1662,163 +1567,6 @@ fn git_worktrees_are_members_and_siblings_nested_clones_are_not() {
     ] {
         assert!(!text.contains(excluded), "leaked {excluded:?}:\n{text}");
     }
-}
-
-/// Full differential parity: identical fixtures, both collectors, exact diff.
-#[test]
-fn differential_parity_with_the_python_collector() {
-    let Some(script) = python_script() else {
-        eprintln!("python3 or the collector script is missing; skipping parity check");
-        return;
-    };
-    let fixture = Fixture::new();
-    let root = fixture.root.clone();
-    let now = now_secs();
-    fixture.write_session(
-        &root,
-        "week0.jsonl",
-        &[
-            user_record("typed first message", &root),
-            user_record("No, use bun here, not npm.", &root),
-            json!({
-                "cwd": root,
-                "type": "user",
-                "message": {"role": "user", "content": [
-                    {"type": "tool_result", "is_error": true, "content": "boom"},
-                ]},
-            }),
-        ],
-        Some(now - 3600.0),
-    );
-    fixture.write_zstd_session(
-        &root,
-        "week1.jsonl.zst",
-        &[user_record("compressed typed message", &root)],
-        Some(now - 9.0 * 86400.0),
-    );
-    fixture.write_document_session(
-        &root,
-        "document.json",
-        &[user_record("document typed message", &root)],
-        Some(now - 16.0 * 86400.0),
-    );
-    fixture.write_session(
-        &root,
-        "self.jsonl",
-        &[user_record(
-            "<!-- ds-agent-docs:self-session --> marker",
-            &root,
-        )],
-        Some(now - 2.0 * 86400.0),
-    );
-    let extra = fixture.base.join("extra");
-    write_records(
-        &extra.join("nested").join("extra.jsonl"),
-        &[user_record("extra typed message", &root)],
-        Some(now - 3.0 * 86400.0),
-    );
-
-    let connection = make_standard_database(&fixture);
-    insert_session(
-        &connection,
-        "opencode-parent",
-        Some(root.to_str().unwrap()),
-        0.0,
-    );
-    insert_message(
-        &connection,
-        "opencode-parent",
-        1,
-        "user",
-        &opencode_user("opencode typed message with token=SECRET-TOKEN-VALUE"),
-    );
-    insert_message(
-        &connection,
-        "opencode-parent",
-        2,
-        "assistant",
-        &json!({"content": [{"type": "tool", "name": "bash", "state": {
-            "status": "error",
-            "error": {"type": "permission.rejected", "message": "Permission denied"},
-        }}]}),
-    );
-    insert_session(
-        &connection,
-        "opencode-child",
-        Some(root.to_str().unwrap()),
-        0.0,
-    );
-    insert_message(
-        &connection,
-        "opencode-child",
-        1,
-        "user",
-        &opencode_user("child message must not show"),
-    );
-    connection
-        .execute(
-            "UPDATE session_v2 SET parent_id = ? WHERE id = ?",
-            params!["opencode-parent", "opencode-child"],
-        )
-        .expect("mark child");
-    connection
-        .execute(
-            "UPDATE session_v2 SET fork_session_id = ? WHERE id = ?",
-            params!["opencode-parent", "opencode-child"],
-        )
-        .expect("mark fork");
-    drop(connection);
-
-    let python_evidence = fixture.base.join("python-evidence.json");
-    let rust_evidence = fixture.base.join("rust-evidence.json");
-    let extra_arg = extra.to_str().expect("utf-8 extra");
-    let python_output = run_python(
-        &script,
-        &fixture,
-        &[
-            "--extra-dir",
-            extra_arg,
-            "--evidence-out",
-            python_evidence.to_str().expect("utf-8"),
-        ],
-    );
-    let rust_output = fixture.run_collect(&[
-        "--extra-dir",
-        extra_arg,
-        "--evidence-out",
-        rust_evidence.to_str().expect("utf-8"),
-    ]);
-    assert_eq!(
-        exit_code(&python_output),
-        exit_code(&rust_output),
-        "python stderr: {}\nrust stderr: {}",
-        stderr(&python_output),
-        stderr(&rust_output)
-    );
-    assert_eq!(
-        stdout(&python_output),
-        stdout(&rust_output),
-        "digest diverged from Python"
-    );
-    assert_eq!(
-        comparable_evidence(read_evidence(&python_evidence)),
-        comparable_evidence(read_evidence(&rust_evidence)),
-        "evidence JSON diverged from Python"
-    );
-
-    // Format drift with `--strict`: same exit code and same digest.
-    let junk: Vec<String> = (0..21).map(|index| format!("not json {index}")).collect();
-    let refs: Vec<&str> = junk.iter().map(String::as_str).collect();
-    fixture.write_raw_session(&root, "junk.jsonl", &refs, Some(now));
-    let python_strict = run_python(&script, &fixture, &["--strict"]);
-    let rust_strict = fixture.run_collect(&["--strict"]);
-    assert_eq!(exit_code(&python_strict), 3);
-    assert_eq!(exit_code(&rust_strict), 3);
-    assert_eq!(
-        stdout(&python_strict),
-        stdout(&rust_strict),
-        "strict digest diverged from Python"
-    );
 }
 
 /// Guard: the implementation never carries raw credential prefixes.
