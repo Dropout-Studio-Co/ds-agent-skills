@@ -20,7 +20,9 @@ exit: 0 done (conductor reads the diff, then re-runs the bootstrap), 1 failed ro
 EOF
 }
 die() { printf 'implement.sh: %s\n' "$*" >&2; exit 2; }
-SKILL=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P); . "$SKILL/scripts/ds-skills.sh"; py() { ds_skills implement --skill-dir "$SKILL" "$@"; }
+SKILL=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P); . "$SKILL/scripts/ds-skills.sh"
+# py pins the resolved ds-skills binary: a mid-round replacement is refused before it executes.
+py() { if [ -n "${PINSHA:-}" ]; then local sha; sha=$(shasum -a 256 "$PINBIN" 2>/dev/null | awk '{print $1}'); if [ "$sha" != "$PINSHA" ]; then TAINT=1; printf 'implement.sh: ds-skills binary changed during run: %s\n' "$PINBIN" >&2; exit 6; fi; DS_SKILLS_BIN=$PINBIN ds_skills implement --skill-dir "$SKILL" "$@"; else ds_skills implement --skill-dir "$SKILL" "$@"; fi; }
 # main runs only after bash has parsed the whole file, so an edit to this file during a run cannot change what runs.
 main() {
 if [ "${1:-}" = --help ]; then usage; exit 0; fi
@@ -50,8 +52,8 @@ H=$(cd "$HOME" && pwd -P); EVROOT=$H/.local/state/dev-evidence
 inside() { case $1 in "$2"|"$2"/*) return 0 ;; esac; return 1; }
 if inside "$H" "$WT" || inside "$WT" "$EVROOT" || inside "$EVROOT" "$WT"; then die "refusing worktree $WT: it is HOME or its ancestor, or overlaps the evidence root"; fi
 # reap: stop every process whose cwd is in the worktree or under it; fails closed (exit 6).
-RT=""; RM=""; RE=""; TAINT=0; BASE=""
-reap() { REAPED=$(cd / && py reap "$WT" "$$"); }
+RT=""; RM=""; RE=""; TAINT=0; BASE=""; PINBIN=""; PINSHA=""; PGID=""; SENTINEL=""
+reap() { REAPED=$(cd / && py reap "$WT" "$$" ${PGID:+--pgid} ${PGID:+"$PGID"} ${SENTINEL:+--sentinel} ${SENTINEL:+"$SENTINEL"}); }
 tainted() { TAINT=1; local why=${1:-worktree processes survived: $REAPED}; [ -n "${1:-}$REAPED" ] || why="the process reaper could not confirm the worktree is clear (see the reason above)"; if [ -n "$RT" ]; then py row "$EVID" "$step" "${round:-0}" "${ps:-}" "$tier" "$RT" "$RM" "$RE" failed "$why" "${SID:--}" 0 0 0
   else py row "$EVID" "$step" 0 "" "" "" "" "" discarded "$why" "" 0 0 0; fi
   printf 'implement.sh: %s. The worktree %s is tainted: read, run, bootstrap or commit nothing from it; from the main checkout run git worktree remove --force %s, never reuse that path, and continue in a fresh worktree.\n' "$why" "$WT" "$WT" >&2; exit 6; }
@@ -85,22 +87,27 @@ if [ "$counted" -ge 3 ]; then printf 'implement.sh: 3 rounds for step %s on this
 tag=$step-r$round-${ps:0:8}; BASE=$(git rev-parse HEAD)
 # Trusted state stays in this process and EVID; the brief and its result live under .impl/ in the worktree.
 py row "$EVID" "$step" "$round" "$ps" "$tier" "" "" "" start "" "" 0 0 0 || die "cannot append the start row to $EVID/impl.log"
-RUN=$(mktemp -d "${TMPDIR:-/tmp}/implement.XXXXXX"); RUN=$(cd "$RUN" && pwd -P); mkdir -p "$RUN/x"; RM=$DSM
+RUN=$(mktemp -d "${TMPDIR:-/tmp}/implement.XXXXXX"); RUN=$(cd "$RUN" && pwd -P); mkdir -p "$RUN/x"; RM=$DSM; SENTINEL=$RUN/reap-sentinel; : > "$SENTINEL"
+# Pin the resolved ds-skills binary for this round; py() refuses a mid-round replacement before it executes.
+if [ -n "${DS_SKILLS_BIN:-}" ]; then PINBIN=$DS_SKILLS_BIN
+elif PINBIN=$(command -v ds-skills 2>/dev/null); then :
+else PINBIN=${HOME:-/nonexistent}/.cargo/bin/ds-skills; fi
+PINSHA=$(shasum -a 256 "$PINBIN" 2>/dev/null | awk '{print $1}'); [ -n "$PINSHA" ] || die "cannot pin the ds-skills binary: $PINBIN"
 trap 'rm -rf "$RUN"; [ "$TAINT" = 1 ] || rm -rf "$WT/.impl"' EXIT; trap 'trap - INT TERM HUP; reap || tainted; printf "implement.sh: interrupted; run implement.sh --discard next\n" >&2; exit 130' INT TERM HUP
 brief=$EVID/impl-$tag-brief.md; err=$EVID/impl-$tag.err; : > "$err"; py brief "$SKILL/implementer-brief.md" "$pf" "$WT" "$notes" "$brief" || die "cannot build the brief"
 mkimpl() { mkdir "$WT/.impl" && cp "$brief" "$WT/.impl/brief.md"; }; mkimpl
 patch_out() { { git status --porcelain --untracked-files=all; git diff --binary "$BASE"; } > "$EVID/impl-$tag-$1-discarded.patch" 2>/dev/null; }
 # The OpenCode config pinning env is the role-limit and routing pin; the child inherits the caller's XDG and TMPDIR values.
-oc() { env OPENCODE_CONFIG_DIR="$SKILL/opencode" OPENCODE_CONFIG_CONTENT="$OCCFG" OPENCODE_DISABLE_CLAUDE_CODE=1 \
+oc() { exec env OPENCODE_CONFIG_DIR="$SKILL/opencode" OPENCODE_CONFIG_CONTENT="$OCCFG" OPENCODE_DISABLE_CLAUDE_CODE=1 \
     OPENCODE_DISABLE_FREE_MODELS=1 timeout -k 30 "$TMO" "$@"; }
 # ds NAME AGENT MSG [ARGS]: one opencode run in the worktree, exported and classified. Sets KIND (ok|unavailable|timeout), WHY, SID, TIN, TOUT, COST.
 ds() { local name=$1 agent=$2 msg=$3 evf=$EVID/impl-$tag-$1.events rc; shift 3; KIND=unavailable; SID=-; TIN=0; TOUT=0; COST=0
   if ! command -v opencode >/dev/null 2>&1; then WHY="opencode not on PATH"; return; fi
   (cd "$WT" && oc opencode run --standalone --archived --agent "$agent" --model "$PINNED" --format json \
-    --title "$(basename "$EVID")-$step-r$round-$name" "$@" "$msg" < /dev/null > "$evf" 2>> "$err") & wait $!; rc=$?; reap || tainted
+    --title "$(basename "$EVID")-$step-r$round-$name" "$@" "$msg" < /dev/null > "$evf" 2>> "$err") 9<"$SENTINEL" & PGID=$!; wait $!; rc=$?; reap || tainted; PGID=""
   if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then KIND=timeout; WHY="timeout after ${TMO}s"; return; fi
   SID=$(py sid "$evf"); SID=${SID:--}; local ex=$EVID/impl-$tag-$name-export.json; : > "$ex"
-  [ "$SID" = - ] || { (cd "$RUN/x" && oc opencode session export --standalone "$SID") > "$ex" 2>> "$err" & wait $!; reap || tainted; }
+  [ "$SID" = - ] || { (cd "$RUN/x" && oc opencode session export --standalone "$SID") 9<"$SENTINEL" > "$ex" 2>> "$err" & PGID=$!; wait $!; reap || tainted; PGID=""; }
   # dsclass decides the round, so only a clean exit with a known kind and integer input
   # tokens is accepted. A failed or unparseable helper is `unavailable` (exit 3 on the
   # probe or the resume), never an empty KIND that a later test reads as a pass.

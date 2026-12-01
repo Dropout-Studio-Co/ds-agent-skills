@@ -2,28 +2,32 @@
 # ds-skills is the Rust port of the Python helpers; every query is
 # `ds_skills routing|gate|implement|premerge --skill-dir "$SKILL" <cmd> [args]`.
 # The function is self-contained so `export -f ds_skills` works in a sub-shell.
-# CONTRACT 4 removed the trigger alias: `gate packet-effort` takes five positional
-# arguments and `gate effort-check` eight, so a contract-3 binary that still
-# expects the extra TRIGGER argument is refused here instead of failing with a
-# usage or positional-shift error.
-unset _DS_SKILLS_CONTRACT_OK
+# CONTRACT 5 added `implement reap --pgid/--sentinel`; a contract-4 binary silently
+# ignores both flags, so every older binary is refused here. The contract check is
+# cached per resolved binary identity (path, device, inode, mtime, size): a path
+# switch or an in-place replacement re-checks, and a failing `stat` disables the
+# cache so the binary is always re-checked.
+unset _DS_SKILLS_CONTRACT_OK _DS_SKILLS_CONTRACT_KEY
 ds_skills() {
-  local bin version
+  local bin version id key
   if [ -n "${DS_SKILLS_BIN:-}" ]; then bin=$DS_SKILLS_BIN
   elif bin=$(command -v ds-skills 2>/dev/null); then :
   else bin=${HOME:-/nonexistent}/.cargo/bin/ds-skills; fi
-  if [ ! -x "$bin" ]; then
-    printf 'ds-skills missing or older than contract 4: run cargo install --locked --path crates/ds-skills from the ds-agent-skills checkout\n' >&2
+  if [ ! -x "$bin" ] || [ -d "$bin" ]; then
+    printf 'ds-skills missing or older than contract 5: run cargo install --locked --path crates/ds-skills from the ds-agent-skills checkout\n' >&2
     exit 127
   fi
-  if [ "${_DS_SKILLS_CONTRACT_OK:-}" != 1 ]; then
+  id=$(stat -L -c '%d:%i:%Y:%s' "$bin" 2>/dev/null || stat -L -f '%d:%i:%m:%z' "$bin" 2>/dev/null)
+  case $id in ''|*[!0-9:]*) id="" ;; esac
+  if [ -n "$id" ]; then key="$bin|$id"; else key=""; fi
+  if [ -z "$key" ] || [ "${_DS_SKILLS_CONTRACT_KEY:-}" != "$key" ]; then
     version=$("$bin" --contract 2>/dev/null) || version=""
     case $version in ''|*[!0-9]*) version=0 ;; esac
-    if [ "$version" -lt 4 ]; then
-      printf 'ds-skills missing or older than contract 4: run cargo install --locked --path crates/ds-skills from the ds-agent-skills checkout\n' >&2
+    if [ "$version" -lt 5 ]; then
+      printf 'ds-skills missing or older than contract 5: run cargo install --locked --path crates/ds-skills from the ds-agent-skills checkout\n' >&2
       exit 127
     fi
-    _DS_SKILLS_CONTRACT_OK=1
+    if [ -n "$key" ]; then _DS_SKILLS_CONTRACT_KEY=$key; else unset _DS_SKILLS_CONTRACT_KEY; fi
   fi
   "$bin" "$@"
 }

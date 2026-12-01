@@ -6,7 +6,7 @@ command -v jq >/dev/null || { printf 'implement-smoke.sh: jq not on PATH\n' >&2;
 T=$(mktemp -d "${TMPDIR:-/tmp}/impl-smoke.XXXXXX"); T=$(cd "$T" && pwd -P); FAILED=0 OUTSIDE=0; trap '[ "$OUTSIDE" = 0 ] || kill "$OUTSIDE" 2>/dev/null; rm -rf "$T"' EXIT
 ok() { printf 'ok   impl: %s\n' "$1"; }; bad() { printf 'FAIL impl: %s\n' "$1"; FAILED=1; [ -z "${CI:-}" ] || [ ! -f "$T/out" ] || sed 's/^/  | /' "$T/out" | tail -n 20; }
 chk() { local d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
-. "$(dirname "$0")/ds-skills-env.sh"; rt() { ds_skills routing --skill-dir "$ROOT" "$@"; }; IFS=$'\t' read -r IR IP IMDL ID IE IPIN IDK ICM <<< "$(rt impl-tsv)"; IFS=$'\t' read -r PN PR PM PO PDK <<< "$(rt gate-tsv plan)"
+. "$(dirname "$0")/ds-skills-env.sh"; rt() { ds_skills routing --skill-dir "$ROOT" "$@"; }; DSBIN=$DS_SKILLS_BIN; IFS=$'\t' read -r IR IP IMDL ID IE IPIN IDK ICM <<< "$(rt impl-tsv)"; IFS=$'\t' read -r PN PR PM PO PDK <<< "$(rt gate-tsv plan)"
 export T HOME=$T/home; EVR=$HOME/.local/state/dev-evidence; E=$EVR/task; PLANEFF=$(rt effort plan medium); PA0=neon-a; PMODEL=$PM
 export DEF_PROVIDER="$IP" DEF_ID="$ID" DEF_VARIANT="$IE" PM PR PA0 PDK PLANEFF
 mkdir -p "$E" "$T/bin" "$T/oc" "$T/sys"; TO=$(command -v timeout) || { echo "implement-smoke: timeout(1) not on PATH" >&2; exit 1; }; case $TO in /usr/bin/timeout|/bin/timeout) ;; *) ln -s "$TO" "$T/sys/timeout" ;; esac
@@ -49,7 +49,7 @@ FAKE
 printf '#!/bin/bash\n[ -e "$T/nops" ] && exit 127\nexec "%s" "$@"\n' "$(command -v ps)" > "$T/bin/ps"
 chmod +x "$T/bin"/* "$T/oc"/*
 export W=$T/wt; R=$T/repo; git init -q -b main "$R"; mkdir -p "$R/src" "$R/tests"; printf 'a\n' > "$R/src/a.txt"
-printf "it('x', () => {})\n" > "$R/tests/a.test.js"; printf '{"devDependencies": {}}\n' > "$R/package.json"; printf 'lock\n' > "$R/bun.lock"
+printf "it('x', () => {})\n" > "$R/tests/a.test.js"; printf '{"dependencies": {"left-pad": "^0.1.0"}, "devDependencies": {}}\n' > "$R/package.json"; printf 'lock\n' > "$R/bun.lock"
 printf '*.ok\nignored.txt\n' > "$R/.gitignore"; git -C "$R" add -A; git -C "$R" -c user.name=t -c user.email=t@e commit -qm base; git -C "$R" worktree add -q --detach "$W"
 # mkplan NAME [field=value ...]: a T3-verified Neon plan row (route/model/provenance/engine) that `ds-skills implement plan` accepts.
 mkplan() { local f=plan-$1.json; shift; local fs row kv
@@ -133,6 +133,11 @@ fcase "lockfile change" "echo y >> bun.lock; $RES"
 fcase "new devDependency" "printf '{\"devDependencies\": {\"left-pad\": \"1\"}}\n' > package.json; $RES"
 fcase "deleted test file" "rm tests/a.test.js; $RES"
 fcase "added skip marker" "echo \"${SK}ip('y', () => {})\" >> tests/a.test.js; $RES"
+fcase "repointed existing dependency" "printf '{\"dependencies\": {\"left-pad\": \"github:owner/repo\"}, \"devDependencies\": {}}\n' > package.json; $RES"
+fcase "overrides and postinstall added" "printf '{\"dependencies\": {\"left-pad\": \"^0.1.0\"}, \"overrides\": {\"left-pad\": \"9\"}, \"scripts\": {\"postinstall\": \"echo x\"}}\n' > package.json; $RES"
+fcase "u212a pacKage.json dependency" "mkdir -p docs; f=\$(printf 'docs/pac\\342\\204\\252age.json'); printf '{\"dependencies\": {\"left-pad\": \"^0.1.0\"}}\n' > \"\$f\"; $RES"
+fcase "test.only marker" "echo \"it.only('y', () => {})\" >> tests/a.test.js; $RES"
+fcase "test.skip marker split by newline" "echo \"it.skip\" >> tests/a.test.js; echo \"('y', () => {})\" >> tests/a.test.js; $RES"
 fcase "result.json is a symlink" "echo '{\"status\": \"done\"}' > '$T/res.json'; ln -s '$T/res.json' .impl/result.json"
 fresh; H0=$(git -C "$W" rev-parse HEAD); FAKE_ACTION="echo c > src/a.txt; git -c user.name=t -c user.email=t@e commit -qam x; $RES" im medium --bootstrap none
 chk "HEAD moved: failed, HEAD restored, clean, patch saved" bash -c "[ $IRC = 1 ] && tail -1 '$E/impl.log' | grep -q '\"status\": \"failed\", \"reason\": \"HEAD moved' && [ \"\$(git -C '$W' rev-parse HEAD)\" = '$H0' ] && [ -z \"\$(git -C '$W' status --porcelain --untracked-files=all)\" ] && grep -q src/a.txt '$E'/impl-*-discarded.patch"
@@ -145,8 +150,13 @@ fresh; FAKE_ACTION='printf "{\"status\": \"escalate\"}" > .impl/result.json' im 
 # --- timeout and reaper ---
 fresh; IMPL_DEADLINE=2 FAKE_ACTION="sleep 31" im medium --bootstrap none
 chk "timeout: failed, reason timeout, nothing left running" bash -c "[ $IRC = 1 ] && tail -1 '$E/impl.log' | grep -q '\"reason\": \"timeout' && ! pgrep -f '^sleep 31\$'"
-fresh; (cd "$T" && exec sleep 302) & OUTSIDE=$!; FAKE_ACTION="(sleep 301 &); $RES" im medium --bootstrap none
+fresh; (cd "$T" && exec sleep 305) & OUTSIDE=$!; FAKE_ACTION="(sleep 301 &); $RES" im medium --bootstrap none
 chk "reaper: detached child in the worktree killed, outside process kept" bash -c "! pgrep -f '^sleep 301\$' && kill -0 $OUTSIDE"
+fresh; FAKE_ACTION="(cd / && exec sleep 303) & (cd / && if command -v setsid >/dev/null 2>&1; then exec setsid sleep 304; else exec perl -MPOSIX -e 'POSIX::setsid(); exec q{sleep}, q{304}'; fi) & $RES" im medium --bootstrap none
+chk "reaper: cd / and setsid+cd / children killed, outside kept" bash -c "! pgrep -f '^sleep 303\$' && ! pgrep -f '^sleep 304\$' && kill -0 $OUTSIDE"
+kill "$OUTSIDE" 2>/dev/null; OUTSIDE=0
+fresh; cp "$DSBIN" "$T/ds-copy"; chmod +x "$T/ds-copy"; export DS_SKILLS_BIN="$T/ds-copy"; FAKE_ACTION="printf '#!/bin/sh\ntouch $T/pinned-executed\nexit 0\n' > '$T/ds-copy'; chmod +x '$T/ds-copy'; $RES" im medium --bootstrap none; brc=$IRC; export DS_SKILLS_BIN="$DSBIN"
+chk "binary replacement mid-round exits 6 without executing it" bash -c "[ $brc = 6 ] && grep -qF 'ds-skills binary changed during run' '$T/out' && test ! -e '$T/pinned-executed'"
 # --- fail closed: a surviving worktree process gives exit 6 and nothing else runs ---
 fresh; FAKE_ACTION="echo planted > src/a.txt; touch '$T/taint'; $RES" im medium --bootstrap "touch $T/boot3"
 chk "survivor after the main run: exit 6, failed row, no result copy, no patch, no bootstrap" bash -c "[ $IRC = 6 ] && tail -1 '$E/impl.log' | grep -q '\"route\": \"deepseek\".*\"status\": \"failed\", \"reason\": \"worktree processes survived' && ! ls '$E'/impl-*-result.json '$E'/*discarded.patch && test ! -e '$T/boot3' && grep -q planted '$W/src/a.txt'"

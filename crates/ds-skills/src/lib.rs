@@ -9,12 +9,15 @@
 
 /// Version of the CLI contract announced by `ds-skills --contract`.
 ///
-/// Bumped to 4 when the trigger alias was removed: `gate packet-effort` now takes five
-/// positional arguments and `gate effort-check` eight. The shell runners refuse
-/// anything older, because a contract-3 binary still expects the extra TRIGGER
-/// argument and would fail with a usage or positional-shift error instead of a
-/// clean contract refusal.
-pub const CONTRACT: u32 = 4;
+/// Bumped to 5 when `implement reap` gained `--pgid` and `--sentinel`: a
+/// contract-4 binary silently ignores both flags and would miss a child that
+/// left the worktree or detached its process group. Bumped to 4 when the
+/// trigger alias was removed: `gate packet-effort` now takes five positional
+/// arguments and `gate effort-check` eight. The shell runners refuse anything
+/// older, because a contract-3 binary still expects the extra TRIGGER argument
+/// and would fail with a usage or positional-shift error instead of a clean
+/// contract refusal.
+pub const CONTRACT: u32 = 5;
 
 pub mod depup;
 pub mod evals;
