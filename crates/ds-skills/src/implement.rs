@@ -1815,14 +1815,57 @@ fn head_manifest(worktree: &Path, path: &str) -> Option<BTreeMap<String, Value>>
     )))
 }
 
-/// `:<path>` (the staged index blob) as the manifest guard sees it.
-fn staged_manifest(worktree: &Path, path: &str) -> Option<BTreeMap<String, Value>> {
-    let mut spec = std::ffi::OsString::from(":");
+/// The mode of the one stage-0 index entry for `path`; `None` when the index
+/// does not hold exactly one stage-0 entry or `git ls-files` failed.
+fn staged_blob_mode(worktree: &Path, path: &str) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(["ls-files", "-s", "-z", "--"])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut entries = text.split('\0').filter(|entry| !entry.is_empty());
+    let entry = entries.next()?;
+    if entries.next().is_some() {
+        return None;
+    }
+    let mut fields = entry.split(' ');
+    let mode = fields.next()?;
+    let _object = fields.next()?;
+    let stage = fields.next()?.split('\t').next()?;
+    if stage != "0" {
+        return None;
+    }
+    Some(mode.to_string())
+}
+
+/// `:0:<path>` (the staged index blob) as the manifest guard sees it.
+///
+/// The index entry must be one stage-0 regular file (`100644`/`100755`): a
+/// staged symlink or gitlink cannot hide a dependency change behind a clean
+/// working file. A failed `git ls-files` or `git show` fails closed.
+fn staged_manifest(worktree: &Path, path: &str) -> Result<BTreeMap<String, Value>, String> {
+    match staged_blob_mode(worktree, path).as_deref() {
+        Some("100644") | Some("100755") => {}
+        _ => return Err(format!("package.json is not a regular file: {path}")),
+    }
+    let mut spec = std::ffi::OsString::from(":0:");
     spec.push(path);
-    manifest_guard(&utf8_text(&git_in(
-        worktree,
-        &[std::ffi::OsStr::new("show"), &spec],
-    )))
+    let parsed = Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(["show"])
+        .arg(&spec)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| manifest_guard(&utf8_text(&output.stdout)));
+    parsed.ok_or_else(|| format!("package.json is not parseable: {path}"))
 }
 
 /// A guarded manifest difference, or `None` when the two documents agree.
@@ -1857,16 +1900,18 @@ fn manifest_violation(
     // A staged blob (`M `, `MD`, `AD`, `MM`, `AM`) is guarded even when the
     // working tree deletes the file, because the index is what a commit keeps.
     if index != b' ' && index != b'?' && index != b'D' {
-        let problem = manifest_problem(
-            staged_manifest(worktree, path),
-            head_manifest(worktree, path),
-            path,
-        );
+        let current = match staged_manifest(worktree, path) {
+            Ok(current) => current,
+            Err(problem) => return Ok(Some(problem)),
+        };
+        let problem = manifest_problem(Some(current), head_manifest(worktree, path), path);
         if problem.is_some() {
             return Ok(problem);
         }
     }
-    if working == b'D' {
+    // A staged deletion (`D `) or a working-tree deletion leaves no manifest to
+    // read; `git rm --cached` still emits a `??` entry for the working file.
+    if working == b'D' || (index == b'D' && working == b' ') {
         return Ok(None);
     }
     let full = worktree.join(path);
@@ -2789,6 +2834,111 @@ mod tests {
         assert_eq!(
             manifest_violation(&dir, "MM", "package.json", &regular).expect("readable"),
             Some("new or changed dependency: dependencies.b".to_string())
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_manifest_deletion_is_allowed() {
+        let dir = std::env::temp_dir().join(format!("ds-manifest-rm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@e"])
+                .args(args)
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        };
+        let status_of = || {
+            String::from_utf8_lossy(
+                &Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(["status", "--porcelain=v1", "--no-renames"])
+                    .output()
+                    .expect("git")
+                    .stdout,
+            )
+            .trim()
+            .to_string()
+        };
+        let regular = |path: &Path| {
+            fs::symlink_metadata(path)
+                .ok()
+                .map(|meta| meta.file_type().is_file())
+        };
+        git(&["init", "-q"]);
+        fs::write(dir.join("package.json"), r#"{"dependencies":{"a":"1"}}"#).expect("write");
+        git(&["add", "package.json"]);
+        git(&["commit", "-qm", "base"]);
+        git(&["rm", "-q", "package.json"]);
+        assert_eq!(status_of(), "D  package.json");
+        assert_eq!(
+            manifest_violation(&dir, "D ", "package.json", &regular).expect("readable"),
+            None
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_symlink_manifest_is_not_a_regular_file() {
+        let dir = std::env::temp_dir().join(format!("ds-manifest-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@e"])
+                .args(args)
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        };
+        let status_of = || {
+            String::from_utf8_lossy(
+                &Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(["status", "--porcelain=v1", "--no-renames"])
+                    .output()
+                    .expect("git")
+                    .stdout,
+            )
+            .trim()
+            .to_string()
+        };
+        let regular = |path: &Path| {
+            fs::symlink_metadata(path)
+                .ok()
+                .map(|meta| meta.file_type().is_file())
+        };
+        git(&["init", "-q"]);
+        fs::write(dir.join("package.json"), r#"{"dependencies":{"a":"1"}}"#).expect("write");
+        git(&["add", "package.json"]);
+        git(&["commit", "-qm", "base"]);
+        // The staged blob is a symlink whose target text is a valid object, so
+        // only the index mode (`120000`) reveals it is not a regular file.
+        fs::remove_file(dir.join("package.json")).expect("remove");
+        std::os::unix::fs::symlink("{}", dir.join("package.json")).expect("symlink");
+        git(&["add", "package.json"]);
+        // TD: staged symlink, working tree deletes it.
+        fs::remove_file(dir.join("package.json")).expect("remove");
+        assert_eq!(status_of(), "TD package.json");
+        assert_eq!(
+            manifest_violation(&dir, "TD", "package.json", &regular).expect("readable"),
+            Some("package.json is not a regular file: package.json".to_string())
+        );
+        // TT: staged symlink, working tree is a clean regular file again.
+        fs::write(dir.join("package.json"), "{}").expect("write");
+        assert_eq!(status_of(), "TT package.json");
+        assert_eq!(
+            manifest_violation(&dir, "TT", "package.json", &regular).expect("readable"),
+            Some("package.json is not a regular file: package.json".to_string())
         );
         let _ = fs::remove_dir_all(&dir);
     }
