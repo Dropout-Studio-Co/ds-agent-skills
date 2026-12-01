@@ -1,8 +1,6 @@
 //! Shared fixtures for the `depup` integration tests.
 #![allow(dead_code)]
 
-pub mod python;
-
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
