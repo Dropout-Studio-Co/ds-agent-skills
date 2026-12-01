@@ -43,8 +43,7 @@ gf() { local ev=$1 gate=$2 key=$3 verdict=${4:-pass} findings=${5:-[]} tier=${6:
   fi
   printf '%s\n' "$name"
 }
-json_or_string() { local value=$1 out
-  if [ -n "$value" ] && out=$(printf '%s' "$value" | jq -c . 2>/dev/null); then printf '%s' "$out"; else jq -cn --arg v "$value" '$v'; fi; }
+json_or_string() { jq -cn --arg v "$1" '$v | try fromjson catch $v'; }
 # row EV GATE KEY TIER STATUS VERDICT FILE [k=v ...]: append a T3-verified row with the gate's route/effort defaults.
 # Every row gets its own child session_id and a shared non-empty parent_thread_id (a child thread is never reused).
 RS=0

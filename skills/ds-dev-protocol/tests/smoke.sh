@@ -90,6 +90,7 @@ chk "evals/fixture-check.sh" bash "$EVALS/fixture-check.sh"
 # --- routing source of truth: static contract, guard, sync, validation, alt-routing and commit hook ---
 HOOK=$ROOT/../../.githooks/pre-commit
 chk "routing.json exists" test -s "$ROOT/routing.json"
+chk "routing check" rt check
 chk "routing.json contract" jq -e '
   .schema_version==1 and
   .allowed_efforts==["medium","high"] and
@@ -117,7 +118,7 @@ chk "routing.json contract" jq -e '
   .ui_gates.review[0].trigger_effort=="high" and
   .routes.neon.executed_model_suffix=="-{effort}" and
   (.routes.deepseek|has("executed_model_suffix")|not)
-' "$ROOT/routing.json" >/dev/null
+' "$ROOT/routing.json"
 chk "routing derives roles" bash -c '
   IFS=$'"'"'\t'"'"' read -r IR IP IM IMDL IE IPIN IDK ICM <<< "$(ds_skills routing --skill-dir "$1" impl-tsv)"
   IFS=$'"'"'\t'"'"' read -r CP CR CM CO CE CL CDK <<< "$(ds_skills routing --skill-dir "$1" conductor-tsv)"

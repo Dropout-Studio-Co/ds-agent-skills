@@ -25,7 +25,6 @@ a=("$@"); [ "${a[0]:-}" = acp-mcp-call ] && a=("${a[@]:1}")
 tool=${a[0]:-}; req='{}'; [ ${#a[@]} -gt 1 ] && req=${a[1]}
 printf '%s\n' "$tool" >> "$T/t3.calls"
 record() { [ -n "${FAKE_RECORD:-}" ] || { printf 'null'; return; }; jq -c 'if type=="object" and (.structured_output|type)=="object" then .structured_output else . end' "$FAKE_RECORD"; }
-submit() { jq -cn --arg id "$1" --argjson rec "$2" '{type:"dynamic_tool",itemId:$id,status:"completed",text:({toolName:"t3_submit_output",input:{json:($rec|tojson)}}|tojson)}'; }
 items() {
   local rec mode
   rec=$(record); [ "$rec" = null ] && { printf '[]'; return; }
@@ -73,7 +72,7 @@ if [ "$tool" = t3_thread_read ]; then
     printf '{"structuredContent": {"thread": %s, "recentRuns": [%s], "items": [{"type": "assistant_message", "itemId": "it-1", "text": "{\\"a\\":' "$th" "$run"
     head -c 1000000 /dev/zero | tr '\0' '['
     head -c 1000000 /dev/zero | tr '\0' ']'
-    printf '}"}], "isError": %s}}\n' "$ie"
+    printf '}"}]},"isError": %s}\n' "$ie"
     exit 0
   fi
   its=$(items)
