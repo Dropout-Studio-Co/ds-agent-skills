@@ -699,52 +699,9 @@ mod tests {
         // The whole point of the table: Rust's derived `Alphabetic` counts
         // `Other_Alphabetic` (combining marks, circled letters) as alphanumeric
         // and CPython does not. A port that goes back to `is_alphanumeric` fails
-        // here, and `word_table_matches_cpython` pins what the table must hold.
+        // here, and the committed `src/wordtable.rs` ranges pin what the table holds.
         assert!(rust_only > 1000, "only {rust_only} code points differ");
         assert!(!crate::wordtable::is_alnum('\u{345}'));
         assert!(!crate::wordtable::is_alnum('\u{24b6}'));
-    }
-
-    #[test]
-    fn word_table_matches_cpython() {
-        // Regenerate the committed table with the running CPython and compare it
-        // byte for byte. A different Unicode version would rewrite every range,
-        // so the comparison is only meaningful when the interpreter carries the
-        // version the table was generated from; the all-code-point wiring test
-        // above covers the rest.
-        if std::env::var("DS_SKILLS_SKIP_PYTHON_DIFF").as_deref() == Ok("1") {
-            eprintln!("pytext: DS_SKILLS_SKIP_PYTHON_DIFF=1, skipping the word-table regeneration");
-            return;
-        }
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let generator = root.join("tools/gen_word_table.py");
-        let run = |flags: &[&str]| -> Option<String> {
-            let output = std::process::Command::new("python3")
-                .arg("-B")
-                .arg(&generator)
-                .args(flags)
-                .output()
-                .ok()?;
-            assert!(output.status.success(), "gen_word_table.py failed");
-            Some(String::from_utf8(output.stdout).expect("utf-8 generator output"))
-        };
-        let Some(version) = run(&["--version"]) else {
-            eprintln!("pytext: no python3 on PATH, skipping the word-table regeneration");
-            return;
-        };
-        let version = version.trim();
-        if version != crate::wordtable::UNIDATA {
-            eprintln!(
-                "pytext: python3 carries Unicode {version}, the table {}; skipping",
-                crate::wordtable::UNIDATA
-            );
-            return;
-        }
-        let generated = run(&[]).expect("the generator ran for the version probe");
-        let committed = include_str!("wordtable.rs");
-        assert_eq!(
-            generated, committed,
-            "src/wordtable.rs is stale: regenerate it with python3 -B crates/ds-skills/tools/gen_word_table.py"
-        );
     }
 }

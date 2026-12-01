@@ -169,8 +169,8 @@ patterns, and identity win. If planning is `unavailable`, do not edit: report th
   them here). Check overflow, clipping, wrapping, spacing, contrast, sticky/fixed/overlay collisions, focus,
   input behavior, animation, and layout shift.
 - **Rendered-evidence manifest.** Record screenshots/recordings, viewports/devices/window sizes, states, and
-  keyboard/D-pad/assistive and reduced-motion checks. Per `review_task.py` (the stdlib
-  reference/fallback helper; `ds-skills review-task` behaves identically), screenshot/recording
+  keyboard/D-pad/assistive and reduced-motion checks. Per `ds-skills review-task` (the
+  fresh-context helper), screenshot/recording
   entries MUST be **absolute or `~`-prefixed paths** with media extensions (`.png`, `.jpg`, `.jpeg`,
   `.webp`, `.gif`, `.avif`, `.mp4`, `.webm`, `.mov`, `.pdf`) so the helper copies them; write
   Lighthouse scores, console/network errors, and runtime logs **inline** in the manifest text
@@ -198,9 +198,8 @@ patterns, and identity win. If planning is `unavailable`, do not edit: report th
 ## Fresh-context task runner
 
 Shared with `ds-deps-upgrade` (one implementation):
-`ds-skills review-task` is primary (install with `cargo install --path crates/ds-skills`).
-The stdlib reference/fallback is `T=~/.agents/skills/ds-deps-upgrade/scripts/review_task.py`
-(`python3 "$T" <command>`); both share the same runs, profiles and gate.
+`ds-skills review-task` (install with `cargo install --path crates/ds-skills`) writes the runs,
+profiles and gate.
 
 - **Start once before the first edit** (including any shared-DS/shell foundation commit; never re-run `start`
   after integrating workers):

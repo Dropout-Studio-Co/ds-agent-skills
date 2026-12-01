@@ -19,7 +19,7 @@ Install or update all skills from https://github.com/Dropout-Studio-Co/ds-agent-
 4. Delete the temporary folder.
 5. Verify that every skill folder from `skills/` exists in `<skills-dir>` and is non-empty.
 6. Optional (Claude Code): if the `.claude` folder exists in my home directory (`~/.claude` on macOS/Linux, `C:\Users\<you>\.claude` on Windows), create or update a symlink at `<claude-dir>/skills/<skill-name>` pointing to `<skills-dir>/<skill-name>` for each individual skill folder — never symlink the whole `skills` directory. On Windows, symlinks require Developer Mode or an elevated shell; report if symlink creation fails instead of failing silently.
-7. Check that `git` and `python3` (3.9 or newer) are installed, and report anything missing instead of failing silently.
+7. Check that `git` is installed, and report anything missing instead of failing silently.
 8. Report one line per skill from `skills/` as `installed`, `updated`, or `failed` (with the reason).
 ```
 

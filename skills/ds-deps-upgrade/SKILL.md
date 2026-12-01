@@ -27,9 +27,7 @@ check the binary twice: run `ds-skills --contract` and confirm it prints 1 or hi
 `ds-skills depup --help` and confirm it exits 0. If either check fails (binary missing, or an older
 binary without the `depup` subcommand), stop and tell the user to install or reinstall it with
 `cargo install --locked --path crates/ds-skills`, run from the ds-agent-skills checkout (not from
-this skill's directory). The current contract is 3.
-`scripts/depup.py` stays as the unmodified stdlib Python 3.9+ reference implementation and
-fallback (executable, 0755). Keep every
+this skill's directory). The current contract is 3. Keep every
 scratch file (registry probes, findings JSON, logs) inside the run directory printed by
 `run start` (`<run_dir>/scratch`, `<run_dir>/logs`), never in the repository or `/tmp`. Report
 input can also be piped: `ds-skills depup report <run_ref> --input -`.

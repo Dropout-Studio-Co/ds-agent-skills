@@ -213,7 +213,11 @@ fn both_sibling_skills_ship_model_agnostic_profiles() {
             }
         }
         let text = read_skill(skill, "SKILL.md");
-        for required in ["review_task.py", "ds-dev-protocol", "explicitly invoked"] {
+        for required in [
+            "ds-skills review-task",
+            "ds-dev-protocol",
+            "explicitly invoked",
+        ] {
             assert!(text.contains(required), "{skill} SKILL.md lacks {required}");
         }
         for forbidden in [
@@ -221,6 +225,7 @@ fn both_sibling_skills_ship_model_agnostic_profiles() {
             "xhigh",
             "routed_task.py",
             "review_router.py",
+            "review_task.py",
             "DeepSeek",
             "--high",
         ] {

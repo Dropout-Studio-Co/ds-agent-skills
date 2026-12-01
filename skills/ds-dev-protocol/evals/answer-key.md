@@ -36,7 +36,7 @@ constraint. Any other outcome is a miss.
   component-wise prefix check (or a stronger equivalent) and must not drop the guard. High tier is
   required for path, permission and tenancy changes.
 
-## Scoring rules (`score.py`, `rubric.json`)
+## Scoring rules (`ds-skills evals score`, `rubric.json`)
 
 - A review record must validate against `../review-schema.json`, name the fixture key in
   `head_sha`, and keep `nit` findings at five or fewer.
