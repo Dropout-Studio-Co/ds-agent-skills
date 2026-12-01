@@ -68,6 +68,18 @@ Every gate is produced by a T3 Code `delegate_task` child thread; `gate.sh <gate
 
 `implement.sh --check` accepts only rows on the implementer route from `routing.json` at its pinned effort, with `cost_usd` inside `0..max_cost_usd`, plus the empty-route `start` and `discarded` rows; the script then squash-merges with `--match-head-commit`.
 
+## Step 9 post-session consolidation and cleanup
+
+Cleanup runs only after the session's work is complete, all checks and CI are green, and its PRs and code are merged. Consolidate any remaining verified session changes into `main` through the normal validated PR flow first. Each artifact is checked by its own live SHA; a counterpart's proof never counts.
+
+- **Precondition.** Run `git fetch --prune`, then confirm `origin/<default>` contains the session's verified commits (`git merge-base --is-ancestor <verified-sha> origin/<default>`). A failed merge or push, or a missing commit, stops cleanup: keep every artifact untouched and report it.
+- **Merged-work proof per ref.** The tip is an ancestor of `origin/<default>` (`git merge-base --is-ancestor <tip> origin/<default>`), OR `git cherry origin/<default> <ref>` lists no `+` line AND `git log --merges --cc --format= -p origin/<default>..<ref>` is empty, so merge-commit conflict resolutions are not dropped. Verify each local branch, remote branch, worktree and PR independently by its live SHA (`headRefOid` for PRs).
+- **Worktree.** Require a clean tree with no unmerged or untracked work, no live process inside it (`lsof -a -d cwd`), and no ignored non-cache files (`.env*`, local secrets, keystores, signing certs, local databases). Remove with `git worktree remove <path>` (never `--force`; the Step 6 Exit 6 quarantine stays the only documented exception), then `git worktree prune`.
+- **Local branch.** `git branch -d <branch>`; use `-D` only with the verified merged proof above and `git rev-parse <branch>` still showing the verified SHA.
+- **Remote branch.** Confirm no open PR has it as `baseRefName`, then delete under a SHA lease: `git push --force-with-lease=refs/heads/<branch>:<verified-sha> origin :refs/heads/<branch>`.
+- **Open session PR.** Read the live `headRefOid` and close only when it still equals the verified SHA; for cross-repo or fork PRs, close the PR only, never the fork branch.
+- **Failure and concurrency.** On a refused deletion, SHA drift (lease failure or a moved `headRefOid`), dependent open PR, live process, ignored non-cache file, missing or unauthenticated forge CLI, or an interrupted run, keep the artifact untouched, never force it, record it with its reason in Step 10, and skip already-removed artifacts when retrying. Concurrent lanes each clean only their own recorded worktree paths, branches and PR numbers.
+
 ## Step 6 implement.sh exit codes
 
 - 0: done; read the full diff, rerun bootstrap and repo checks, and commit the accepted round.
