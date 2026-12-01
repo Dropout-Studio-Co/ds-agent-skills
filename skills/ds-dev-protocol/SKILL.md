@@ -164,7 +164,11 @@ It runs `reference.md`'s checks, writes them into the PR body and squash-merges 
 
 ## 9. Clean up
 
-Remove only branches, worktrees and processes you verified as merged; never touch unrelated or unmerged work. If lasting lessons came up, run the matching discovered local ds-* skill from Section 4; use the repo-wide reconciliation skill only for stray-work reconciliation.
+**Post-session consolidation and cleanup (MUST).** Whenever the session created PRs, branches or git worktrees: once its work is complete, all checks and CI are green, and the session's PRs and code are merged into `main` (the default branch), consolidate any remaining verified session changes into `main` through the normal validated PR flow, then clean up every leftover artifact of this session (PRs, local and remote branches, git worktrees, session processes).
+
+- **Session scope (NEVER).** Consolidation and cleanup cover only this session's PRs, branches, worktrees and processes: never merge, close, delete or otherwise affect PRs, branches or worktrees of other sessions or unrelated work.
+- **No data loss (MUST).** Remove or close nothing until `origin/<default>` holds the verified commits and each local branch, remote branch, worktree and PR is independently verified against its own live SHA with no unmerged work, active process or ignored non-cache files; follow `reference.md` and the safety checks of the consolidation skill Section 4 discovers, and keep and report anything that refuses or drifts.
+- If lasting lessons came up, run the matching discovered local ds-* skill from Section 4; use the repo-wide reconciliation skill only for stray-work reconciliation.
 
 ## 10. Report in a few lines
 
