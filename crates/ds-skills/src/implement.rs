@@ -1715,10 +1715,10 @@ fn record_section(found: &mut BTreeMap<String, Value>, prefix: &str, value: &Val
 /// Every dependency-bearing fact a `package.json` declares, `None` when the text
 /// is unparseable or not a JSON object.
 ///
-/// An empty text (`git show HEAD:<path>` for a new file) is an empty manifest.
-/// Sections that are not objects record the section key itself, so replacing a
-/// malformed section can never pass as a removal. Install/prepare hooks under
-/// `scripts` are recorded because they execute arbitrary commands at install.
+/// An empty blob is an empty manifest. Sections that are not objects record the
+/// section key itself, so replacing a malformed section can never pass as a
+/// removal. Install/prepare hooks under `scripts` are recorded because they
+/// execute arbitrary commands at install.
 fn manifest_guard(text: &str) -> Option<BTreeMap<String, Value>> {
     let mut found: BTreeMap<String, Value> = BTreeMap::new();
     if text.is_empty() {
@@ -1805,67 +1805,121 @@ fn changed_manifest(
     keys
 }
 
-/// `HEAD:<path>` as the manifest guard sees it; empty text for a new file.
-fn head_manifest(worktree: &Path, path: &str) -> Option<BTreeMap<String, Value>> {
-    let mut spec = std::ffi::OsString::from("HEAD:");
-    spec.push(path);
-    manifest_guard(&utf8_text(&git_in(
-        worktree,
-        &[std::ffi::OsStr::new("show"), &spec],
-    )))
+/// True for a 40- or 64-char ASCII hex object id (SHA-1 or SHA-256).
+///
+/// Also rejects anything `cat-file` could read as an option or a revision.
+fn is_git_oid(oid: &str) -> bool {
+    (oid.len() == 40 || oid.len() == 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// The mode of the one stage-0 index entry for `path`; `None` when the index
-/// does not hold exactly one stage-0 entry or `git ls-files` failed.
-fn staged_blob_mode(worktree: &Path, path: &str) -> Option<String> {
+/// The metadata of one complete NUL-terminated `git -z` record whose path is
+/// `expected_path` verbatim; `None` for a truncated record, a second record, an
+/// invalid UTF-8 answer or a path that only matched a pathspec pattern.
+fn single_nul_entry<'a>(stdout: &'a [u8], expected_path: &str) -> Option<&'a str> {
+    let text = std::str::from_utf8(stdout).ok()?;
+    let body = text.strip_suffix('\0')?;
+    if body.contains('\0') {
+        return None;
+    }
+    let (meta, entry_path) = body.split_once('\t')?;
+    if entry_path != expected_path {
+        return None;
+    }
+    Some(meta)
+}
+
+/// The exact blob `oid` as text; `None` when the id is not an object id or git
+/// cannot read it. `cat-file` takes a bare object id, so no path or revision
+/// syntax can redirect the read.
+fn git_blob_text(worktree: &Path, oid: &str) -> Option<String> {
+    if !is_git_oid(oid) {
+        return None;
+    }
     let output = Command::new("git")
         .arg("-C")
         .arg(worktree)
-        .args(["ls-files", "-s", "-z", "--"])
+        .args(["cat-file", "blob", oid])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(utf8_text(&output.stdout))
+}
+
+/// `HEAD:<path>` as the manifest guard sees it; empty text for a file that HEAD
+/// does not hold, `None` when HEAD or git cannot be read.
+///
+/// The path is looked up with `--literal-pathspecs` and `--`, then matched
+/// verbatim, so brackets, globs and `:(magic)` stay literal.
+fn head_manifest(worktree: &Path, path: &str) -> Option<BTreeMap<String, Value>> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--"])
         .arg(path)
         .output()
         .ok()?;
     if !output.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut entries = text.split('\0').filter(|entry| !entry.is_empty());
-    let entry = entries.next()?;
-    if entries.next().is_some() {
-        return None;
+    if output.stdout.is_empty() {
+        return Some(BTreeMap::new());
     }
-    let mut fields = entry.split(' ');
+    let meta = single_nul_entry(&output.stdout, path)?;
+    let mut fields = meta.split(' ');
     let mode = fields.next()?;
-    let _object = fields.next()?;
-    let stage = fields.next()?.split('\t').next()?;
-    if stage != "0" {
+    let object_type = fields.next()?;
+    let oid = fields.next()?;
+    if fields.next().is_some()
+        || object_type != "blob"
+        || !matches!(mode, "100644" | "100755")
+        || !is_git_oid(oid)
+    {
         return None;
     }
-    Some(mode.to_string())
+    manifest_guard(&git_blob_text(worktree, oid)?)
 }
 
-/// `:0:<path>` (the staged index blob) as the manifest guard sees it.
+/// The mode and object id of the one stage-0 index entry for `path`; `None` when
+/// the index does not hold exactly one stage-0 entry or `git ls-files` failed.
+fn staged_blob_entry(worktree: &Path, path: &str) -> Option<(String, String)> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(["--literal-pathspecs", "ls-files", "-s", "-z", "--"])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let meta = single_nul_entry(&output.stdout, path)?;
+    let mut fields = meta.split(' ');
+    let mode = fields.next()?;
+    let oid = fields.next()?;
+    let stage = fields.next()?;
+    if fields.next().is_some() || stage != "0" || !is_git_oid(oid) {
+        return None;
+    }
+    Some((mode.to_string(), oid.to_string()))
+}
+
+/// The staged index blob as the manifest guard sees it.
 ///
 /// The index entry must be one stage-0 regular file (`100644`/`100755`): a
 /// staged symlink or gitlink cannot hide a dependency change behind a clean
-/// working file. A failed `git ls-files` or `git show` fails closed.
+/// working file. A failed `git ls-files` or `git cat-file` fails closed.
 fn staged_manifest(worktree: &Path, path: &str) -> Result<BTreeMap<String, Value>, String> {
-    match staged_blob_mode(worktree, path).as_deref() {
-        Some("100644") | Some("100755") => {}
-        _ => return Err(format!("package.json is not a regular file: {path}")),
+    let Some((mode, oid)) = staged_blob_entry(worktree, path) else {
+        return Err(format!("package.json is not a regular file: {path}"));
+    };
+    if !matches!(mode.as_str(), "100644" | "100755") {
+        return Err(format!("package.json is not a regular file: {path}"));
     }
-    let mut spec = std::ffi::OsString::from(":0:");
-    spec.push(path);
-    let parsed = Command::new("git")
-        .arg("-C")
-        .arg(worktree)
-        .args(["show"])
-        .arg(&spec)
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| manifest_guard(&utf8_text(&output.stdout)));
-    parsed.ok_or_else(|| format!("package.json is not parseable: {path}"))
+    git_blob_text(worktree, &oid)
+        .and_then(|text| manifest_guard(&text))
+        .ok_or_else(|| format!("package.json is not parseable: {path}"))
 }
 
 /// A guarded manifest difference, or `None` when the two documents agree.
@@ -2941,6 +2995,274 @@ mod tests {
             Some("package.json is not a regular file: package.json".to_string())
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A throwaway repository for the `package.json` guard tests. Git runs with
+    /// direct arguments (no shell), so bracketed and magic-looking names reach
+    /// git exactly as written.
+    struct ManifestSandbox {
+        dir: PathBuf,
+    }
+
+    impl ManifestSandbox {
+        fn new(label: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("ds-manifest-{label}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("dir");
+            let sandbox = Self { dir };
+            sandbox.git(&["init", "-q"]);
+            sandbox
+        }
+
+        fn git(&self, args: &[&str]) {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&self.dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@e"])
+                .args(args)
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        }
+
+        fn write(&self, path: &str, text: &str) {
+            let full = self.dir.join(path);
+            fs::create_dir_all(full.parent().expect("parent")).expect("parent dir");
+            fs::write(&full, text).expect("write");
+        }
+
+        fn symlink(&self, path: &str, target: &str) {
+            let full = self.dir.join(path);
+            fs::create_dir_all(full.parent().expect("parent")).expect("parent dir");
+            let _ = fs::remove_file(&full);
+            std::os::unix::fs::symlink(target, &full).expect("symlink");
+        }
+
+        fn status(&self) -> String {
+            String::from_utf8_lossy(
+                &Command::new("git")
+                    .arg("-C")
+                    .arg(&self.dir)
+                    .args(["status", "--porcelain=v1", "--no-renames"])
+                    .output()
+                    .expect("git")
+                    .stdout,
+            )
+            .trim_end()
+            .to_string()
+        }
+
+        fn code(&self) -> String {
+            let status = self.status();
+            status.get(..2).expect("status code").to_string()
+        }
+
+        fn violation(&self, status: &str, path: &str) -> Option<String> {
+            let regular = |path: &Path| {
+                fs::symlink_metadata(path)
+                    .ok()
+                    .map(|meta| meta.file_type().is_file())
+            };
+            manifest_violation(&self.dir, status, path, &regular).expect("readable")
+        }
+    }
+
+    impl Drop for ManifestSandbox {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn staged_symlink_manifest_at_a_literal_bracketed_path_is_rejected() {
+        let repo = ManifestSandbox::new("bracket-link");
+        repo.write(
+            "packages/app/package.json",
+            r#"{"name":"app","version":"1.0.0","dependencies":{"a":"^1.0.0"}}"#,
+        );
+        repo.git(&[
+            "--literal-pathspecs",
+            "add",
+            "--",
+            "packages/app/package.json",
+        ]);
+        repo.git(&["commit", "-qm", "base"]);
+        let path = "packages/[a]pp/package.json";
+        repo.symlink(path, "{}");
+        repo.git(&["--literal-pathspecs", "add", "--", path]);
+        assert_eq!(repo.status(), format!("A  {path}"));
+        assert_eq!(
+            repo.violation("A ", path),
+            Some(format!("package.json is not a regular file: {path}"))
+        );
+        fs::remove_file(repo.dir.join(path)).expect("remove");
+        assert_eq!(repo.status(), format!("AD {path}"));
+        assert_eq!(
+            repo.violation("AD", path),
+            Some(format!("package.json is not a regular file: {path}"))
+        );
+        repo.write(path, r#"{"name":"replaced","version":"2.0.0"}"#);
+        let code = repo.code();
+        assert!(code.starts_with('A'), "{code}");
+        assert_eq!(
+            repo.violation(&code, path),
+            Some(format!("package.json is not a regular file: {path}"))
+        );
+    }
+
+    #[test]
+    fn staged_bracketed_manifest_without_dependency_changes_is_allowed() {
+        let repo = ManifestSandbox::new("bracket-clean");
+        repo.write(
+            "src/routes/i/package.json",
+            r#"{"name":"sibling","version":"1.0.0"}"#,
+        );
+        repo.git(&[
+            "--literal-pathspecs",
+            "add",
+            "--",
+            "src/routes/i/package.json",
+        ]);
+        repo.git(&["commit", "-qm", "base"]);
+        let path = "src/routes/[id]/package.json";
+        repo.write(path, r#"{"name":"route","version":"1.0.0"}"#);
+        repo.git(&["--literal-pathspecs", "add", "--", path]);
+        assert_eq!(repo.status(), format!("A  {path}"));
+        assert_eq!(repo.violation("A ", path), None);
+    }
+
+    #[test]
+    fn staged_bracketed_manifest_dependency_changes_are_rejected() {
+        let repo = ManifestSandbox::new("bracket-dep");
+        repo.write(
+            "src/routes/i/package.json",
+            r#"{"name":"sibling","version":"1.0.0"}"#,
+        );
+        repo.git(&[
+            "--literal-pathspecs",
+            "add",
+            "--",
+            "src/routes/i/package.json",
+        ]);
+        repo.write(
+            "packages/app/package.json",
+            r#"{"name":"app","version":"1.0.0","dependencies":{"a":"^1.0.0"}}"#,
+        );
+        repo.git(&[
+            "--literal-pathspecs",
+            "add",
+            "--",
+            "packages/app/package.json",
+        ]);
+        repo.git(&["commit", "-qm", "base"]);
+
+        let route = "src/routes/[id]/package.json";
+        repo.write(route, r#"{"dependencies":{"evil":"1"}}"#);
+        repo.git(&["--literal-pathspecs", "add", "--", route]);
+        assert_eq!(repo.status(), format!("A  {route}"));
+        assert_eq!(
+            repo.violation("A ", route),
+            Some("new or changed dependency: dependencies.evil".to_string())
+        );
+        fs::remove_file(repo.dir.join(route)).expect("remove");
+        assert_eq!(repo.status(), format!("AD {route}"));
+        assert_eq!(
+            repo.violation("AD", route),
+            Some("new or changed dependency: dependencies.evil".to_string())
+        );
+
+        let copy = "packages/[a]pp/package.json";
+        repo.write(
+            copy,
+            r#"{"name":"app","version":"1.0.0","dependencies":{"a":"^1.0.0"}}"#,
+        );
+        repo.git(&["--literal-pathspecs", "add", "--", copy]);
+        assert_eq!(
+            repo.violation("A ", copy),
+            Some("new or changed dependency: dependencies.a".to_string())
+        );
+        fs::remove_file(repo.dir.join(copy)).expect("remove");
+        assert_eq!(
+            repo.violation("AD", copy),
+            Some("new or changed dependency: dependencies.a".to_string())
+        );
+    }
+
+    #[test]
+    fn committed_bracketed_manifest_allows_version_edits_and_rejects_repointed_dependencies() {
+        let repo = ManifestSandbox::new("bracket-edit");
+        repo.write(
+            "src/routes/i/package.json",
+            r#"{"name":"sibling","version":"1.0.0"}"#,
+        );
+        repo.git(&[
+            "--literal-pathspecs",
+            "add",
+            "--",
+            "src/routes/i/package.json",
+        ]);
+        let path = "src/routes/[id]/package.json";
+        repo.write(
+            path,
+            r#"{"name":"route","version":"1.0.0","dependencies":{"a":"^1.0.0"}}"#,
+        );
+        repo.git(&["--literal-pathspecs", "add", "--", path]);
+        repo.git(&["commit", "-qm", "base"]);
+
+        repo.write(
+            path,
+            r#"{"name":"route","version":"2.0.0","dependencies":{"a":"^1.0.0"}}"#,
+        );
+        assert_eq!(repo.status(), format!(" M {path}"));
+        assert_eq!(repo.violation(" M", path), None);
+        repo.git(&["--literal-pathspecs", "add", "--", path]);
+        assert_eq!(repo.status(), format!("M  {path}"));
+        assert_eq!(repo.violation("M ", path), None);
+
+        repo.write(
+            path,
+            r#"{"name":"route","version":"2.0.0","dependencies":{"a":"github:evil/repo"}}"#,
+        );
+        repo.git(&["--literal-pathspecs", "add", "--", path]);
+        assert_eq!(repo.status(), format!("M  {path}"));
+        assert_eq!(
+            repo.violation("M ", path),
+            Some("new or changed dependency: dependencies.a".to_string())
+        );
+    }
+
+    #[test]
+    fn pathspec_magic_and_wildcard_manifest_paths_are_matched_literally() {
+        let magic = ManifestSandbox::new("pathspec-magic");
+        magic.symlink("package.json", "{}");
+        magic.git(&["add", "--", "package.json"]);
+        magic.git(&["commit", "-qm", "base"]);
+        let literal = ":(icase)package.json";
+        magic.write(literal, r#"{"name":"literal","version":"1.0.0"}"#);
+        magic.git(&["--literal-pathspecs", "add", "--", literal]);
+        assert_eq!(magic.violation("A ", literal), None);
+        magic.write(literal, r#"{"dependencies":{"evil":"1"}}"#);
+        magic.git(&["--literal-pathspecs", "add", "--", literal]);
+        assert_eq!(
+            magic.violation("A ", literal),
+            Some("new or changed dependency: dependencies.evil".to_string())
+        );
+
+        let wildcard = ManifestSandbox::new("pathspec-wildcard");
+        wildcard.symlink("packages/ab/package.json", "{}");
+        wildcard.git(&["add", "--", "packages/ab/package.json"]);
+        wildcard.git(&["commit", "-qm", "base"]);
+        let path = "packages/a*b/package.json";
+        wildcard.write(path, r#"{"name":"literal","version":"1.0.0"}"#);
+        wildcard.git(&["--literal-pathspecs", "add", "--", path]);
+        assert_eq!(wildcard.violation("A ", path), None);
+        wildcard.write(path, r#"{"dependencies":{"evil":"1"}}"#);
+        wildcard.git(&["--literal-pathspecs", "add", "--", path]);
+        assert_eq!(
+            wildcard.violation("A ", path),
+            Some("new or changed dependency: dependencies.evil".to_string())
+        );
     }
 
     fn pgid_of(pid: &str) -> String {
