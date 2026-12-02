@@ -135,12 +135,13 @@ EVID=~/.local/state/dev-evidence/<task> "$SKILL/scripts/gate.sh" <plan|review|se
 Reviewers check the claimed tier against the diff; under-classified is `important` and re-enters at the correct tier. Never resume a gate session; `fail` is valid.
 
 **Verdict rules:**
-- A gate passes only with `verdict: "pass"`, zero `important` findings and the exact 40-character head SHA in the file name and `head_sha` (every Gated tier and round; never `review-r2.json`-style names); outside-repo gates use the diff's 64-character sha256.
-- `important` findings are fixed through `implement.sh --step fix-<gate>-r<n> --notes <findings>`, re-verified (step 6), then re-reviewed by a fresh `gate.sh` child with the full packet plus `## Changes since the last round`: the last key, the delta and each finding's fix or reason. Later rounds add `important` only for that code, an unresolved fix, an under-classified tier or an exploitable security issue; other unchanged-code issues are `pre-existing`.
-- Any new commit after a pass invalidates it; re-review the delta for the new head.
-- After round 3, rethink: a new Planner plan (step 3), then build and gate it; a Low task at the cap becomes Medium and the turn continues. If that fails 3 more rounds, run the epoch rule; a fail records the gate blocked in `PROGRESS.md` and you finish other work.
-- **Epoch rule.** A new plan epoch needs a passing `epoch` gate. After a `review` or `security` block at the cap, write facts-only `EVID/epoch.md` and `EVID/packet-epoch.md`, then run a fresh Reviewer via `gate.sh epoch <medium|high> --record`. Pass authorizes one epoch: rounds restart, a new plan precedes review; `fail` is final, `blocked gate`. At most 2 per EVID, then `blocked` exit 3; never open a new EVID to dodge a block.
-- Rounds are counted per gate from EVID/gates.log across all sessions; a blocker counts only after every route listed by the task or user has actually been tried and recorded under "Routes tried:" in PROGRESS.md.
+- A gate passes only with `verdict: "pass"`, zero `important` findings and the 40-character head SHA in the file name and `head_sha` (every tier and round; never `review-r2.json`); outside-repo gates use the diff's 64-char sha256.
+- `important` findings are fixed through `implement.sh --step fix-<gate>-r<n> --notes <findings>`, re-verified, then re-reviewed by a fresh `gate.sh` child with the packet plus `## Changes since the last round`: last key, delta and each finding's fix or reason. Later rounds add `important` only for that code, an unresolved fix, an under-classified tier or an exploitable security issue; other unchanged-code issues are `pre-existing`.
+- **Nits (3-layer):** fail rounds bundle clear in-scope nits; nits never escalate; High-tier post-pass ships as-is (`Deferred nits`); pre-CI Low/Medium with round budget left: <=1 `polish-nits` pass + 1 delta review ignoring new nits; see `reference.md`.
+- Any commit after a pass invalidates it; re-review it.
+- After round 3, rethink: a new Planner plan (step 3), then build and gate it; a capped Low task becomes Medium and the turn continues. If that fails 3 more rounds, run the epoch rule; a fail records the block in `PROGRESS.md`; finish other work.
+- **Epoch rule.** A new plan epoch needs a passing `epoch` gate. After a `review`/`security` block at the cap, write facts-only `EVID/epoch.md` and `EVID/packet-epoch.md`, then run a fresh Reviewer via `gate.sh epoch <medium|high> --record`. Pass authorizes one epoch: rounds restart, a new plan precedes review; `fail` is final, `blocked gate`. At most 2 per EVID, then `blocked` exit 3; never open a new EVID to dodge it.
+- Rounds are counted per gate from EVID/gates.log across sessions; a blocker counts only after every listed route is tried and recorded under "Routes tried:" in PROGRESS.md.
 
 ## 8. Deliver Gated tasks through PRs (merge gate, MUST)
 
