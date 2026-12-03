@@ -11,13 +11,13 @@ under its 5 MB limit.
 ## Commands
 
 ```sh
-cargo test --manifest-path crates/ds-agent-docs/Cargo.toml  # Rust CLI tests
+cargo test --manifest-path crates/ds-agent-docs/Cargo.toml --locked  # Rust CLI tests
 cargo clippy --manifest-path crates/ds-agent-docs/Cargo.toml --all-targets -- -D warnings  # Rust lint gate
-cargo fmt --manifest-path crates/ds-agent-docs/Cargo.toml --check  # Rust formatting gate
-cargo install --path crates/ds-agent-docs  # install the ds-agent-docs CLI from this checkout
+cargo fmt --manifest-path crates/ds-agent-docs/Cargo.toml --all --check  # Rust formatting gate
+cargo install --locked --path crates/ds-agent-docs  # install the ds-agent-docs CLI from this checkout
 cargo test --manifest-path crates/ds-skills/Cargo.toml --locked  # ds-skills CLI tests (pure Rust)
 cargo clippy --manifest-path crates/ds-skills/Cargo.toml --all-targets -- -D warnings  # ds-skills lint gate
-cargo fmt --manifest-path crates/ds-skills/Cargo.toml --check  # ds-skills formatting gate
+cargo fmt --manifest-path crates/ds-skills/Cargo.toml --all --check  # ds-skills formatting gate
 cargo install --locked --path crates/ds-skills  # install the ds-skills CLI from this checkout
 bash skills/ds-dev-protocol/tests/smoke.sh  # ds-dev-protocol smoke tests (fake CLIs)
 ds-skills routing --skill-dir skills/ds-dev-protocol check  # routing.json vs its derived files: 0 in sync, 1 drifted
@@ -75,7 +75,9 @@ up as `Only in ~/.agents/skills/<name>` and are expected; any other difference i
 
 ```text
 skills/ds-consolidate/    SKILL.md, task-profile.json (plan/review prompt profiles)
-skills/ds-deps-upgrade/           SKILL.md, README.md, references/ (ecosystems.md, fresh-context-tasks.md)
+skills/ds-deps-upgrade/           SKILL.md, README.md, references/ (ecosystems.md, fresh-context-tasks.md,
+                          javascript.md, parallelism.md, report-schema.md, safety.md,
+                          verification.md, workflow.md)
 skills/ds-dev-protocol/       SKILL.md, routing.json, reference.md, review-gate-brief.md, plan-gate-brief.md,
                           implementer-brief.md, plan-schema.json, review-schema.json, opencode/,
                           scripts/ (gate.sh, implement.sh, ds-skills.sh, build-packet.sh,
@@ -93,8 +95,9 @@ skills/ds-storage-audit/           SKILL.md, references/ (os-locations.md, safet
 crates/ds-agent-docs/             Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, audit/, collect/,
                           git.rs, redact.rs, repo.rs)
 crates/ds-skills/                Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, pyjson.rs, pytext.rs,
-                          routing.rs, task_protocol.rs, review_task.rs, depup.rs, depup/, gate.rs,
-                          implement.rs, premerge.rs, evals.rs), tests/ (pyjson_tests.rs, evals_tests.rs,
+                          pyargparse.rs, wordtable.rs, routing.rs, task_protocol.rs, review_task.rs,
+                          depup.rs, depup/, gate.rs, implement.rs, premerge.rs, evals.rs),
+                          tests/ (pyjson_tests.rs, evals_tests.rs,
                           skill_contracts.rs, task_protocol_tests.rs, review_task_tests.rs, fixtures/,
                           depup_support/, depup_*.rs)
 ```
@@ -105,11 +108,11 @@ crates/ds-skills/                Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, 
 
 ## Invariants
 
-- `ds-skills review-task` (`crates/ds-skills/src/review_task.rs`) is the primary fresh-context
-  plan/review helper for `ds-consolidate` and `ds-ui-overhaul`; it resolves sibling skills as
-  `<parent>/<skill>/task-profile.json`. `ds-consolidate` and `ds-ui-overhaul` depend on that, so the three
-  folders (`ds-deps-upgrade`, `ds-consolidate`, `ds-ui-overhaul`) stay siblings and keep their names. No other
-  skill loads `task-profile.json`.
+- `ds-skills review-task` (`crates/ds-skills/src/review_task.rs`) is a standalone Rust subcommand
+  that resolves `<skills_root>/<skill>/task-profile.json` by skill folder name, where `<skills_root>`
+  is `AGENT_TASK_SKILLS_DIR`, the repository's `skills/`, or `~/.agents/skills`; `ds-consolidate` and
+  `ds-ui-overhaul` keep their folder names under `skills/` (and `~/.agents/skills/`) because their
+  profiles are found that way. No other skill loads `task-profile.json`.
 - `SKILL.md` frontmatter keeps `name` (matching the `ds-*` folder name) and `description`;
   `ds-deps-upgrade` also declares `allowed-tools`, `license` and `disable-model-invocation`.
 - Skills under `skills/` are text-only (Markdown, JSON and POSIX shell). `crates/ds-agent-docs/` and
@@ -137,9 +140,9 @@ crates/ds-skills/                Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, 
 
 - Run the `ds-skills` tests after touching any `task-profile.json`; they validate the `ds-consolidate`
   and `ds-ui-overhaul` profiles.
-- Run `cargo test`, `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` after touching
+- Run `cargo test --locked`, `cargo clippy --all-targets -- -D warnings` and `cargo fmt --all --check` after touching
   `crates/ds-agent-docs`.
-- Run `cargo test`, `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` after touching
+- Run `cargo test --locked`, `cargo clippy --all-targets -- -D warnings` and `cargo fmt --all --check` after touching
   `crates/ds-skills`.
 - Run `bash skills/ds-dev-protocol/tests/smoke.sh` after touching `ds-dev-protocol` scripts or tests.
 - Keep documentation accurate to the code: file names, commands and flags.
