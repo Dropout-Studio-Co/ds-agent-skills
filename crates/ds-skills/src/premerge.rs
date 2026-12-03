@@ -25,6 +25,8 @@ use crate::routing;
 
 const RANK: [(&str, u8); 3] = [("low", 0), ("medium", 1), ("high", 2)];
 
+const AGENT_CONFIG_LOW_REFUSAL_REASON: &str = "agent config changed: tier must be at least medium";
+
 const FIELDS: [&str; 27] = [
     "ts",
     "engine",
@@ -368,6 +370,26 @@ impl Evidence {
             || self
                 .first_plan_after
                 .is_some_and(|after| index as i64 > after as i64)
+    }
+
+    /// The refusal `gate.sh` logs when an agent-config change forces the tier up
+    /// from Low. It replaces the Low review in the raised-from-Low chronology,
+    /// so every identity field is checked exactly and any missing one fails
+    /// closed.
+    fn is_agent_config_low_review_refusal(&self, index: usize, row: &Value) -> bool {
+        let text = |field: &str| row.get(field).and_then(Value::as_str);
+        let session = text("session_id").unwrap_or("");
+        let parent = text("parent_thread_id").unwrap_or("");
+        self.live(index)
+            && text("gate") == Some("review")
+            && text("tier") == Some("low")
+            && text("status") == Some("invalid")
+            && text("reason") == Some(AGENT_CONFIG_LOW_REFUSAL_REASON)
+            && text("engine") == Some("t3-delegate")
+            && !or_str(row.get("key")).is_empty()
+            && !session.is_empty()
+            && !parent.is_empty()
+            && session != parent
     }
 
     fn fileof(&self, row: &Value, gate: &str) -> Option<PathBuf> {
@@ -1078,11 +1100,16 @@ impl Evidence {
             laid && low("plan").iter().any(|(stamp, row)| {
                 stamp.is_some_and(|stamp| stamp <= earliest)
                     && self.prov(row, "plan", Some("low"), false).is_none()
-            }) && low("review").iter().any(|(stamp, row)| {
+            }) && (low("review").iter().any(|(stamp, row)| {
                 stamp.is_some_and(|stamp| {
                     earliest <= stamp && plan_ts.is_some_and(|plan| stamp <= plan)
                 }) && self.prov(row, "review", Some("low"), false).is_none()
-            }) && res.values().all(|(stamp, _)| {
+            }) || self.rows.iter().any(|(index, row)| {
+                self.is_agent_config_low_review_refusal(*index, row)
+                    && self.ep(row).is_some_and(|stamp| {
+                        earliest <= stamp && plan_ts.is_some_and(|plan| stamp <= plan)
+                    })
+            })) && res.values().all(|(stamp, _)| {
                 stamp.is_some_and(|stamp| plan_ts.is_some_and(|plan| plan <= stamp))
             });
         if excused {
@@ -1469,5 +1496,152 @@ pub fn cli(skill_dir: &Path, args: &[String]) -> u8 {
             eprintln!("premerge_lib.py: unknown command {other}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn evidence(epoch: i64, first_plan_after: Option<usize>) -> Evidence {
+        Evidence {
+            cfg: Value::Object(Map::new()),
+            evid: PathBuf::new(),
+            key: "head".to_string(),
+            tier: "medium".to_string(),
+            base: String::new(),
+            mode: "repo".to_string(),
+            rows: Vec::new(),
+            plans: Vec::new(),
+            epoch,
+            first_plan_after,
+            plan_ts: None,
+            plan_row: None,
+            task_rank: 1,
+            fatal: std::cell::RefCell::new(None),
+        }
+    }
+
+    /// The exact row `gate.sh` leaves behind when an agent-config change forces
+    /// the tier up from Low: identity fields only, no gate file or provenance.
+    fn refusal() -> Value {
+        serde_json::json!({
+            "ts": "2026-11-03T00:00:00Z",
+            "engine": "t3-delegate",
+            "provenance_mode": "",
+            "gate": "review",
+            "tier": "low",
+            "round": 1,
+            "key": "head",
+            "base_ref": "",
+            "base_sha": "",
+            "diff_sha256": "",
+            "head_sha": "head",
+            "facts_sha256": "",
+            "route": "",
+            "model": "",
+            "effort": "",
+            "session_id": "child-1",
+            "parent_thread_id": "parent-1",
+            "account": "",
+            "driver_kind": "",
+            "verdict": "",
+            "status": "invalid",
+            "reason": AGENT_CONFIG_LOW_REFUSAL_REASON,
+            "file": "",
+            "file_sha256": ""
+        })
+    }
+
+    fn with(field: &str, value: Value) -> Value {
+        let mut row = refusal();
+        row[field] = value;
+        row
+    }
+
+    #[test]
+    fn accepts_gateshaped_agent_config_low_review_refusal() {
+        assert!(evidence(-1, None).is_agent_config_low_review_refusal(0, &refusal()));
+    }
+
+    #[test]
+    fn rejects_a_refusal_from_another_gate() {
+        assert!(
+            !evidence(-1, None)
+                .is_agent_config_low_review_refusal(0, &with("gate", Value::from("security")))
+        );
+    }
+
+    #[test]
+    fn rejects_a_refusal_from_another_tier() {
+        assert!(
+            !evidence(-1, None)
+                .is_agent_config_low_review_refusal(0, &with("tier", Value::from("medium")))
+        );
+    }
+
+    #[test]
+    fn rejects_a_refusal_with_another_status() {
+        assert!(
+            !evidence(-1, None)
+                .is_agent_config_low_review_refusal(0, &with("status", Value::from("ok")))
+        );
+    }
+
+    #[test]
+    fn rejects_a_refusal_with_an_unrelated_reason() {
+        assert!(!evidence(-1, None).is_agent_config_low_review_refusal(
+            0,
+            &with("reason", Value::from("some other refusal")),
+        ));
+    }
+
+    #[test]
+    fn rejects_a_refusal_without_an_engine() {
+        assert!(
+            !evidence(-1, None)
+                .is_agent_config_low_review_refusal(0, &with("engine", Value::from("")))
+        );
+    }
+
+    #[test]
+    fn rejects_a_refusal_without_a_key() {
+        assert!(
+            !evidence(-1, None)
+                .is_agent_config_low_review_refusal(0, &with("key", Value::from("")))
+        );
+    }
+
+    #[test]
+    fn rejects_a_refusal_without_a_session_id() {
+        assert!(
+            !evidence(-1, None)
+                .is_agent_config_low_review_refusal(0, &with("session_id", Value::from("")),)
+        );
+    }
+
+    #[test]
+    fn rejects_a_refusal_without_a_parent_thread_id() {
+        assert!(
+            !evidence(-1, None)
+                .is_agent_config_low_review_refusal(0, &with("parent_thread_id", Value::from("")),)
+        );
+    }
+
+    #[test]
+    fn rejects_a_refusal_whose_session_equals_its_parent() {
+        let mut row = refusal();
+        row["parent_thread_id"] = row["session_id"].clone();
+        assert!(!evidence(-1, None).is_agent_config_low_review_refusal(0, &row));
+    }
+
+    #[test]
+    fn rejects_a_refusal_before_an_active_epoch_reset() {
+        assert!(!evidence(4, Some(4)).is_agent_config_low_review_refusal(4, &refusal()));
+    }
+
+    #[test]
+    fn accepts_a_refusal_after_an_active_epoch_reset() {
+        assert!(evidence(4, Some(4)).is_agent_config_low_review_refusal(5, &refusal()));
     }
 }
