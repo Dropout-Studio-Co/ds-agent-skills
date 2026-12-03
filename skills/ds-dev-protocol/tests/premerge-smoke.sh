@@ -251,6 +251,35 @@ lowts() { local p=$E/gates.log ts=$1
 barelow() { local p=$E/gates.log
   jq -c 'if .tier=="low" then .engine="" | .provenance_mode="" | .route="" | .model="" | .account="" else . end' "$p" > "$p.tmp" && mv "$p.tmp" "$p"
 }
+# bareplan EV: clear only the Low plan's provenance, keeping a valid refusal.
+bareplan() { local p=$E/gates.log
+  jq -c 'if .gate=="plan" and .tier=="low" then .engine="" | .provenance_mode="" | .route="" | .model="" | .account="" else . end' "$p" > "$p.tmp" && mv "$p.tmp" "$p"
+}
+# droplowplan EV: remove the Low plan row so only the raised plan remains.
+droplowplan() { local p=$E/gates.log
+  jq -c 'select(.gate!="plan" or .tier!="low")' "$p" > "$p.tmp" && mv "$p.tmp" "$p"
+}
+# refusal EV [k=v ...]: append the row gate.sh logs when an agent-config change forces the tier up from Low.
+AGENTCFG='agent config changed: tier must be at least medium'
+refusal() { local ev=$1 n; shift; n=$((RS + 1)); RS=$n
+  local row kv k v parsed
+  row=$(jq -cn --arg sid "child-$n" --arg reason "$AGENTCFG" --arg key "$H" \
+    '{ts:"2026-11-03T00:00:00Z",engine:"t3-delegate",provenance_mode:"",gate:"review",tier:"low",round:1,key:$key,base_ref:"",base_sha:"",diff_sha256:"",head_sha:$key,facts_sha256:"",route:"",model:"",effort:"",session_id:$sid,parent_thread_id:"parent-1",account:"",driver_kind:"",input_tokens:0,output_tokens:0,cost_usd:0,verdict:"",status:"invalid",reason:$reason,file:"",file_sha256:""}')
+  for kv in "$@"; do
+    k=${kv%%=*}; v=${kv#*=}; parsed=$(json_or_string "$v")
+    row=$(printf '%s' "$row" | jq -c --arg k "$k" --argjson v "$parsed" '.[$k]=$v')
+  done
+  printf '%s\n' "$row" >> "$ev/gates.log"
+}
+# agentref EV TIER [k=v ...]: a Low->TIER raise excused by the gate.sh agent-config Low review refusal.
+agentref() { local n=$1 target=$2; shift 2; E=$T/$n; rm -rf "$E"; mkdir -p "$E"; local fs f
+  printf 'facts\n' > "$E/facts.md"; fs=$(shasum -a 256 "$E/facts.md" | awk '{print $1}')
+  printf 'Tier: %s\n' "$target" > "$E/PLAN.md"; printf 'Tier: %s\n' "$target" > "$E/tier-recheck-$H.md"
+  row "$E" plan "$fs" low ok pass "" "ts=2026-10-30T00:00:00Z"
+  refusal "$E" "$@"
+  f=$(gf "$E" plan "$fs" pass '[]' "$target"); row "$E" plan "$fs" "$target" ok pass "$f" "facts_sha256=$fs" "ts=2026-11-05T00:00:00Z"
+  f=$(gf "$E" review "$H" pass '[]' "$target"); rowb "$E" review "$H" "$target" ok pass "$f" "ts=2026-11-10T00:00:00Z"
+  if [ "$target" = high ]; then f=$(gf "$E" security "$H" pass '[]' high); rowb "$E" security "$H" high ok pass "$f" "ts=2026-11-10T00:00:00Z"; fi; }
 raised raised-ok; pm_reset; pmrun "$E" "$R" 1
 chk "raised-from-Low passes" bash -c "[ $PRC = 0 ] && grep -q 'raised from Low' '$T/pm.out'"
 raised raised-no lowreview; pm_reset; pmrun "$E" "$R" 1
@@ -259,6 +288,24 @@ raised raised-pre; lowts 2026-10-31T00:00:00Z; pm_reset; pmrun "$E" "$R" 1
 chk "refuse:pre-code Low review" bash -c "[ $PRC = 1 ] && grep -q 'code before plan' '$T/pm.out' && [ \$(grep -cE 'pr (edit|merge)' '$T/calls.log') = 0 ]"
 raised raised-forged; barelow; pm_reset; pmrun "$E" "$R" 1
 chk "refuse:forged bare Low rows" bash -c "[ $PRC = 1 ] && grep -q 'code before plan' '$T/pm.out'"
+# agent-config refusal substitutes for the Low review only when every identity field holds.
+agentref raised-agent-medium medium; pm_reset; pmrun "$E" "$R" 1
+chk "raised-from-Low agent-config refusal (Medium) passes" bash -c "[ $PRC = 0 ] && grep -q 'raised from Low' '$T/pm.out'"
+agentref raised-agent-high high; pm_reset; pmrun "$E" "$R" 1
+chk "raised-from-Low agent-config refusal (High) passes" bash -c "[ $PRC = 0 ] && grep -q 'raised from Low' '$T/pm.out'"
+agentref raised-agent-reason medium reason=unrelated; pm_reset; pmrun "$E" "$R" 1
+chk "refuse:agent-config refusal with an unrelated invalid reason" bash -c "[ $PRC = 1 ] && grep -q 'code before plan' '$T/pm.out' && [ \$(grep -cE 'pr (edit|merge)' '$T/calls.log') = 0 ]"
+agentref raised-agent-pre medium ts=2026-10-31T00:00:00Z; pm_reset; pmrun "$E" "$R" 1
+chk "refuse:pre-code agent-config refusal" bash -c "[ $PRC = 1 ] && grep -q 'code before plan' '$T/pm.out' && [ \$(grep -cE 'pr (edit|merge)' '$T/calls.log') = 0 ]"
+agentref raised-agent-post medium ts=2026-11-06T00:00:00Z; pm_reset; pmrun "$E" "$R" 1
+chk "refuse:post-raised-plan agent-config refusal" bash -c "[ $PRC = 1 ] && grep -q 'code before plan' '$T/pm.out' && [ \$(grep -cE 'pr (edit|merge)' '$T/calls.log') = 0 ]"
+for spec in 'engine=""' 'key=""' 'session_id=""' 'parent_thread_id=""' 'session_id=parent-1'; do
+  agentref "raised-agent-forged-${spec%%=*}" medium "$spec"; pm_reset; pmrun "$E" "$R" 1
+  chk "refuse:forged bare agent-config refusal ($spec)" bash -c "[ $PRC = 1 ] && grep -q 'code before plan' '$T/pm.out'"; done
+agentref raised-agent-bareplan medium; bareplan; pm_reset; pmrun "$E" "$R" 1
+chk "refuse:agent-config refusal with a bare Low plan" bash -c "[ $PRC = 1 ] && grep -q 'code before plan' '$T/pm.out'"
+agentref raised-agent-noplan medium; droplowplan; pm_reset; pmrun "$E" "$R" 1
+chk "refuse:agent-config refusal without a Low plan" bash -c "[ $PRC = 1 ] && grep -q 'code before plan' '$T/pm.out'"
 R=$R0 H=$H0
 # --- epoch integrity: denied, ceiling, missing fresh plan, missing file
 epoch_case() { base_ev "$1" high "$H"; local f
