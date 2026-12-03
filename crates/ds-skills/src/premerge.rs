@@ -386,7 +386,7 @@ impl Evidence {
             && text("status") == Some("invalid")
             && text("reason") == Some(AGENT_CONFIG_LOW_REFUSAL_REASON)
             && text("engine") == Some("t3-delegate")
-            && !or_str(row.get("key")).is_empty()
+            && text("key").is_some_and(|key| !key.is_empty())
             && !session.is_empty()
             && !parent.is_empty()
             && session != parent
@@ -1610,6 +1610,13 @@ mod tests {
             !evidence(-1, None)
                 .is_agent_config_low_review_refusal(0, &with("key", Value::from("")))
         );
+    }
+
+    #[test]
+    fn rejects_a_refusal_whose_key_is_not_a_string() {
+        for key in [serde_json::json!(true), serde_json::json!(1)] {
+            assert!(!evidence(-1, None).is_agent_config_low_review_refusal(0, &with("key", key)));
+        }
     }
 
     #[test]
