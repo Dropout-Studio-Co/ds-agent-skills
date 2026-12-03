@@ -12,8 +12,9 @@ platform- or domain-specific detail. Keep the change inside the skill it belongs
 ## Invariants
 
 - **Folder names are the skill names.** All skills use lowercase `ds-*` names. `ds-consolidate`
-  and `ds-ui-overhaul` resolve `ds-skills review-task` and their own `task-profile.json` from their
-  location. Renaming or splitting `skills/ds-deps-upgrade` breaks both.
+  and `ds-ui-overhaul` rely on the `ds-skills review-task` CLI and their own `task-profile.json`,
+  which it resolves by folder name under the skills root (`AGENT_TASK_SKILLS_DIR`, the repository's
+  `skills/`, or `~/.agents/skills`).
 - **Skills stay self-contained.** A folder must work when copied alone into a global skills root,
   except for the shared fresh-context task helper above.
 - **Frontmatter stays valid.** Every `SKILL.md` keeps `name` and `description`; the description
