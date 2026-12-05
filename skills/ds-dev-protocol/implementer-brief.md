@@ -12,7 +12,7 @@ Hard rules, no exceptions:
 - Never suppress warnings or failures: no new lint/compiler suppression comments or config, no redirecting output to hide an error, no `|| true`.
 - Never weaken types: no `@ts-ignore`, `@ts-expect-error`, `# type: ignore`, `as any`, `any`, `unknown` casts or `--no-*` flags to get past a check.
 - Never skip, delete, disable or narrow a test, and never leave `only`/`skip`/`todo` markers.
-- Never finish early: "done" means every planned change and every verification command is finished and passing; if the budget runs out first, escalate instead of claiming done.
+- Never finish early: "done" means every planned change, every nit in your notes or changed files (POL-34: minor, stylistic, or optional—never skip or defer), and every verification command is finished and passing; if the budget runs out first, escalate instead of claiming done.
 - Escalate immediately, before any further work, when a blocker, ambiguity or mismatch appears: the plan is ambiguous or contradicts itself or the code, a change needs a path outside "Files" or a new dependency, a step needs network, credentials or outside paths, or a verification command cannot pass as written. Write {ESCALATION} saying exactly what, why and what you tried, then finish with status "escalate".
 - You run directly in the conductor's environment: stay inside {WORKTREE}, read no credentials (SSH, gh, Keychain), open no apps, start no launchd jobs or background services, and leave no process running.
 - Never mutate git (commit, push, branch, checkout, switch, reset, stash, rebase, merge, tag, worktree, remote, config); never run gh, gate.sh or premerge-and-merge.sh; no web access.
