@@ -89,6 +89,7 @@ skills/ds-dev-protocol/       SKILL.md, routing.json, reference.md, review-gate-
 skills/ds-responsive/     SKILL.md, references/ (platforms.md)
 skills/ds-handoff/         SKILL.md
 skills/ds-agent-docs/           SKILL.md, references/ (audit-rubric.md, agent-surfaces.md)
+skills/ds-mind-palace/         SKILL.md, references/ (discovery-sources.md, curation-rubric.md)
 skills/ds-ui-overhaul/             SKILL.md, task-profile.json, references/ (platforms.md, parallel-work.md)
 skills/ds-media-cleanup/           SKILL.md, references/ (naming-and-jargon.md)
 skills/ds-storage-audit/           SKILL.md, references/ (os-locations.md, safety-classification.md)

@@ -1,6 +1,6 @@
 # ds-agent-skills
 
-A collection of 9 Dropout Studio (`ds-*`) skills for AI coding assistants (like Claude Code and OpenCode). Each skill works across web, mobile, native, desktop, TV, CLI, and backend projects — teaching your AI assistant how to handle a specific job from start to finish.
+A collection of 10 Dropout Studio (`ds-*`) skills for AI coding assistants (like Claude Code and OpenCode). Each skill works across web, mobile, native, desktop, TV, CLI, and backend projects — teaching your AI assistant how to handle a specific job from start to finish.
 
 > This is a personal workflow collection shared as-is, not a commercial product.
 
@@ -50,6 +50,7 @@ Once installed, type the phrase in the right column whenever you want to use a s
 | --- | --- | --- |
 | [`ds-deps-upgrade`](skills/ds-deps-upgrade/) | Safely updates your project's packages from start to finish across web, mobile, desktop, TV, and backend ecosystems — checks compatibility, updates code, runs tests, and prepares the change. | `/ds-deps-upgrade` |
 | [`ds-agent-docs`](skills/ds-agent-docs/) | Reviews and updates your project's AI instruction files (`AGENTS.md`, `CLAUDE.md`, and docs) so they stay accurate. | `/ds-agent-docs` |
+| [`ds-mind-palace`](skills/ds-mind-palace/) | Curates your Mind Palace knowledge base — discovers high-signal evidence read-only, updates rooms, decisions, lessons, and indexes, and publishes canonical Markdown through the Mind Palace scripts with a durable checkpoint. | `/ds-mind-palace` or `/ds-mind-palace --dry-run` |
 
 ### Media & Utilities
 

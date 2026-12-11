@@ -253,6 +253,7 @@ fn all_skills_follow_ds_naming_and_valid_frontmatter() {
         "ds-ui-overhaul",
         "ds-media-cleanup",
         "ds-storage-audit",
+        "ds-mind-palace",
     ]
     .into_iter()
     .collect();
@@ -291,6 +292,7 @@ fn all_non_exception_skills_are_model_and_harness_agnostic() {
         "ds-handoff",
         "ds-agent-docs",
         "ds-storage-audit",
+        "ds-mind-palace",
     ];
     let skills = skills_dir();
     for skill in non_exception {
@@ -331,6 +333,348 @@ fn all_non_exception_skills_are_model_and_harness_agnostic() {
         assert!(text.contains("ds-dev-protocol"), "ds-handoff");
         assert!(text.contains("explicitly invoked"), "ds-handoff");
     }
+}
+
+#[test]
+fn mind_palace_skill_contract() {
+    let skills = skills_dir();
+    let root = skills.join("ds-mind-palace");
+    let skill_md = root.join("SKILL.md");
+    assert!(
+        skill_md.is_file(),
+        "skills/ds-mind-palace/SKILL.md is missing"
+    );
+
+    let text = read(&skill_md);
+    assert!(text.starts_with("---\n"), "SKILL.md needs YAML frontmatter");
+    let sections: Vec<&str> = text.splitn(3, "---\n").collect();
+    assert_eq!(
+        sections.len(),
+        3,
+        "SKILL.md needs a closed YAML frontmatter block"
+    );
+    let front = sections[1];
+    let body = sections[2];
+    assert!(front.contains("name: ds-mind-palace\n"));
+    assert!(
+        Regex::new(r"(?m)^argument-hint:\s*\S")
+            .expect("argument-hint regex")
+            .is_match(front)
+    );
+    assert!(
+        Regex::new(r"(?m)^license:\s*MIT\s*$")
+            .expect("license regex")
+            .is_match(front)
+    );
+    let description = Regex::new(r"(?m)^description:\s*(.+)$")
+        .expect("description regex")
+        .captures(front)
+        .expect("description is required")
+        .get(1)
+        .expect("description group")
+        .as_str()
+        .trim()
+        .to_string();
+    assert!(!description.is_empty(), "description must not be empty");
+    assert!(
+        description.chars().count() <= 1024,
+        "description must stay under 1024 characters"
+    );
+    assert!(
+        !front.contains("disable-model-invocation"),
+        "mind-palace curation is model-invoked"
+    );
+    assert!(
+        body.lines().count() <= 500,
+        "SKILL.md body must stay under 500 lines"
+    );
+
+    // The skill is text-only: exactly three Markdown files, no symlink,
+    // script, manifest or binary anywhere below the skill root.
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut relative: Vec<String> = Vec::new();
+    let mut stack = vec![root.clone()];
+    while let Some(directory) = stack.pop() {
+        for entry in fs::read_dir(&directory).expect("skill directory") {
+            let entry = entry.expect("skill entry");
+            let path = entry.path();
+            assert!(
+                !is_symlink(&path),
+                "symlink inside the skill: {}",
+                path.display()
+            );
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "__pycache__" {
+                continue;
+            }
+            let meta = fs::metadata(&path).expect("metadata");
+            if meta.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            assert!(
+                meta.is_file() && name.ends_with(".md"),
+                "the skill must ship Markdown only: {}",
+                path.display()
+            );
+            relative.push(
+                path.strip_prefix(&root)
+                    .expect("skill-relative path")
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+            );
+            files.push(path);
+        }
+    }
+    relative.sort();
+    assert_eq!(
+        relative,
+        vec![
+            "SKILL.md",
+            "references/curation-rubric.md",
+            "references/discovery-sources.md",
+        ],
+        "the skill ships SKILL.md plus exactly the two reference files"
+    );
+
+    let skill_root = realpath(&root);
+    for path in &files {
+        let markdown = read(path);
+        for target in link_targets(&markdown) {
+            let resolved = realpath(&path.parent().expect("markdown parent").join(&target));
+            assert!(
+                resolved == skill_root || resolved.starts_with(&skill_root),
+                "{} links outside the skill: {target}",
+                path.display()
+            );
+            assert!(
+                resolved.exists(),
+                "{} has a broken link: {target}",
+                path.display()
+            );
+        }
+    }
+    assert!(
+        body.contains("references/discovery-sources.md"),
+        "SKILL.md must disclose references/discovery-sources.md"
+    );
+    assert!(
+        body.contains("references/curation-rubric.md"),
+        "SKILL.md must disclose references/curation-rubric.md"
+    );
+
+    // The sync refuses to push home paths and token-like strings.
+    let leak = Regex::new(&format!(
+        "{}|/home/|sk-ant-|ghp_|gho_|github_pat_|AKIA[0-9A-Z]{{16}}|xox[abpr]-|-----BEGIN [A-Z ]*PRIVATE KEY-----",
+        concat!("/", "Users/")
+    ))
+    .expect("leak regex");
+    for path in &files {
+        let content = read(path);
+        if let Some(found) = leak.find(&content) {
+            panic!(
+                "{} leaks a home path or secret-like value: {:?}",
+                path.strip_prefix(&skills).unwrap_or(path).display(),
+                found.as_str()
+            );
+        }
+    }
+
+    let discovery = read(&root.join("references/discovery-sources.md"));
+    let rubric = read(&root.join("references/curation-rubric.md"));
+    let haystack = format!("{text}\n{discovery}\n{rubric}").to_lowercase();
+
+    // Checkpoint, concurrency and publish semantics are non-negotiable.
+    for required in [
+        "~/.local/state/mind-palace/curation-checkpoint.json",
+        "schema_version",
+        "0600",
+        "run_started_at",
+        "curation.lock",
+        "stale",
+        "atomic",
+        "origin/main",
+        "last_updated_at",
+        "mind_palace_head",
+        "repos_scanned",
+        "partial_skips",
+        "scripts/mind-palace-sync",
+        "scripts/palace",
+        "scripts/validate-mind-palace",
+        "publish",
+        "resume",
+        "read-only",
+        "initial",
+        "incremental",
+        "targeted",
+        "--dry-run",
+        "corrupt",
+        "clock skew",
+        "future-dated",
+        "untrusted",
+    ] {
+        assert!(
+            haystack.contains(required),
+            "the skill must define the mind-palace invariant: {required}"
+        );
+    }
+    assert!(
+        haystack.contains(
+            "never use raw git pull, git push, force push, git reset, git stash, or hook-skipping flags such as --no-verify"
+        ),
+        "the skill must forbid raw Git transport, history rewriting and hook skipping"
+    );
+
+    // `scripts/palace consolidate` mutates: it is never one of the read-only evidence queries.
+    let tooling = segment(&text, "## Tooling", "## 1.");
+    let read_only = tooling
+        .lines()
+        .find(|line| line.contains("`scripts/palace`"))
+        .expect("Tooling must document the read-only scripts/palace queries");
+    assert!(
+        !read_only.contains("consolidate"),
+        "scripts/palace consolidate must not be listed as a read-only query"
+    );
+    assert!(
+        !tooling.contains("handoff --json"),
+        "scripts/palace handoff takes no --json flag"
+    );
+    for required in [
+        "`scripts/palace consolidate` is mutating",
+        "even with `--dry-run` it mutates local state under `~/.local/state/mind-palace/`",
+        "acquires `consolidate.lock`",
+        "moves malformed `inbox/*.json` into `failed/`",
+        "updates `consolidate.json` when no valid events exist",
+        "Never run `scripts/palace consolidate` or `scripts/palace consolidate --dry-run` during read-only discovery or a `--dry-run`",
+        "inspect `~/.local/state/mind-palace/inbox/` read-only or run `scripts/palace health --json` instead",
+        "run `consolidate` only in the write/reconcile phase when staged captures are pending",
+    ] {
+        assert!(
+            tooling.contains(required),
+            "Tooling must state the mutating consolidate contract: {required}"
+        );
+    }
+
+    // Git reconciliation is mandatory before a write and never replaced by a health check.
+    let reconcile = segment(&text, "## 4. Reconcile Before Writing", "## 5.");
+    assert!(
+        reconcile.contains("`scripts/mind-palace-sync reconcile`"),
+        "step 4 must run scripts/mind-palace-sync reconcile"
+    );
+    assert!(
+        reconcile.contains("required before any write"),
+        "reconcile must be required before any write"
+    );
+    assert!(
+        !reconcile.contains("or `scripts/palace health --json`"),
+        "scripts/palace health --json must never be offered as a substitute for reconcile"
+    );
+    for required in [
+        "read-only, never fetches, fast-forwards or reconciles Git state",
+        "reconcile/worktree status",
+    ] {
+        assert!(
+            reconcile.contains(required),
+            "step 4 must describe scripts/palace health --json accurately: {required}"
+        );
+    }
+
+    // Publishing uses Conventional Commit syntax and describes the real validators.
+    assert!(
+        text.contains("scripts/mind-palace-sync publish --message \"docs(palace):"),
+        "publish must show the Conventional Commit subject form"
+    );
+    for required in [
+        "Conventional Commit",
+        "git diff --cached",
+        "512 KiB",
+        "merge markers",
+        "binary files",
+        "relative in-repo links",
+        "decision index integrity",
+        "handoff markers",
+        "claim freshness",
+    ] {
+        assert!(
+            text.contains(required),
+            "SKILL.md must describe the live validator contract: {required}"
+        );
+    }
+
+    // Lesson and decision records must match the live registry formats.
+    for required in [
+        "| ID | Directive | Surface when… | Tags | Status | ← From |",
+        "`lessons-learned/[0-9]{3}-<slug>.md`",
+        "id: L-NNN",
+        "| [L-NNN]",
+        "(./NNN-slug.md)",
+        "<!-- stable-decision-id -->",
+        "**Why:**",
+        "**Rejected:**",
+        "**Evidence:**",
+        "**Status:**",
+        "**Supersedes:**",
+        "**Project:**",
+    ] {
+        assert!(
+            rubric.contains(required),
+            "curation-rubric.md must match the live Mind Palace format: {required}"
+        );
+    }
+
+    // Routing must name the real Mind Palace rooms. Per-project code and docs
+    // stay in ~/Desktop/projects/ and are never duplicated in a fabricated
+    // projects/<repo>/ room.
+    for room in [
+        "`now/`",
+        "`ventures/`",
+        "`craft/`",
+        "`design-systems/`",
+        "`business/`",
+        "`clients/`",
+        "`finance/`",
+        "`lessons-learned/`",
+    ] {
+        assert!(
+            rubric.contains(room),
+            "curation-rubric.md must route to the real Mind Palace room {room}"
+        );
+    }
+    for text in [&text, &rubric] {
+        assert!(
+            !text.contains("projects/<repo>/"),
+            "the skill must not invent a projects/<repo>/ Mind Palace room"
+        );
+    }
+
+    let repo = repo_root();
+    let readme_text = read(&repo.join("README.md"));
+    assert!(readme_text.contains("A collection of 10 Dropout Studio"));
+    let maintenance = readme_text
+        .split_once("### Maintenance & Docs")
+        .expect("README.md needs a Maintenance & Docs section")
+        .1;
+    let maintenance = maintenance
+        .split_once("\n### ")
+        .map(|(section, _)| section)
+        .unwrap_or(maintenance);
+    assert!(
+        maintenance.contains("[`ds-mind-palace`](skills/ds-mind-palace/)"),
+        "README.md must register ds-mind-palace under Maintenance & Docs"
+    );
+    let palace_row = maintenance
+        .lines()
+        .find(|line| line.contains("[`ds-mind-palace`](skills/ds-mind-palace/)"))
+        .expect("README.md must register ds-mind-palace under Maintenance & Docs");
+    assert!(
+        palace_row.contains("`/ds-mind-palace` or `/ds-mind-palace --dry-run`"),
+        "the ds-mind-palace row must show the slash invocation like its siblings"
+    );
+
+    let agents_text = read(&repo.join("AGENTS.md"));
+    assert!(agents_text.contains("skills/ds-mind-palace/"));
+    assert!(agents_text.contains("discovery-sources.md"));
+    assert!(agents_text.contains("curation-rubric.md"));
 }
 
 #[test]
@@ -856,11 +1200,11 @@ fn storage_audit_skill_contract() {
     let readme = repo_root.join("README.md");
     if readme.is_file() {
         let readme_text = read(&readme);
-        assert!(readme_text.contains("A collection of 9 Dropout Studio"));
+        assert!(readme_text.contains("A collection of 10 Dropout Studio"));
         // The install prompt stays idempotent: it derives the skill list from
         // `skills/` instead of hardcoding a fixed count.
         assert!(readme_text.contains("do not assume a fixed count"));
-        assert!(!readme_text.contains("A collection of 8 Dropout Studio"));
+        assert!(!readme_text.contains("A collection of 9 Dropout Studio"));
         assert!(!readme_text.contains("all 8 skills"));
         let media: Vec<&str> = readme_text.splitn(2, "### Media & Utilities").collect();
         assert_eq!(
