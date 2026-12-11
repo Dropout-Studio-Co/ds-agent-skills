@@ -525,6 +525,85 @@ fn mind_palace_skill_contract() {
         "the skill must forbid raw Git transport, history rewriting and hook skipping"
     );
 
+    // `scripts/palace consolidate` mutates: it is never one of the read-only evidence queries.
+    let tooling = segment(&text, "## Tooling", "## 1.");
+    let read_only = tooling
+        .lines()
+        .find(|line| line.contains("`scripts/palace`"))
+        .expect("Tooling must document the read-only scripts/palace queries");
+    assert!(
+        !read_only.contains("consolidate"),
+        "scripts/palace consolidate must not be listed as a read-only query"
+    );
+    for required in [
+        "`scripts/palace consolidate` is mutating",
+        "`consolidate --dry-run`",
+        "never run it during read-only discovery",
+    ] {
+        assert!(
+            tooling.contains(required),
+            "Tooling must state the mutating consolidate contract: {required}"
+        );
+    }
+
+    // Git reconciliation is mandatory before a write and never replaced by a health check.
+    let reconcile = segment(&text, "## 4. Reconcile Before Writing", "## 5.");
+    assert!(
+        reconcile.contains("`scripts/mind-palace-sync reconcile`"),
+        "step 4 must run scripts/mind-palace-sync reconcile"
+    );
+    assert!(
+        reconcile.contains("required before any write"),
+        "reconcile must be required before any write"
+    );
+    assert!(
+        !reconcile.contains("or `scripts/palace health --json`"),
+        "scripts/palace health --json must never be offered as a substitute for reconcile"
+    );
+
+    // Publishing uses Conventional Commit syntax and describes the real validators.
+    assert!(
+        text.contains("scripts/mind-palace-sync publish --message \"docs(palace):"),
+        "publish must show the Conventional Commit subject form"
+    );
+    for required in [
+        "Conventional Commit",
+        "git diff --cached",
+        "512 KiB",
+        "merge markers",
+        "binary files",
+        "relative in-repo links",
+        "decision index integrity",
+        "handoff markers",
+        "claim freshness",
+    ] {
+        assert!(
+            text.contains(required),
+            "SKILL.md must describe the live validator contract: {required}"
+        );
+    }
+
+    // Lesson and decision records must match the live registry formats.
+    for required in [
+        "| ID | Directive | Surface when… | Tags | Status | ← From |",
+        "`lessons-learned/[0-9]{3}-<slug>.md`",
+        "id: L-NNN",
+        "| [L-NNN]",
+        "(./NNN-slug.md)",
+        "<!-- stable-decision-id -->",
+        "**Why:**",
+        "**Rejected:**",
+        "**Evidence:**",
+        "**Status:**",
+        "**Supersedes:**",
+        "**Project:**",
+    ] {
+        assert!(
+            rubric.contains(required),
+            "curation-rubric.md must match the live Mind Palace format: {required}"
+        );
+    }
+
     // Routing must name the real Mind Palace rooms. Per-project code and docs
     // stay in ~/Desktop/projects/ and are never duplicated in a fabricated
     // projects/<repo>/ room.

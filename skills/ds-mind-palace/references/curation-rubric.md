@@ -35,7 +35,7 @@ Routing rules:
 
 ## 2. Decision Rules
 
-- Append a structured entry to `now/log-YYYY-MM.md`: date (`YYYY-MM-DD`), decision, evidence (paths, commits, commands), alternatives considered, and what it supersedes.
+- Append a structured record to `now/log-YYYY-MM.md` under a dated `## YYYY-MM-DD — <title>` heading, with the marker `<!-- stable-decision-id -->`, then what was decided followed by `- **Why:**`, `- **Rejected:**`, `- **Evidence:**`, `- **Status:**` (`active`, `superseded`, `proposed`, `rejected`, `cancelled`, `unverified` or `contested`), `- **Supersedes:**` only when superseding, and the optional `- **Project:**`.
 - Supersede, never rewrite: a later entry says which earlier decision it replaces and why; the earlier entry stays untouched.
 - One decision per entry, in the month it was made. Never backdate an entry to hide a gap.
 - A decision with no verified evidence is not a decision; leave it in the inbox or a conflict record.
@@ -43,8 +43,9 @@ Routing rules:
 ## 3. Lesson Rules
 
 - Record a lesson only when it is durable and evidence-backed: a repeated failure, a proven constraint, or a technique that changed an outcome.
-- State the trigger, the rule and the evidence. Keep it short enough to reuse.
-- Add or update the matching row in `lessons-learned/_catalog.md` in the same change: title, room, date, status.
+- State the trigger (frontmatter `surface_when`), the directive and the evidence. Keep it short enough to reuse.
+- Lesson files match `lessons-learned/[0-9]{3}-<slug>.md` and carry YAML frontmatter with exactly one unique `id: L-NNN`.
+- Add or update the matching row in `lessons-learned/_catalog.md` in the same change. The catalog uses the exact columns `| ID | Directive | Surface when… | Tags | Status | ← From |`; each primary row starts with `| [L-NNN]` and links `(./NNN-slug.md)`, where `L-NNN` matches that lesson's frontmatter `id`.
 - Never delete a lesson or catalog row to tidy the list; mark it superseded with a dated pointer.
 - A lesson that applies across repositories is promoted to `craft/` with the original kept as evidence.
 
@@ -54,7 +55,7 @@ Routing rules:
 - `craft/repo-inventory.md` lists every tracked repository and its sweep date; refresh a row only from verified facts.
 - `lessons-learned/_catalog.md` must match the lesson notes exactly: no orphan note and no stale row.
 - Links stay relative and valid inside the Mind Palace; never link a home-directory path, a secret or an external service that may vanish.
-- Validate indexes before publishing with `scripts/validate-mind-palace`; a broken index blocks the publish.
+- Validate the staged candidate before publishing: `scripts/validate-mind-palace` checks staged JSON syntax and the `lessons-learned/` id/catalog registry from `git diff --cached`, `scripts/mind-palace-sync validate --staged` adds secret paths and patterns, whitespace, merge markers, binary files and the 512 KiB limit, and both run automatically inside `publish`'s transaction worktree (an unstaged working-tree check inspects only `HEAD`). A broken relative in-repo link, decision index or handoff marker shows up in `scripts/palace health --json`; fix either before publishing.
 
 ## 5. Checkpoint Schema
 

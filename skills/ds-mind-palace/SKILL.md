@@ -16,8 +16,11 @@ Consult [`references/discovery-sources.md`](references/discovery-sources.md) for
 ## Tooling
 
 - **`scripts/mind-palace-sync`** is the only transport: `status`, `reconcile`, `sync`, `publish --message "..."`, `resume <dir>`, and `validate --staged`.
-- **`scripts/palace`** answers evidence queries read-only: `health --json`, `verify --json`, `findings --json`, `lessons --json`, `handoff --json`, `context`, `decisions`, `decision`, `why`, and `consolidate`.
-- **`scripts/validate-mind-palace`** validates structure, links and indexes before any publish.
+- **`scripts/palace`** answers read-only evidence queries: `health --json`, `verify --json`, `findings --json`, `lessons --json`, `handoff --json`, `context`, `decisions`, `decision`, and `why`.
+- **`scripts/palace consolidate` is mutating:** it commits and publishes staged captures unless `--dry-run` is passed, so never run it during read-only discovery or a `--dry-run`; use `consolidate --dry-run` only to preview, and run `consolidate` in the write/reconcile phase when staged captures are pending.
+- **`scripts/validate-mind-palace`** validates the staged candidate (`git diff --cached`): staged JSON syntax plus the `lessons-learned/` id/catalog registry; on unstaged working-tree edits it checks only `HEAD`.
+- **`scripts/mind-palace-sync validate --staged`** checks staged additions for secret paths and credential patterns, whitespace errors, merge markers, binary files, and the 512 KiB limit, and runs `scripts/validate-mind-palace`; both run automatically inside `publish`'s transaction worktree, so validate after staging.
+- **`scripts/palace health --json`** reports relative in-repo links, decision index integrity, handoff markers and claim freshness; the agent still verifies each affected room `AGENTS.md` index by hand before publishing.
 
 ## 1. Open the Run
 
@@ -51,7 +54,7 @@ Consult [`references/discovery-sources.md`](references/discovery-sources.md) for
 
 ## 4. Reconcile Before Writing
 
-- **Inspect first:** run `scripts/mind-palace-sync status` and `scripts/validate-mind-palace`, then `scripts/mind-palace-sync reconcile` (or `scripts/palace health --json`) to confirm a clean, current branch with no merge in progress.
+- **Reconcile first (required):** run `scripts/mind-palace-sync status`, then `scripts/mind-palace-sync reconcile` — required before any write. `scripts/palace health --json` is never a substitute, because it only reports relative in-repo links, decision index integrity, handoff markers and claim freshness.
 - **Stop on a pre-write failure:** exit 1 or 3, an offline remote, a wrong branch, an unfinished merge, or active edits inside the quiet window all stop the run before any write. Preserve the existing state, leave the checkpoint unchanged, and report the exact `scripts/mind-palace-sync status` and `resume` action to take.
 - **No bypass:** never use raw Git transport or history commands, force pushes, or hook-skipping flags. The sync script owns reconcile, publish and resume.
 - **Completion criteria:** the repository is confirmed writable and current, or the run stopped with its state and recovery action reported.
@@ -65,9 +68,9 @@ Consult [`references/discovery-sources.md`](references/discovery-sources.md) for
 
 ## 6. Publish and Verify
 
-- **Validate staged content:** run `scripts/mind-palace-sync validate --staged` (and `scripts/validate-mind-palace`) until both pass.
-- **Publish through the script:** run `scripts/mind-palace-sync publish --message "<subject>"`. It commits, publishes and verifies `origin/main`; never push by hand.
-- **Verify the remote:** confirm the reported publish matches `origin/main` and that no unpushed or locally diverged state remains. A clean no-op with zero curation gaps is a valid, verified outcome.
+- **Validate the staged candidate:** `scripts/validate-mind-palace` and `scripts/mind-palace-sync validate --staged` both read `git diff --cached`, and `publish` runs them inside its transaction worktree, so validate after staging. `validate-mind-palace` covers staged JSON syntax and the `lessons-learned/` id/catalog registry; `validate --staged` also covers secret paths and credential patterns, whitespace, merge markers, binary files and the 512 KiB limit.
+- **Publish through the script:** run `scripts/mind-palace-sync publish --message "docs(palace): curate updates since YYYY-MM-DD"` in Conventional Commit syntax (`type(scope?): subject`, the script's enforced regex). It commits, publishes and verifies `origin/main`; never push by hand.
+- **Verify the remote:** confirm the reported publish matches `origin/main` and that no unpushed or locally diverged state remains, and verify each affected room `AGENTS.md` index by hand. A clean no-op with zero curation gaps is a valid, verified outcome.
 - **On failure or interruption:** the transaction stays recoverable with `scripts/mind-palace-sync resume <dir>`; leave the checkpoint at its prior value so retries are idempotent. If the local checkout is dirty only with byte-identical published edits, confirm an empty diff against `origin/main` before running `scripts/mind-palace-sync sync`.
 - **Completion criteria:** `origin/main` verified current with the curated content, or the run stopped recoverably with the exact resume command.
 
