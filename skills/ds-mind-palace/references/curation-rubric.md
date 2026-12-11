@@ -1,0 +1,94 @@
+# Mind Palace Curation Rubric
+
+Canonical placement, decision, lesson and index rules for `ds-mind-palace`, plus the checkpoint schema and its atomic-write contract. Return to [`../SKILL.md`](../SKILL.md) for the workflow and [`discovery-sources.md`](discovery-sources.md) for read-only probes.
+
+## 1. Canonical Room Routing
+
+Route each curated fact to exactly one room. Do not duplicate a fact across rooms; a second room points to the canonical entry.
+
+| Room | Owns | Examples |
+| --- | --- | --- |
+| `now/` | Live state and cross-room flow | `inbox.md`, `handoffs.md`, `conflicts/`, `log-YYYY-MM.md` decisions |
+| `now/log-YYYY-MM.md` | Dated, structured decisions | A choice, its evidence, its date and what it supersedes |
+| `projects/<repo>/` | One repository's durable knowledge | Architecture, shipped behaviour, constraints, open work |
+| `projects/<repo>/AGENTS.md` | That room's index | Entry points, note list, what to read first |
+| `craft/` | Cross-project practice and inventory | `repo-inventory.md`, recurring engineering lessons |
+| `finance/` | Money facts and forecasts | Figures owned by the Notion three-way sync rules |
+| `lessons-learned/` | Durable, reusable lessons | A lesson note plus its row in `_catalog.md` |
+
+Routing rules:
+
+- A fact about one repository goes to `projects/<repo>/`; the same pattern proven across repositories belongs in `craft/` with a pointer to each case.
+- A pending item starts in `now/inbox.md` or the local inbox and moves to its room once it is resolved and evidenced.
+- A contradiction goes to `now/conflicts/` until resolved; the resolution is then a dated decision.
+- Finance figures are never invented or hand-normalised: keep them aligned with the Notion three-way sync rules and record only the dated pointer and reconciliation state.
+- Use the room's existing structure and heading order; create a room only when no canonical room owns the fact.
+
+## 2. Decision Rules
+
+- Append a structured entry to `now/log-YYYY-MM.md`: date (`YYYY-MM-DD`), decision, evidence (paths, commits, commands), alternatives considered, and what it supersedes.
+- Supersede, never rewrite: a later entry says which earlier decision it replaces and why; the earlier entry stays untouched.
+- One decision per entry, in the month it was made. Never backdate an entry to hide a gap.
+- A decision with no verified evidence is not a decision; leave it in the inbox or a conflict record.
+
+## 3. Lesson Rules
+
+- Record a lesson only when it is durable and evidence-backed: a repeated failure, a proven constraint, or a technique that changed an outcome.
+- State the trigger, the rule and the evidence. Keep it short enough to reuse.
+- Add or update the matching row in `lessons-learned/_catalog.md` in the same change: title, room, date, status.
+- Never delete a lesson or catalog row to tidy the list; mark it superseded with a dated pointer.
+- A lesson that applies across repositories is promoted to `craft/` with the original kept as evidence.
+
+## 4. Index Rules
+
+- Every room's `AGENTS.md` is its authoritative index. When a note is added, renamed, superseded or retired, update that index in the same run.
+- `craft/repo-inventory.md` lists every tracked repository and its sweep date; refresh a row only from verified facts.
+- `lessons-learned/_catalog.md` must match the lesson notes exactly: no orphan note and no stale row.
+- Links stay relative and valid inside the Mind Palace; never link a home-directory path, a secret or an external service that may vanish.
+- Validate indexes before publishing with `scripts/validate-mind-palace`; a broken index blocks the publish.
+
+## 5. Checkpoint Schema
+
+Path: `~/.local/state/mind-palace/curation-checkpoint.json`, file mode `0600`, JSON object:
+
+```json
+{
+  "schema_version": 1,
+  "last_updated_at": "2026-01-31T09:12:44Z",
+  "mind_palace_head": "0123456789abcdef0123456789abcdef01234567",
+  "mode": "incremental",
+  "repos_scanned": ["dropout-studio", "horcrux"],
+  "summary": "Reconciled 3 project notes and 1 dated decision.",
+  "partial_skips": []
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `schema_version` | Always the integer `1`; any other value is a recovery case, never silently migrated |
+| `last_updated_at` | UTC ISO-8601 high-water mark, set to the pre-discovery `run_started_at` |
+| `mind_palace_head` | 40-character SHA verified on `origin/main` at publish time |
+| `mode` | `initial`, `incremental` or `targeted` |
+| `repos_scanned` | Repository folder names actually covered this run |
+| `summary` | One-line plain-language outcome |
+| `partial_skips` | Objects with `surface`, `reason` and `material`, one per skipped surface |
+
+Write contract:
+
+- Serialise to a temp file in the same directory, `chmod 600`, parse the JSON back and check `schema_version: 1`, then `mv` it over the final path for one atomic rename.
+- Write only after a verified `origin/main` publish, or after a verified clean no-op with zero curation gaps.
+- A targeted run reads the checkpoint but preserves its global values; it never advances `last_updated_at`.
+- A missing checkpoint is an `initial` run; a corrupt one is preserved as `curation-checkpoint.json.corrupt.<timestamp>` before the baseline is rebuilt; a future-dated one is clamped to the Mind Palace's last verified commit timestamp.
+- `--dry-run` reports the exact checkpoint diff and writes nothing, including no temp file and no lock left behind.
+
+## 6. Evidence Standard
+
+Keep an item only when all hold:
+
+1. A named source path, commit or command supports it.
+2. The fact is durable and changes a future decision.
+3. It is dated and routed to one canonical room.
+4. It carries no secret, credential or third-party personal data.
+5. Any contradiction is recorded as a conflict or resolved by a dated decision.
+
+Drop anything that fails a check. A smaller, verified Mind Palace beats a larger, uncertain one.
