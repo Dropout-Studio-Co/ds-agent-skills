@@ -39,7 +39,7 @@ Never read, open, copy or store any of the following:
 - **Personal and third-party data:** customer, lead, applicant, payment or support records; exports and dumps that contain personal data.
 - **Generated and vendored trees:** `node_modules/`, `.git/` internals, `target/`, `dist/`, `build/`, `.next/`, `.venv/`, `venv/`, `vendor/`, `__pycache__/`, `.pytest_cache/`, `graft/.cache/`, lockfiles as content, minified bundles and binaries.
 - **Noise:** editor temp files, logs, transcripts, session recordings, screenshots and media.
-- **Bioinformatics and large data:** datasets, model weights and archives; read their directory name only when the inventory needs the fact.
+- **Large datasets and binaries:** datasets, model weights and archives; read their directory name only when the inventory needs the fact.
 
 If a required fact lives only inside an excluded surface, record the surface as skipped and curate the pointer, never the secret or the dump.
 

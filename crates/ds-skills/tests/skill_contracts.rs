@@ -525,6 +525,31 @@ fn mind_palace_skill_contract() {
         "the skill must forbid raw Git transport, history rewriting and hook skipping"
     );
 
+    // Routing must name the real Mind Palace rooms. Per-project code and docs
+    // stay in ~/Desktop/projects/ and are never duplicated in a fabricated
+    // projects/<repo>/ room.
+    for room in [
+        "`now/`",
+        "`ventures/`",
+        "`craft/`",
+        "`design-systems/`",
+        "`business/`",
+        "`clients/`",
+        "`finance/`",
+        "`lessons-learned/`",
+    ] {
+        assert!(
+            rubric.contains(room),
+            "curation-rubric.md must route to the real Mind Palace room {room}"
+        );
+    }
+    for text in [&text, &rubric] {
+        assert!(
+            !text.contains("projects/<repo>/"),
+            "the skill must not invent a projects/<repo>/ Mind Palace room"
+        );
+    }
+
     let repo = repo_root();
     let readme_text = read(&repo.join("README.md"));
     assert!(readme_text.contains("A collection of 10 Dropout Studio"));
@@ -539,6 +564,14 @@ fn mind_palace_skill_contract() {
     assert!(
         maintenance.contains("[`ds-mind-palace`](skills/ds-mind-palace/)"),
         "README.md must register ds-mind-palace under Maintenance & Docs"
+    );
+    let palace_row = maintenance
+        .lines()
+        .find(|line| line.contains("[`ds-mind-palace`](skills/ds-mind-palace/)"))
+        .expect("README.md must register ds-mind-palace under Maintenance & Docs");
+    assert!(
+        palace_row.contains("`/ds-mind-palace` or `/ds-mind-palace --dry-run`"),
+        "the ds-mind-palace row must show the slash invocation like its siblings"
     );
 
     let agents_text = read(&repo.join("AGENTS.md"));

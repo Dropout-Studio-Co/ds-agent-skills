@@ -8,17 +8,26 @@ Route each curated fact to exactly one room. Do not duplicate a fact across room
 
 | Room | Owns | Examples |
 | --- | --- | --- |
-| `now/` | Live state and cross-room flow | `inbox.md`, `handoffs.md`, `conflicts/`, `log-YYYY-MM.md` decisions |
+| `now/` | Live state, pending flow and dated decisions | `state.md`, `focus.md`, `goals.md`, `pipeline.md`, `inbox.md`, `handoffs.md`, `conflicts/`, `log-YYYY-MM.md` |
 | `now/log-YYYY-MM.md` | Dated, structured decisions | A choice, its evidence, its date and what it supersedes |
-| `projects/<repo>/` | One repository's durable knowledge | Architecture, shipped behaviour, constraints, open work |
-| `projects/<repo>/AGENTS.md` | That room's index | Entry points, note list, what to read first |
-| `craft/` | Cross-project practice and inventory | `repo-inventory.md`, recurring engineering lessons |
+| `ventures/` | Products and ventures | Horcrux and Rahi's other product facts |
+| `craft/` | Cross-project practice, tooling and inventory | `repo-inventory.md`, `environment.md`, `shell-aliases.md`, `field-notes.md` |
+| `design-systems/` | Design-system theory, implementation and audits | Tokens, components, audit findings |
+| `business/` | Dropout model, services, pricing and operations | Service definitions, operating rules |
+| `clients/` | Client-specific context and communication | Per-client facts and preferences |
 | `finance/` | Money facts and forecasts | Figures owned by the Notion three-way sync rules |
+| `brand/` | Outward copy, visual direction and voice | Voice rules, visual direction |
+| `content/` | Content strategy, pipeline and production | Planning and production notes |
+| `playbooks/` | Recurring task execution | Step-by-step playbooks |
 | `lessons-learned/` | Durable, reusable lessons | A lesson note plus its row in `_catalog.md` |
+| `mistakes/` | Failure evidence and context | What happened, and why |
+| `identity/` | Personal values, faith, health, relationships and interests | Personal context |
+| `council/` | High-impact decisions and adversarial reasoning | Council records |
 
 Routing rules:
 
-- A fact about one repository goes to `projects/<repo>/`; the same pattern proven across repositories belongs in `craft/` with a pointer to each case.
+- Per-project code, docs and repository files live in `~/Desktop/projects/` and are never duplicated in the Mind Palace. Project-level product and venture facts go to `ventures/`; cross-project tooling and the repository inventory go to `craft/` (`craft/repo-inventory.md`, `craft/environment.md`); design-system facts go to `design-systems/`; client facts go to `clients/`.
+- A pattern proven across repositories belongs in `craft/` with a pointer to each case; a single-repository lesson stays with its venture or client room.
 - A pending item starts in `now/inbox.md` or the local inbox and moves to its room once it is resolved and evidenced.
 - A contradiction goes to `now/conflicts/` until resolved; the resolution is then a dated decision.
 - Finance figures are never invented or hand-normalised: keep them aligned with the Notion three-way sync rules and record only the dated pointer and reconciliation state.
