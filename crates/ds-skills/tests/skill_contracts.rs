@@ -535,10 +535,19 @@ fn mind_palace_skill_contract() {
         !read_only.contains("consolidate"),
         "scripts/palace consolidate must not be listed as a read-only query"
     );
+    assert!(
+        !tooling.contains("handoff --json"),
+        "scripts/palace handoff takes no --json flag"
+    );
     for required in [
         "`scripts/palace consolidate` is mutating",
-        "`consolidate --dry-run`",
-        "never run it during read-only discovery",
+        "even with `--dry-run` it mutates local state under `~/.local/state/mind-palace/`",
+        "acquires `consolidate.lock`",
+        "moves malformed `inbox/*.json` into `failed/`",
+        "updates `consolidate.json` when no valid events exist",
+        "Never run `scripts/palace consolidate` or `scripts/palace consolidate --dry-run` during read-only discovery or a `--dry-run`",
+        "inspect `~/.local/state/mind-palace/inbox/` read-only or run `scripts/palace health --json` instead",
+        "run `consolidate` only in the write/reconcile phase when staged captures are pending",
     ] {
         assert!(
             tooling.contains(required),
@@ -560,6 +569,15 @@ fn mind_palace_skill_contract() {
         !reconcile.contains("or `scripts/palace health --json`"),
         "scripts/palace health --json must never be offered as a substitute for reconcile"
     );
+    for required in [
+        "read-only, never fetches, fast-forwards or reconciles Git state",
+        "reconcile/worktree status",
+    ] {
+        assert!(
+            reconcile.contains(required),
+            "step 4 must describe scripts/palace health --json accurately: {required}"
+        );
+    }
 
     // Publishing uses Conventional Commit syntax and describes the real validators.
     assert!(

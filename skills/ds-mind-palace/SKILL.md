@@ -16,8 +16,8 @@ Consult [`references/discovery-sources.md`](references/discovery-sources.md) for
 ## Tooling
 
 - **`scripts/mind-palace-sync`** is the only transport: `status`, `reconcile`, `sync`, `publish --message "..."`, `resume <dir>`, and `validate --staged`.
-- **`scripts/palace`** answers read-only evidence queries: `health --json`, `verify --json`, `findings --json`, `lessons --json`, `handoff --json`, `context`, `decisions`, `decision`, and `why`.
-- **`scripts/palace consolidate` is mutating:** it commits and publishes staged captures unless `--dry-run` is passed, so never run it during read-only discovery or a `--dry-run`; use `consolidate --dry-run` only to preview, and run `consolidate` in the write/reconcile phase when staged captures are pending.
+- **`scripts/palace`** answers read-only evidence queries: `health --json`, `verify --json`, `findings --json`, `lessons --json`, `handoff`, `context`, `decisions`, `decision`, and `why`.
+- **`scripts/palace consolidate` is mutating, never read-only:** even with `--dry-run` it mutates local state under `~/.local/state/mind-palace/` — it acquires `consolidate.lock`, moves malformed `inbox/*.json` into `failed/`, and updates `consolidate.json` when no valid events exist. Never run `scripts/palace consolidate` or `scripts/palace consolidate --dry-run` during read-only discovery or a `--dry-run`; inspect `~/.local/state/mind-palace/inbox/` read-only or run `scripts/palace health --json` instead, and run `consolidate` only in the write/reconcile phase when staged captures are pending.
 - **`scripts/validate-mind-palace`** validates the staged candidate (`git diff --cached`): staged JSON syntax plus the `lessons-learned/` id/catalog registry; on unstaged working-tree edits it checks only `HEAD`.
 - **`scripts/mind-palace-sync validate --staged`** checks staged additions for secret paths and credential patterns, whitespace errors, merge markers, binary files, and the 512 KiB limit, and runs `scripts/validate-mind-palace`; both run automatically inside `publish`'s transaction worktree, so validate after staging.
 - **`scripts/palace health --json`** reports relative in-repo links, decision index integrity, handoff markers and claim freshness; the agent still verifies each affected room `AGENTS.md` index by hand before publishing.
@@ -54,7 +54,7 @@ Consult [`references/discovery-sources.md`](references/discovery-sources.md) for
 
 ## 4. Reconcile Before Writing
 
-- **Reconcile first (required):** run `scripts/mind-palace-sync status`, then `scripts/mind-palace-sync reconcile` — required before any write. `scripts/palace health --json` is never a substitute, because it only reports relative in-repo links, decision index integrity, handoff markers and claim freshness.
+- **Reconcile first (required):** run `scripts/mind-palace-sync status`, then `scripts/mind-palace-sync reconcile` — required before any write. `scripts/palace health --json` never substitutes for it: it is read-only, never fetches, fast-forwards or reconciles Git state, and only reports palace health checks such as relative in-repo links, decision index integrity, handoff markers, claim freshness and reconcile/worktree status.
 - **Stop on a pre-write failure:** exit 1 or 3, an offline remote, a wrong branch, an unfinished merge, or active edits inside the quiet window all stop the run before any write. Preserve the existing state, leave the checkpoint unchanged, and report the exact `scripts/mind-palace-sync status` and `resume` action to take.
 - **No bypass:** never use raw Git transport or history commands, force pushes, or hook-skipping flags. The sync script owns reconcile, publish and resume.
 - **Completion criteria:** the repository is confirmed writable and current, or the run stopped with its state and recovery action reported.
