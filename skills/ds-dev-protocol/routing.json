@@ -11,7 +11,7 @@
    "executed_model_suffix": "-{effort}"
   },
   "deepseek": {
-   "label": "DeepSeek V4.1 Flash 1017",
+   "label": "DeepSeek V4.1 Flash 1214",
    "provider": "opencode-go",
    "model_id": "deepseek-v4.1-flash",
    "driver_kind": "opencode",
