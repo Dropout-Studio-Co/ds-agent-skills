@@ -71,8 +71,8 @@ seedrow() { local p=$E/gates.log spec gate verdict i=0
   for spec in "$@"; do gate=${spec%%:*}; verdict=${spec##*:}
     jq -cn --arg gate "$gate" --arg verdict "$verdict" --arg sid "seed-$i-$spec" '{gate:$gate,status:"ok",verdict:$verdict,session_id:$sid,parent_thread_id:"p"}' >> "$p"
     i=$((i+1)); done; }
-rvev u-rv-react; rec_review review "$H"; seedrow plan:pass review:fail; setc "$R1MODEL" "${R1_ALL[0]}" "$R1OPT" high; run review medium --ui --record "$E/rec.json" --child-thread rr --parent-thread p1
-chk "ui review round 2 after a fail auto-enforces high + reactive-round" bash -c "[ $RC = 0 ] && tail -1 '$E/gates.log' | grep -q '\"effort\": \"high\"' && tail -1 '$E/gates.log' | grep -q 'reactive-round'"
+rvev u-rv-react; rec_review review "$H"; seedrow plan:pass review:fail review:pass; setc "$R1MODEL" "${R1_ALL[0]}" "$R1OPT" high; run review medium --ui --record "$E/rec.json" --child-thread rr --parent-thread p1
+chk "ui review round 3 after a fail auto-enforces high + reactive-round" bash -c "[ $RC = 0 ] && tail -1 '$E/gates.log' | grep -q '\"effort\": \"high\"' && tail -1 '$E/gates.log' | grep -q 'reactive-round'"
 fresh; run security high --ui; chk "security rejects --ui with zero T3 calls" bash -c "[ $RC = 2 ] && [ ! -s '$T/t3.calls' ]"
 fresh; run epoch high --ui; chk "epoch rejects --ui with zero T3 calls" bash -c "[ $RC = 2 ] && [ ! -s '$T/t3.calls' ]"
 mk_ev u-noscope; printf 'facts\n' > "$E/facts.md"; K=$(shasum -a 256 "$E/facts.md" | awk '{print $1}')

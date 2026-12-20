@@ -19,6 +19,7 @@ use std::process::Command;
 
 use serde_json::{Map, Value};
 
+use crate::implement;
 use crate::pyjson::{self, DumpOpts};
 use crate::pytext;
 use crate::routing;
@@ -167,6 +168,128 @@ fn pass(out: &mut Vec<String>, text: impl Into<String>) {
 /// One `FAIL` line.
 fn fail(out: &mut Vec<String>, text: impl Into<String>) {
     out.push(format!("FAIL {}", text.into()));
+}
+
+/// Parse a `review` finding's `location` into a repository-relative path:
+/// strip trailing `:<digit>...` or `:L<digit>...` pieces and leading `./`,
+/// rejecting empty, absolute or `..` paths.
+fn parse_nit_location(location: &str) -> Option<String> {
+    let mut path = location;
+    while let Some(index) = path.rfind(':') {
+        let suffix = &path[index + 1..];
+        let after_l = suffix.strip_prefix('L');
+        let digits = match after_l {
+            Some(rest) => rest.starts_with(|letter: char| letter.is_ascii_digit()),
+            None => suffix.starts_with(|letter: char| letter.is_ascii_digit()),
+        };
+        if !digits {
+            break;
+        }
+        path = &path[..index];
+    }
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest;
+    }
+    if path.is_empty() || path.starts_with('/') || path.split('/').any(|part| part == "..") {
+        return None;
+    }
+    Some(path.to_string())
+}
+
+/// `git -c core.quotePath=false diff --name-only -z ...` as UTF-8 paths.
+fn git_nul_paths(args: &[&str]) -> Result<Vec<String>, String> {
+    let output = Command::new("git")
+        .args(args)
+        .output()
+        .map_err(|error| format!("cannot run git: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let mut paths = Vec::new();
+    for part in output.stdout.split(|byte| *byte == 0) {
+        if part.is_empty() {
+            continue;
+        }
+        let text = std::str::from_utf8(part)
+            .map_err(|_| "git diff path is not valid UTF-8".to_string())?;
+        paths.push(text.to_string());
+    }
+    Ok(paths)
+}
+
+/// Parse `EVID/polish-nits-<key>.md` and return its `Base-Gate-Head` `G`.
+fn parse_polish_nits(path: &Path, key: &str) -> Result<String, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if meta.len() > 65536 {
+        return Err(format!("{} is larger than 65536 bytes", path.display()));
+    }
+    let bytes =
+        fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let text =
+        String::from_utf8(bytes).map_err(|_| format!("{} is not valid UTF-8", path.display()))?;
+    let mut base: Option<String> = None;
+    let mut heads: Vec<String> = Vec::new();
+    let mut checks = false;
+    let mut nits_verified = false;
+    for raw in pytext::universal_lines(&text) {
+        let line = pytext::py_strip(raw);
+        if let Some(rest) = line.strip_prefix("Base-Gate-Head:") {
+            if base.is_some() {
+                return Err("duplicate Base-Gate-Head line".to_string());
+            }
+            let value = pytext::py_strip(rest).to_string();
+            if value.len() != 40
+                || !value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                return Err("Base-Gate-Head is not a 40-character hex commit".to_string());
+            }
+            base = Some(value);
+        } else if let Some(rest) = line.strip_prefix("Head:") {
+            heads.push(pytext::py_strip(rest).to_string());
+        } else if let Some(rest) = line.strip_prefix("Checks:")
+            && !pytext::py_strip(rest).is_empty()
+        {
+            checks = true;
+        } else if let Some(rest) = line.strip_prefix("Nits-Verified:")
+            && !pytext::py_strip(rest).is_empty()
+        {
+            nits_verified = true;
+        }
+    }
+    let Some(base) = base else {
+        return Err("missing Base-Gate-Head line".to_string());
+    };
+    if base == key {
+        return Err("Base-Gate-Head equals Head".to_string());
+    }
+    if heads.len() != 1 {
+        return Err("polish-nits file needs exactly one Head line".to_string());
+    }
+    if heads[0] != key {
+        return Err("Head does not match the reviewed head".to_string());
+    }
+    if !checks {
+        return Err("missing non-empty Checks line".to_string());
+    }
+    if !nits_verified {
+        return Err("missing non-empty Nits-Verified line".to_string());
+    }
+    Ok(base)
+}
+
+struct PolishCarry {
+    base_head: String,
+    gates: BTreeMap<String, (i64, Value)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -541,12 +664,247 @@ impl Evidence {
             .max()
             .map_or(-1, |value| value + 1);
         let start = std::cmp::max(self.epoch + 1, after_epoch);
-        self.rows.iter().any(|(position, row)| {
-            (*position as i64) >= start
-                && (*position as i64) < index as i64
-                && row.get("gate").and_then(Value::as_str) == Some(gate)
-                && row.get("status").and_then(Value::as_str) == Some("ok")
-                && row.get("verdict").and_then(Value::as_str) == Some("fail")
+        let mut prior_ok = 0usize;
+        let mut prior_fail = false;
+        for (position, row) in &self.rows {
+            let position = *position as i64;
+            if position < start || position >= index as i64 {
+                continue;
+            }
+            if row.get("gate").and_then(Value::as_str) != Some(gate)
+                || row.get("status").and_then(Value::as_str) != Some("ok")
+            {
+                continue;
+            }
+            prior_ok += 1;
+            if row.get("verdict").and_then(Value::as_str) == Some("fail") {
+                prior_fail = true;
+            }
+        }
+        prior_ok >= 2 && prior_fail
+    }
+
+    /// Validate a Conductor-verified `polish-nits` carry from `G` to `key`.
+    fn polish_carry(
+        &self,
+        key: &str,
+        gates: &[&str],
+        implementation: &[Value],
+        active_plan_sha: &str,
+    ) -> Result<PolishCarry, String> {
+        let polish_file = self.evid.join(format!("polish-nits-{key}.md"));
+        let g = parse_polish_nits(&polish_file, key)?;
+        let ancestor = Command::new("git")
+            .args(["merge-base", "--is-ancestor", &g, key])
+            .status()
+            .map_err(|error| format!("cannot run git merge-base: {error}"))?;
+        if !ancestor.success() {
+            return Err(format!("{g} is not an ancestor of {key}"));
+        }
+        let merges = Command::new("git")
+            .args(["rev-list", "--merges", &format!("{g}..{key}")])
+            .output()
+            .map_err(|error| format!("cannot run git rev-list: {error}"))?;
+        if !merges.status.success() || !String::from_utf8_lossy(&merges.stdout).trim().is_empty() {
+            return Err(format!("{g}..{key} is not linear"));
+        }
+        let Some((g_merge, _)) = self.gmerge(&self.base, &g) else {
+            return Err("cannot resolve the gated merge-base".to_string());
+        };
+        let Some((h_merge, _)) = self.gmerge(&self.base, key) else {
+            return Err("cannot resolve the current merge-base".to_string());
+        };
+        if g_merge != h_merge {
+            return Err("merge-base differs between the gated head and HEAD".to_string());
+        }
+        let mut passing: BTreeMap<String, (i64, Value)> = BTreeMap::new();
+        let mut nit_finding_files: BTreeSet<String> = BTreeSet::new();
+        let mut gate_ts_min = i64::MAX;
+        let mut gate_ts_max = i64::MIN;
+        for &gate in gates {
+            let mut found: Option<(usize, Value)> = None;
+            for (index, row) in &self.rows {
+                if row.get("gate").and_then(Value::as_str) == Some(gate)
+                    && row.get("key").and_then(Value::as_str) == Some(g.as_str())
+                    && matches!(
+                        row.get("status").and_then(Value::as_str),
+                        Some("ok" | "fail")
+                    )
+                    && self.live(*index)
+                {
+                    found = Some((*index, row.clone()));
+                }
+            }
+            let Some((idx, row)) = found else {
+                return Err(format!("no {gate} row at {g}"));
+            };
+            if self.rows.iter().any(|(index, other)| {
+                *index > idx
+                    && self.live(*index)
+                    && other.get("gate").and_then(Value::as_str) == Some(gate)
+                    && matches!(
+                        other.get("status").and_then(Value::as_str),
+                        Some("ok" | "fail")
+                    )
+            }) {
+                return Err(format!("{gate} has a later live run after {g}"));
+            }
+            if row.get("status").and_then(Value::as_str) != Some("ok") {
+                return Err(format!("the {gate} run at {g} did not pass"));
+            }
+            if row.get("verdict").and_then(Value::as_str) != Some("pass") {
+                return Err(format!("the {gate} run at {g} did not pass"));
+            }
+            let Some(file) = self.jsonok(&row, gate, &g) else {
+                return Err(format!(
+                    "{gate}-{g}.json is missing, failing, or has an important finding"
+                ));
+            };
+            if let Some(problem) = self.prov(&row, gate, None, self.is_reactive(idx, gate)) {
+                return Err(format!("{gate} provenance: {problem}"));
+            }
+            if rank_or(row.get("tier")) < self.task_rank {
+                return Err(format!("the {gate} row tier at {g} is below {}", self.tier));
+            }
+            if !self.bound(&row, &g) {
+                return Err(format!("{gate} at {g} is not bound to its diff"));
+            }
+            let Some(ts) = self.ep(&row) else {
+                return Err(format!("the {gate} row at {g} has no parseable ts"));
+            };
+            let document = self.sop(&file);
+            let nit_items: Vec<&Value> = document
+                .get("findings")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter(|item| item.get("severity").and_then(Value::as_str) == Some("nit"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if gate == "review" {
+                if nit_items.is_empty() {
+                    return Err(format!("review at {g} reported no nit finding"));
+                }
+                for finding in &nit_items {
+                    let Some(location) = finding.get("location").and_then(Value::as_str) else {
+                        return Err("a review nit finding has no location".to_string());
+                    };
+                    let Some(path) = parse_nit_location(location) else {
+                        return Err(format!("invalid review nit location {location:?}"));
+                    };
+                    nit_finding_files.insert(path);
+                }
+            }
+            if self.tier == "high" && gate == "security" && !nit_items.is_empty() {
+                return Err(format!(
+                    "security at {g} reported {} nit finding(s)",
+                    nit_items.len()
+                ));
+            }
+            gate_ts_min = gate_ts_min.min(ts);
+            gate_ts_max = gate_ts_max.max(ts);
+            passing.insert(gate.to_string(), (ts, row));
+        }
+        if active_plan_sha.is_empty() {
+            return Err("no active plan sha256 for the polish-nits row".to_string());
+        }
+        let done_entries: Vec<(usize, &Value)> = implementation
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.get("status").and_then(Value::as_str) == Some("done"))
+            .collect();
+        if done_entries.iter().any(|(_, row)| self.ep(row).is_none()) {
+            return Err("a done implementation row has no parseable ts".to_string());
+        }
+        let post_g_polish: Vec<(usize, &Value)> = done_entries
+            .iter()
+            .filter(|(_, row)| {
+                row.get("step").and_then(Value::as_str) == Some("polish-nits")
+                    && self.ep(row).is_some_and(|ts| ts >= gate_ts_max)
+            })
+            .map(|(index, row)| (*index, *row))
+            .collect();
+        if !post_g_polish
+            .iter()
+            .any(|(_, row)| row.get("plan_sha256").and_then(Value::as_str) == Some(active_plan_sha))
+        {
+            return Err(
+                "no polish-nits done row at or after the gate matches the active plan".to_string(),
+            );
+        }
+        let first_polish = post_g_polish
+            .iter()
+            .map(|(index, _)| *index)
+            .min()
+            .unwrap_or(usize::MAX);
+        if done_entries.iter().any(|(index, row)| {
+            row.get("step").and_then(Value::as_str) != Some("polish-nits")
+                && (self.ep(row).is_none_or(|ts| ts > gate_ts_min) || *index > first_polish)
+        }) {
+            return Err(
+                "a non-polish-nits done row ran after the gate or after polish-nits".to_string(),
+            );
+        }
+        let mut impl_polish_files: BTreeSet<String> = BTreeSet::new();
+        for (_, row) in &post_g_polish {
+            let Some(Value::Array(items)) = row.get("files") else {
+                return Err("a polish-nits done row has no files array".to_string());
+            };
+            for item in items {
+                let Some(path) = item.as_str() else {
+                    return Err("a polish-nits row files entry is not a string".to_string());
+                };
+                impl_polish_files.insert(path.to_string());
+            }
+        }
+        let polish_diff_files = git_nul_paths(&[
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--name-only",
+            "-z",
+            &g,
+            key,
+        ])?;
+        if polish_diff_files.is_empty() {
+            return Err(format!("git diff {g} {key} is empty"));
+        }
+        let gated_diff_files: BTreeSet<String> = git_nul_paths(&[
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--name-only",
+            "-z",
+            &g_merge,
+            &g,
+        ])?
+        .into_iter()
+        .collect();
+        for path in &polish_diff_files {
+            if !impl_polish_files.contains(path) {
+                return Err(format!("{path} was not changed by a polish-nits row"));
+            }
+            if !gated_diff_files.contains(path) && !nit_finding_files.contains(path) {
+                return Err(format!(
+                    "{path} is outside the gated diff and nit finding files"
+                ));
+            }
+            if implement::is_lockfile(path) {
+                return Err(format!("{path} is a lockfile"));
+            }
+            if self.tier == "low"
+                && (implement::is_agent_config(path) || path.starts_with(".github/"))
+            {
+                return Err(format!(
+                    "{path} is agent config or .github/ on the Low tier"
+                ));
+            }
+        }
+        Ok(PolishCarry {
+            base_head: g,
+            gates: passing,
         })
     }
 
@@ -798,6 +1156,14 @@ impl Evidence {
             .map(|(index, _)| *index);
         self.plan_row = self.plans.last().map(|(_, row)| row.clone());
         self.plan_ts = self.plan_row.as_ref().and_then(|row| self.ep(row));
+        let implementation = match dict_rows(&self.evid.join("impl.log")) {
+            Ok(rows) => rows,
+            Err(problem) => {
+                self.record_fatal(problem);
+                return (out, self.fatal.into_inner());
+            }
+        };
+        let mut low_brief: Option<implement::LowBrief> = None;
 
         if self.epoch >= 0 && self.first_plan_after.is_none() {
             fail(
@@ -809,7 +1175,47 @@ impl Evidence {
             );
         }
         match self.plan_row.clone() {
-            None => fail(&mut out, "no logged plan row"),
+            None => {
+                if tier == "low" && self.epoch < 0 {
+                    match implement::validate_low_brief(&self.evid, true) {
+                        Ok(brief) => {
+                            pass(&mut out, "low-tier conductor brief ok (brief-low.json)");
+                            if pytext::sha256_file(&self.evid.join("facts.md"))
+                                == brief.facts_sha256
+                            {
+                                pass(&mut out, "facts.md matches brief-low.json facts_sha256");
+                            } else {
+                                fail(
+                                    &mut out,
+                                    "facts.md does not match brief-low.json facts_sha256",
+                                );
+                            }
+                            self.plan_ts = Some(brief.ts);
+                            let done_rows: Vec<&Value> = implementation
+                                .iter()
+                                .filter(|row| {
+                                    row.get("status").and_then(Value::as_str) == Some("done")
+                                })
+                                .collect();
+                            if let Some(last) = done_rows.last()
+                                && last.get("plan_sha256").and_then(Value::as_str)
+                                    != Some(brief.sha256.as_str())
+                            {
+                                fail(
+                                    &mut out,
+                                    "the latest done implementation row does not match brief-low.json",
+                                );
+                            }
+                            low_brief = Some(brief);
+                        }
+                        Err(problem) => {
+                            fail(&mut out, format!("low-tier brief invalid: {problem}"));
+                        }
+                    }
+                } else {
+                    fail(&mut out, "no logged plan row");
+                }
+            }
             Some(plan) => {
                 match self.prov(
                     &plan,
@@ -868,7 +1274,15 @@ impl Evidence {
         } else {
             None
         };
+        let active_plan_sha = if let Some(plan) = &self.plan_row {
+            or_str(plan.get("file_sha256"))
+        } else if let Some(brief) = &low_brief {
+            brief.sha256.clone()
+        } else {
+            String::new()
+        };
         let mut res: BTreeMap<String, (Option<i64>, Value)> = BTreeMap::new();
+        let mut polish_carried: BTreeSet<String> = BTreeSet::new();
         for gate in gates {
             let matching: Vec<(usize, Value)> = self
                 .rows
@@ -983,6 +1397,29 @@ impl Evidence {
                     ));
                 }
             }
+            let mut polish: Option<PolishCarry> = None;
+            if source.is_none() {
+                let polish_file = self.evid.join(format!("polish-nits-{key}.md"));
+                let polish_exists = match fs::symlink_metadata(&polish_file) {
+                    Ok(_) => true,
+                    Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+                };
+                if polish_exists && candidates.is_empty() {
+                    let result = if !fails.is_empty() {
+                        Err("a prior fail on this exact diff blocks the carry".to_string())
+                    } else if self.mode != "repo" || base.is_empty() {
+                        Err("polish-nits carry requires repo mode and a base".to_string())
+                    } else {
+                        self.polish_carry(&key, gates, &implementation, &active_plan_sha)
+                    };
+                    match result {
+                        Ok(carry) => polish = Some(carry),
+                        Err(problem) => {
+                            reason = Some(format!("polish-nits carry refused: {problem}"));
+                        }
+                    }
+                }
+            }
             match source {
                 Some(source) => {
                     out.push(format!(
@@ -996,6 +1433,7 @@ impl Evidence {
                         &key,
                         &tid,
                         &field_text(source.get("key")),
+                        "",
                     ) {
                         // CPython raises out of the audit here, so nothing is
                         // printed and the command exits 1.
@@ -1003,14 +1441,48 @@ impl Evidence {
                     }
                     res.insert(gate.to_string(), (self.ep(&source), source));
                 }
-                None => fail(
-                    &mut out,
-                    reason.unwrap_or_else(|| format!("missing passing {gate}-{key}.json")),
-                ),
+                None => {
+                    if let Some(carry) = polish
+                        && let Some((stamp, row)) = carry.gates.get(*gate).cloned()
+                    {
+                        out.push(format!(
+                            "CARRY {gate} {} -> {key} (polish-nits)",
+                            carry.base_head
+                        ));
+                        let reason_text = format!("carried from {} (polish-nits)", carry.base_head);
+                        let already = self.rows.iter().any(|(_, existing)| {
+                            existing.get("gate").and_then(Value::as_str) == Some(*gate)
+                                && existing.get("key").and_then(Value::as_str) == Some(key.as_str())
+                                && existing.get("status").and_then(Value::as_str) == Some("carry")
+                                && existing.get("reason").and_then(Value::as_str)
+                                    == Some(reason_text.as_str())
+                        });
+                        if !already
+                            && let Err(problem) = log_carry(
+                                &self.evid,
+                                gate,
+                                &tier,
+                                &key,
+                                &tid,
+                                &carry.base_head,
+                                " (polish-nits)",
+                            )
+                        {
+                            self.record_fatal(problem);
+                        }
+                        res.insert(gate.to_string(), (Some(stamp), row));
+                        polish_carried.insert(gate.to_string());
+                    } else {
+                        fail(
+                            &mut out,
+                            reason.unwrap_or_else(|| format!("missing passing {gate}-{key}.json")),
+                        );
+                    }
+                }
             }
         }
 
-        let first_plan = self
+        let mut first_plan = self
             .plans
             .iter()
             .filter(|(index, row)| {
@@ -1020,13 +1492,9 @@ impl Evidence {
             })
             .filter_map(|(_, row)| self.ep(row))
             .min();
-        let implementation = match dict_rows(&self.evid.join("impl.log")) {
-            Ok(rows) => rows,
-            Err(problem) => {
-                self.record_fatal(problem);
-                return (out, self.fatal.into_inner());
-            }
-        };
+        if let Some(brief) = &low_brief {
+            first_plan = Some(first_plan.map_or(brief.ts, |stamp| stamp.min(brief.ts)));
+        }
         let ran: Vec<&Value> = implementation
             .iter()
             .filter(|row| row.get("status").and_then(Value::as_str) != Some("start"))
@@ -1089,18 +1557,46 @@ impl Evidence {
             .plan_row
             .as_ref()
             .is_some_and(|row| row.get("tier").and_then(Value::as_str) == Some(tier.as_str()));
+        let low_start_brief = if tier != "low" {
+            match implement::validate_low_brief(&self.evid, false) {
+                Ok(brief) => {
+                    let no_low_plan = !self.rows.iter().any(|(_, row)| {
+                        row.get("gate").and_then(Value::as_str) == Some("plan")
+                            && row.get("tier").and_then(Value::as_str) == Some("low")
+                    });
+                    let pre_raise_ok = plan_ts.is_some_and(|raised| {
+                        done_rows.iter().all(|row| {
+                            self.ep(row).is_some_and(|stamp| stamp > raised)
+                                || row.get("plan_sha256").and_then(Value::as_str)
+                                    == Some(brief.sha256.as_str())
+                        })
+                    });
+                    if brief.ts <= earliest && no_low_plan && pre_raise_ok {
+                        Some(brief)
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        let low_plan_pre_code = low("plan")
+            .iter()
+            .any(|(stamp, _)| stamp.is_some_and(|stamp| stamp <= earliest));
         let laid = tier != "low"
             && plan_ts.is_some()
             && plan_ts.unwrap() > earliest
             && plan_is_raised
-            && low("plan")
-                .iter()
-                .any(|(stamp, _)| stamp.is_some_and(|stamp| stamp <= earliest));
-        let excused =
-            laid && low("plan").iter().any(|(stamp, row)| {
-                stamp.is_some_and(|stamp| stamp <= earliest)
-                    && self.prov(row, "plan", Some("low"), false).is_none()
-            }) && (low("review").iter().any(|(stamp, row)| {
+            && (low_plan_pre_code || low_start_brief.is_some());
+        let low_plan_ok = low("plan").iter().any(|(stamp, row)| {
+            stamp.is_some_and(|stamp| stamp <= earliest)
+                && self.prov(row, "plan", Some("low"), false).is_none()
+        }) || low_start_brief.is_some();
+        let excused = laid
+            && low_plan_ok
+            && (low("review").iter().any(|(stamp, row)| {
                 stamp.is_some_and(|stamp| {
                     earliest <= stamp && plan_ts.is_some_and(|plan| stamp <= plan)
                 }) && self.prov(row, "review", Some("low"), false).is_none()
@@ -1109,7 +1605,8 @@ impl Evidence {
                     && self.ep(row).is_some_and(|stamp| {
                         earliest <= stamp && plan_ts.is_some_and(|plan| stamp <= plan)
                     })
-            })) && res.values().all(|(stamp, _)| {
+            }))
+            && res.values().all(|(stamp, _)| {
                 stamp.is_some_and(|stamp| plan_ts.is_some_and(|plan| plan <= stamp))
             });
         if excused {
@@ -1135,10 +1632,20 @@ impl Evidence {
         }
         let done: Vec<i64> = done_rows.iter().filter_map(|row| self.ep(row)).collect();
         let latest = done.iter().copied().max();
+        let latest_non_polish = done_rows
+            .iter()
+            .filter(|row| row.get("step").and_then(Value::as_str) != Some("polish-nits"))
+            .filter_map(|row| self.ep(row))
+            .max();
         let late: Vec<String> = res
             .iter()
-            .filter(|(_, (stamp, _))| {
-                stamp.is_none() || latest.is_some_and(|latest| Some(latest) > *stamp)
+            .filter(|(gate, (stamp, _))| {
+                let baseline = if polish_carried.contains(*gate) {
+                    latest_non_polish
+                } else {
+                    latest
+                };
+                stamp.is_none() || baseline.is_some_and(|base| Some(base) > *stamp)
             })
             .map(|(gate, _)| gate.clone())
             .collect();
@@ -1309,6 +1816,7 @@ fn log_carry(
     key: &str,
     tid: &str,
     from: &str,
+    suffix: &str,
 ) -> Result<(), String> {
     let mut row = Map::new();
     row.insert("ts".into(), Value::String(pytext::now()));
@@ -1329,7 +1837,7 @@ fn log_carry(
     row.insert("task_id".into(), Value::String(tid.to_string()));
     row.insert(
         "reason".into(),
-        Value::String(format!("carried from {from}")),
+        Value::String(format!("carried from {from}{suffix}")),
     );
     let rendered = pyjson::dumps(&Value::Object(row), &DumpOpts::default());
     let log = evid.join("gates.log");
@@ -1733,5 +2241,60 @@ mod tests {
         primary["driver_kind"] = "antigravity".into();
         primary["effort"] = "medium".into();
         assert_eq!(ev.prov(&primary, "epoch", Some("medium"), false), None);
+    }
+
+    #[test]
+    fn is_reactive_starts_at_round_three_or_after_epoch() {
+        let plan = serde_json::json!({"gate": "plan", "status": "ok", "verdict": "pass"});
+        let fail = serde_json::json!({"gate": "review", "status": "ok", "verdict": "fail"});
+        let pass = serde_json::json!({"gate": "review", "status": "ok", "verdict": "pass"});
+        let mut ev = evidence(-1, None);
+        ev.plans = vec![(0, plan.clone())];
+        ev.rows = vec![(0, plan.clone()), (1, fail.clone())];
+        assert!(
+            !ev.is_reactive(2, "review"),
+            "round 2 after one fail stays medium"
+        );
+        ev.rows.push((2, pass.clone()));
+        assert!(
+            ev.is_reactive(3, "review"),
+            "round 3 after a prior fail is reactive"
+        );
+        let mut clean = evidence(-1, None);
+        clean.plans = vec![(0, plan.clone())];
+        clean.rows = vec![(0, plan), (1, pass.clone()), (2, pass)];
+        assert!(
+            !clean.is_reactive(3, "review"),
+            "no prior fail is not reactive"
+        );
+        let mut epoch = evidence(1, Some(1));
+        epoch.rows = vec![(
+            2,
+            serde_json::json!({"gate": "review", "status": "ok", "verdict": "pass"}),
+        )];
+        assert!(
+            epoch.is_reactive(3, "review"),
+            "after an authorized epoch stays reactive"
+        );
+    }
+
+    #[test]
+    fn nit_locations_parse_repo_relative_paths() {
+        assert_eq!(
+            parse_nit_location("src/a.rs:12").as_deref(),
+            Some("src/a.rs")
+        );
+        assert_eq!(
+            parse_nit_location("./src/a.ts:L42").as_deref(),
+            Some("src/a.ts")
+        );
+        assert_eq!(parse_nit_location("a.rs:10:5").as_deref(), Some("a.rs"));
+        assert_eq!(
+            parse_nit_location("docs/README.md").as_deref(),
+            Some("docs/README.md")
+        );
+        assert_eq!(parse_nit_location(":12"), None);
+        assert_eq!(parse_nit_location("/abs/a.rs:1"), None);
+        assert_eq!(parse_nit_location("../a.rs:1"), None);
     }
 }
