@@ -1226,7 +1226,7 @@ fn load_gate_state(evid: &Path, gate: &str) -> GateState {
                 && row.get("verdict").and_then(Value::as_str) == Some("fail")
         });
     let reactive = (gate == "review" || gate == "security")
-        && (!epochs.is_empty() || (round_no >= 2 && prior_fail));
+        && (!epochs.is_empty() || (round_no >= 3 && prior_fail));
     GateState {
         rows,
         epochs,
@@ -2743,10 +2743,35 @@ mod tests {
 
     #[test]
     fn packet_effort_detects_reactive_rounds() {
-        let temp = Temp::new("reactive");
+        let temp = Temp::new("round2");
         write_rows(
             &temp.path,
             &[row("plan", "ok", "pass"), row("review", "ok", "fail")],
+        );
+        assert_eq!(
+            packet_effort_value(&skill(), &temp.path, "review", "medium", false, ""),
+            Ok("medium".to_string())
+        );
+        assert_eq!(
+            packet_effort_value(
+                &skill(),
+                &temp.path,
+                "review",
+                "medium",
+                false,
+                "diff-large"
+            ),
+            Ok("high (diff-large)".to_string())
+        );
+
+        let temp = Temp::new("reactive");
+        write_rows(
+            &temp.path,
+            &[
+                row("plan", "ok", "pass"),
+                row("review", "ok", "fail"),
+                row("review", "ok", "pass"),
+            ],
         );
         assert_eq!(
             packet_effort_value(&skill(), &temp.path, "review", "medium", false, ""),

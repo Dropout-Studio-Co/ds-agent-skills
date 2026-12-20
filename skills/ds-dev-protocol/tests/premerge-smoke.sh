@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/premerge-smoke.sh - fakes-only tests for scripts/premerge-and-merge.sh and the ds-skills premerge port.
 # Temp HOME/PATH, fake gh, local bare origin; no network.
-set -uo pipefail
+set -uo pipefail; unset SKILL
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P); PM=$ROOT/scripts/premerge-and-merge.sh
 . "$(dirname "$0")/ds-skills-env.sh"; rt() { ds_skills routing --skill-dir "$ROOT" "$@"; }
 IFS=$'\t' read -r NP NR NM NO NDK <<< "$(rt gate-tsv plan | sed -n 1p)"; IFS=$'\t' read -r OP OR OM OO ODK <<< "$(rt gate-tsv review | sed -n 1p)"
@@ -143,8 +143,7 @@ pmrun "$E" "$R" 1; chk "refuse:code-after-review" bash -c "[ $PRC = 1 ] && grep 
 base_ev r-nosec high "$H"; delrows security; rm -f "$E"/security-*.json; pm_reset; pmrun "$E" "$R" 1
 chk "refuse:missing security on High" bash -c "[ $PRC = 1 ] && grep -q 'missing passing security' '$T/pm.out' && [ \$(grep -cE 'pr (edit|merge)' '$T/calls.log') = 0 ]"
 base_ev r-baseref medium "$H"; setrow review base_ref origin/other; pm_reset; pmrun "$E" "$R" 1
-chk "refuse:wrong base_ref binding" bash -c "[ $PRC = 1 ] && grep -q 'bound to a partial or different diff' '$T/pm.out'"
-base_ev r-lowtier medium "$H"; setrow review tier low; pm_reset; pmrun "$E" "$R" 1
+chk "refuse:wrong base_ref binding" bash -c "[ $PRC = 1 ] && grep -q 'bound to a partial or different diff' '$T/pm.out'"; base_ev r-lowtier medium "$H"; setrow review tier low; pm_reset; pmrun "$E" "$R" 1
 chk "refuse:gate tier below the task tier" bash -c "[ $PRC = 1 ] && grep -q 'row tier' '$T/pm.out'"
 # --- child-thread identity: duplicate session_id and empty parent_thread_id are refused ---
 base_ev r-dupses medium "$H"; PSID=$(head -1 "$E/gates.log" | jq -r '.session_id')
@@ -196,7 +195,8 @@ chk "post-fail review round at high passes" test "$PRC" = 0
 base_ev sec-react-m high "$H"; f=$(gf "$E" security "$H" fail '[]' high); rowb "$E" security "$H" high ok fail "$f"; f=$(gf "$E" security "$H" pass '[]' high); rowb "$E" security "$H" high ok pass "$f"; pm_reset; pmrun "$E" "$R" 1
 chk "refuse:post-fail security round at medium" bash -c "[ $PRC = 1 ] && grep -q 'reactive effort' '$T/pm.out'"
 base_ev sec-react-h high "$H"; f=$(gf "$E" security "$H" fail '[]' high); rowb "$E" security "$H" high ok fail "$f"; f=$(gf "$E" security "$H" pass '[]' high); rowb "$E" security "$H" high ok pass "$f" "effort=high"; pm_reset; pmrun "$E" "$R" 1
-chk "post-fail security round at high passes" test "$PRC" = 0
+chk "post-fail security round at high passes" test "$PRC" = 0; base_ev r2-react medium "$H"; delrows review; f=$(gf "$E" review "$H" fail '[]' medium); rowb "$E" review "$H" medium ok fail "$f"; f=$(gf "$E" review "$H" pass '[]' medium); rowb "$E" review "$H" medium ok pass "$f"; pm_reset; pmrun "$E" "$R" 1
+chk "post-fail review round 2 stays medium" test "$PRC" = 0; new_ev lbrief; printf 'facts\n' > "$E/facts.md"; FS=$(shasum -a 256 "$E/facts.md" | awk '{print $1}'); printf '{"structured_output":{"gate":"plan","tier":"low","acceptance_criteria":["a"],"design":"d","files":["g.txt"],"tests":["t"],"risks":[],"rollback":"r"},"facts_sha256":"%s","ts":"2026-11-01T00:00:00Z"}\n' "$FS" > "$E/brief-low.json"; printf 'Tier: low\n' > "$E/PLAN.md"; printf 'Tier: low\n' > "$E/tier-recheck-$H.md"; f=$(gf "$E" review "$H" pass '[]' low); rowb "$E" review "$H" low ok pass "$f"; pm_reset; pmrun "$E" "$R" 1; chk "low tier passes via brief-low.json without a plan row" bash -c "[ $PRC = 0 ] && grep -q 'low-tier conductor brief ok (brief-low.json)' '$T/pm.out'"
 epoch_replan r-ep-med; f=$(gf "$E" review "$H" pass '[]' high); rowb "$E" review "$H" high ok pass "$f"; pm_reset; pmrun "$E" "$R" 1
 chk "refuse:post-epoch review at medium" bash -c "[ $PRC = 1 ] && grep -q 'reactive effort' '$T/pm.out'"
 base_ev r-ep-medium high "$H"; f=$(gf "$E" epoch a pass '[]' high); row "$E" epoch a high ok pass "$f" "effort=medium"; pm_reset; pmrun "$E" "$R" 1

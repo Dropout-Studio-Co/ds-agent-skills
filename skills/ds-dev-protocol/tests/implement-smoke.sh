@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tests/implement-smoke.sh - fakes-only tests for the routing-driven scripts/implement.sh; temp HOME, no model call, no network.
-set -uo pipefail
+set -uo pipefail; unset SKILL
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P); IM=$ROOT/scripts/implement.sh
 command -v jq >/dev/null || { printf 'implement-smoke.sh: jq not on PATH\n' >&2; exit 1; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/impl-smoke.XXXXXX"); T=$(cd "$T" && pwd -P); FAILED=0 OUTSIDE=0; trap '[ "$OUTSIDE" = 0 ] || kill "$OUTSIDE" 2>/dev/null; rm -rf "$T"' EXIT
@@ -180,13 +180,13 @@ ck() { local d=$1 want=$2 rc; shift 2; rm -f "$E/impl.log"; for r in "$@"; do ec
   ( EVID=$E bash "$IM" --check ) >/dev/null 2>&1; rc=$?; if [ "$rc" = "$want" ]; then ok "check: $d"; else bad "check: $d (rc $rc)"; fi; }
 ck "no log passes" 0; ck "valid log passes" 0 '{"route": "", "status": "start", "step": "s"}' "$DOK" "$DUN" '{"route": "", "status": "discarded"}'
 ck "deepseek effort medium fails" 1 "${DOK/\"$IE\"/\"medium\"}"; ck "deepseek beam-free fails" 1 "${DOK/$ID/beam-free}"
-ck "sonnet route fails" 1 '{"route": "sonnet", "model": "claude-sonnet-5-5", "effort": "high", "status": "done"}'
-ck "route kimi fails" 1 '{"route": "kimi", "status": "done"}'; ck "non-zero cost fails" 1 "${DOK/\"step\"/\"cost_usd\": 1, \"step\"}"
+ck "sonnet route fails" 1 '{"route": "sonnet", "model": "claude-sonnet-5-5", "effort": "high", "status": "done"}'; ck "route kimi fails" 1 '{"route": "kimi", "status": "done"}'; ck "non-zero cost fails" 1 "${DOK/\"step\"/\"cost_usd\": 1, \"step\"}"
+fresh; : > "$E/gates.log"; printf 'facts\n' > "$E/facts.md"; FS=$(shasum -a 256 "$E/facts.md" | awk '{print $1}'); printf '{"structured_output":{"gate":"plan","tier":"low","acceptance_criteria":["ac"],"design":"d","files":["src/a.txt"],"tests":["t"],"risks":[],"rollback":"r"},"facts_sha256":"%s","ts":"2026-10-01T00:00:00Z"}\n' "$FS" > "$E/brief-low.json"
+NOOC=1 im low --bootstrap none; chk "low tier uses brief-low.json without a plan row" test "$IRC" = 3; NOOC=1 im medium --bootstrap none; chk "medium tier never uses brief-low.json" test "$IRC" = 2
 # --- brief: the installed tdd skill (a sibling of the skill folder) is appended for the implementer ---
 TDH="## tdd skill (reference for writing the Tests; the rules above, the plan and the notes win; the plan's Tests are the agreed seams: never ask, use no other skill)"
 mkdir -p "$T/sk/ds-dev-protocol" "$T/sk/tdd"; cp "$ROOT/implementer-brief.md" "$T/sk/ds-dev-protocol/implementer-brief.md"
-{ printf -- '---\nname: tdd\ndescription: x\n---\n'; echo TDD-BODY-MARK; } > "$T/sk/tdd/SKILL.md"
-echo TESTS-MARK > "$T/sk/tdd/tests.md"; echo MOCK-MARK > "$T/sk/tdd/mocking.md"; echo NOTE-MARK > "$T/notes.md"
+{ printf -- '---\nname: tdd\ndescription: x\n---\n'; echo TDD-BODY-MARK; } > "$T/sk/tdd/SKILL.md"; echo TESTS-MARK > "$T/sk/tdd/tests.md"; echo MOCK-MARK > "$T/sk/tdd/mocking.md"; echo NOTE-MARK > "$T/notes.md"
 fresh; ds_skills implement --skill-dir "$ROOT" brief "$T/sk/ds-dev-protocol/implementer-brief.md" "$E/plan-p1.json" "$W" "$T/notes.md" "$T/b1.md"
 chk "brief: installed tdd appended without frontmatter, between Tests and notes" bash -c 'f=$1; h=$2
   for m in "$h" TDD-BODY-MARK TESTS-MARK MOCK-MARK "### SKILL.md" "### tests.md" "### mocking.md"; do grep -qF -- "$m" "$f" || exit 1; done

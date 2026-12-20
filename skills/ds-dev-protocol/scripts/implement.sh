@@ -81,7 +81,7 @@ OCCFG=$(ds_skills routing --skill-dir "$SKILL" opencode-config) || die "invalid 
 lst=$(py laststart "$EVID"); lrc=$?
 if [ "$lrc" = 0 ]; then die "the last impl.log row is start: a run was killed; run implement.sh --discard --bootstrap <cmd|none> first"; fi
 [ "$lrc" = 1 ] || die "cannot read $EVID/impl.log (laststart exit $lrc): the round cannot be confirmed safe to start"
-pinfo=$(py plan "$EVID" "$step") || die "no logged planner plan in $EVID/gates.log with a matching file (run gate.sh plan first)"
+pinfo=$(py plan "$EVID" "$step" "$tier") || die "no logged planner plan in $EVID/gates.log or valid brief-low.json (run gate.sh plan first)"
 IFS=$'\t' read -r pf ps round counted <<< "$pinfo"
 case ${round}${counted} in ''|*[!0-9]*) die "impl.log plan lookup printed no round numbers; refusing to guess the round"; esac
 [ -n "$pf" ] && [ -n "$ps" ] || die "impl.log plan lookup printed no plan file; refusing to guess the brief"
