@@ -981,7 +981,7 @@ fn polish_nits_carry_blocks_github_and_agent_config_on_low_and_medium() {
 }
 
 #[test]
-fn polish_nits_carry_security_carries_when_other_gate_failed_identically() {
+fn identical_diff_carry_security_carries_when_other_gate_failed() {
     let temp = Temp::new("carry-other-gate");
     let repo = Repo::new(&temp, "repo");
     let _g = commit(&repo.repo, &[(S, "v1\n")], D3, "g");
