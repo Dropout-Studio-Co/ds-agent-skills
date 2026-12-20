@@ -1252,7 +1252,11 @@ fn replayed_child_thread(rows: &[Value], child_thread: &str) -> Option<&'static 
         if status == Some("ok") {
             return Some("ok");
         }
-        if status == Some("invalid") && reason == Some("usage_limit") {
+        if (status == Some("invalid") && reason == Some("usage_limit"))
+            || (status == Some("blocked")
+                && reason
+                    .is_some_and(|text| text.ends_with(" quota exhausted on every live instance")))
+        {
             usage_limit = true;
         }
     }
@@ -3360,6 +3364,7 @@ mod tests {
         let raw = [
             r#"{"session_id":"used-ok","gate":"plan","key":"k","status":"ok","reason":""}"#,
             r#"{"session_id":"used-limit","gate":"review","key":"other-key","status":"invalid","reason":"usage_limit"}"#,
+            r#"{"session_id":"blocked-quota","gate":"plan","key":"k","status":"blocked","reason":"neon-model quota exhausted on every live instance"}"#,
             r#"{"session_id":"retry-invalid","gate":"plan","key":"k","status":"invalid","reason":"invalid output: bad"}"#,
             r#"{"session_id":"refused","gate":"plan","key":"k","status":"blocked","reason":"safety refusal"}"#,
         ];
@@ -3367,6 +3372,10 @@ mod tests {
         assert_eq!(replayed_child_thread(&rows, "used-ok"), Some("ok"));
         let got = replayed_child_thread(&rows, "used-limit");
         assert_eq!(got, Some("usage_limit"));
+        assert_eq!(
+            replayed_child_thread(&rows, "blocked-quota"),
+            Some("usage_limit")
+        );
         assert_eq!(replayed_child_thread(&rows, "retry-invalid"), None);
         assert_eq!(replayed_child_thread(&rows, "refused"), None);
         assert_eq!(replayed_child_thread(&rows, "fresh"), None);

@@ -1917,10 +1917,10 @@ mod tests {
         alt["routes"]["alt_review"] = v(review);
         alt["routes"]["alt_code"] = v(code);
         alt["conductor"]["fallbacks"] = json!(["alt_code"]);
-        let plan_gate = r#"[{"route":"alt_review","efforts":{"low":"medium","medium":"medium","high":"medium"},"trigger_effort":"high"}]"#;
+        let review_gate = r#"[{"route":"alt_review","efforts":{"low":"medium","medium":"medium","high":"medium"},"trigger_effort":"high"}]"#;
         let sec_gate = r#"[{"route":"alt_review","efforts":{"high":"medium"},"trigger_effort":"high"},{"route":"alt_code","efforts":{"high":"medium"},"trigger_effort":"high"}]"#;
         let epoch_gate = r#"[{"route":"alt_review","efforts":{"medium":"high","high":"high"}}]"#;
-        alt["gates"]["review"] = v(plan_gate);
+        alt["gates"]["review"] = v(review_gate);
         alt["gates"]["security"] = v(sec_gate);
         alt["gates"]["epoch"] = v(epoch_gate);
         alt["ui_gates"]["plan"][1]["route"] = "alt_code".into();
