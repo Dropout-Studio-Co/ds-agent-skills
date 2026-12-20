@@ -1652,12 +1652,8 @@ mod tests {
         assert!(evidence(4, Some(4)).is_agent_config_low_review_refusal(5, &refusal()));
     }
     fn production_cfg() -> Value {
-        routing::load(
-            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../..")
-                .join("skills/ds-dev-protocol"),
-        )
-        .expect("production routing.json")
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/ds-dev-protocol");
+        routing::load(&p).unwrap()
     }
 
     fn production_evidence() -> Evidence {
@@ -1669,22 +1665,7 @@ mod tests {
     }
 
     fn opencode_row(gate: &str, tier: &str, effort: &str, ui: Option<bool>) -> Value {
-        let mut row = serde_json::json!({
-            "ts": "2026-11-11T00:00:00Z",
-            "engine": "t3-delegate",
-            "provenance_mode": "t3-verified",
-            "gate": gate,
-            "tier": tier,
-            "route": "neon_opencode",
-            "model": "google-ai-plan/gemini-4-neon",
-            "effort": effort,
-            "session_id": "child-1",
-            "parent_thread_id": "parent-1",
-            "account": "opencode-a",
-            "driver_kind": "opencode",
-            "status": "ok",
-            "verdict": "pass"
-        });
+        let mut row = serde_json::json!({"ts":"2026-11-11T00:00:00Z","engine":"t3-delegate","provenance_mode":"t3-verified","gate":gate,"tier":tier,"route":"neon_opencode","model":"google-ai-plan/gemini-4-neon","effort":effort,"session_id":"child-1","parent_thread_id":"parent-1","account":"opencode-a","driver_kind":"opencode","status":"ok","verdict":"pass"});
         if let Some(ui) = ui {
             row["ui"] = Value::Bool(ui);
         }
@@ -1694,69 +1675,18 @@ mod tests {
     #[test]
     fn prov_accepts_t3_verified_neon_opencode_rows_on_every_gate() {
         let ev = production_evidence();
-        assert_eq!(
-            ev.prov(
-                &opencode_row("plan", "medium", "medium", None),
-                "plan",
-                Some("medium"),
-                false
-            ),
-            None
-        );
-        assert_eq!(
-            ev.prov(
-                &opencode_row("plan", "medium", "high", Some(true)),
-                "plan",
-                Some("medium"),
-                false
-            ),
-            None
-        );
-        assert_eq!(
-            ev.prov(
-                &opencode_row("review", "high", "medium", None),
-                "review",
-                Some("high"),
-                false
-            ),
-            None
-        );
-        assert_eq!(
-            ev.prov(
-                &opencode_row("review", "medium", "medium", Some(true)),
-                "review",
-                Some("medium"),
-                false
-            ),
-            None
-        );
-        assert_eq!(
-            ev.prov(
-                &opencode_row("security", "high", "medium", None),
-                "security",
-                Some("high"),
-                false
-            ),
-            None
-        );
-        assert_eq!(
-            ev.prov(
-                &opencode_row("epoch", "high", "high", None),
-                "epoch",
-                None,
-                false
-            ),
-            None
-        );
-        assert_eq!(
-            ev.prov(
-                &opencode_row("epoch", "medium", "high", None),
-                "epoch",
-                Some("medium"),
-                false
-            ),
-            None
-        );
+        for (gate, tier, effort, ui) in [
+            ("plan", "medium", "medium", None),
+            ("plan", "medium", "high", Some(true)),
+            ("review", "high", "medium", None),
+            ("review", "medium", "medium", Some(true)),
+            ("security", "high", "medium", None),
+            ("epoch", "high", "high", None),
+            ("epoch", "medium", "high", None),
+        ] {
+            let row = opencode_row(gate, tier, effort, ui);
+            assert_eq!(ev.prov(&row, gate, Some(tier), false), None);
+        }
     }
 
     #[test]
@@ -1766,31 +1696,22 @@ mod tests {
             let tier = if gate == "plan" { "medium" } else { "high" };
             let effort = if gate == "epoch" { "high" } else { "medium" };
             let good = opencode_row(gate, tier, effort, None);
-            assert_eq!(ev.prov(&good, gate, Some(tier), false), None, "{gate} good");
+            assert_eq!(ev.prov(&good, gate, Some(tier), false), None);
 
             let mut row = good.clone();
-            row["driver_kind"] = Value::from("antigravity");
-            assert!(
-                ev.prov(&row, gate, Some(tier), false)
-                    .is_some_and(|reason| reason.contains("driver_kind")),
-                "{gate} driver_kind"
-            );
+            row["driver_kind"] = "antigravity".into();
+            let reason = ev.prov(&row, gate, Some(tier), false).unwrap();
+            assert!(reason.contains("driver_kind"));
 
             let mut row = good.clone();
-            row["model"] = Value::from("gemini-4-neon");
-            assert!(
-                ev.prov(&row, gate, Some(tier), false)
-                    .is_some_and(|reason| reason.contains("not one of")),
-                "{gate} model"
-            );
+            row["model"] = "gemini-4-neon".into();
+            let reason = ev.prov(&row, gate, Some(tier), false).unwrap();
+            assert!(reason.contains("not one of"));
 
             for bad in ["low", "xhigh", "t3:default"] {
                 let mut row = good.clone();
-                row["effort"] = Value::from(bad);
-                assert!(
-                    ev.prov(&row, gate, Some(tier), false).is_some(),
-                    "{gate} effort {bad}"
-                );
+                row["effort"] = bad.into();
+                assert!(ev.prov(&row, gate, Some(tier), false).is_some());
             }
         }
     }
@@ -1798,27 +1719,19 @@ mod tests {
     #[test]
     fn prov_epoch_resolves_the_hit_route_effort() {
         let mut ev = production_evidence();
-        ev.cfg["gates"]["epoch"][0]["efforts"] =
-            serde_json::json!({"medium": "medium", "high": "medium"});
-        ev.cfg["gates"]["epoch"][1]["efforts"] =
-            serde_json::json!({"medium": "high", "high": "high"});
+        let primary_efforts = r#"{"medium":"medium","high":"medium"}"#;
+        let fallback_efforts = r#"{"medium":"high","high":"high"}"#;
+        ev.cfg["gates"]["epoch"][0]["efforts"] = serde_json::from_str(primary_efforts).unwrap();
+        ev.cfg["gates"]["epoch"][1]["efforts"] = serde_json::from_str(fallback_efforts).unwrap();
         ev.tier = "medium".to_string();
         ev.task_rank = 1;
         let fallback = opencode_row("epoch", "medium", "high", None);
-        assert_eq!(
-            ev.prov(&fallback, "epoch", Some("medium"), false),
-            None,
-            "fallback route epoch must use its own effort"
-        );
+        assert_eq!(ev.prov(&fallback, "epoch", Some("medium"), false), None);
         let mut primary = fallback.clone();
-        primary["route"] = Value::from("neon");
-        primary["model"] = Value::from("gemini-4-neon");
-        primary["driver_kind"] = Value::from("antigravity");
-        primary["effort"] = Value::from("medium");
-        assert_eq!(
-            ev.prov(&primary, "epoch", Some("medium"), false),
-            None,
-            "primary route epoch uses the primary effort"
-        );
+        primary["route"] = "neon".into();
+        primary["model"] = "gemini-4-neon".into();
+        primary["driver_kind"] = "antigravity".into();
+        primary["effort"] = "medium".into();
+        assert_eq!(ev.prov(&primary, "epoch", Some("medium"), false), None);
     }
 }

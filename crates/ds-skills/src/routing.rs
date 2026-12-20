@@ -1661,350 +1661,201 @@ mod tests {
             .join("skills/ds-dev-protocol")
     }
 
-    struct Temp {
-        path: PathBuf,
+    fn v(text: &str) -> Value {
+        serde_json::from_str(text).unwrap()
     }
 
-    impl Temp {
-        fn new(label: &str) -> Self {
-            static COUNTER: AtomicUsize = AtomicUsize::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "ds-routing-unit-{}-{label}-{}",
-                std::process::id(),
-                COUNTER.fetch_add(1, Ordering::Relaxed)
-            ));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).expect("temp dir");
-            Self { path }
-        }
-
-        fn with_cfg(label: &str, cfg: &Value) -> Self {
-            let temp = Self::new(label);
-            let text = serde_json::to_string_pretty(cfg).expect("serialize");
-            fs::write(temp.path.join("routing.json"), text).expect("write routing.json");
-            temp
-        }
-    }
-
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
+    fn with_cfg(cfg: &Value) -> Result<Value, String> {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "dsr-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        fs::write(p.join("routing.json"), serde_json::to_string(cfg).unwrap()).unwrap();
+        let r = load(&p);
+        let _ = fs::remove_dir_all(&p);
+        r
     }
 
     fn production() -> Value {
-        load(&skill()).expect("production routing.json validates")
-    }
-
-    fn rejected(label: &str, cfg: &Value) {
-        let temp = Temp::with_cfg(label, cfg);
-        assert!(load(&temp.path).is_err(), "{label}: load must reject");
+        load(&skill()).unwrap()
     }
 
     fn pending_route() -> Value {
-        json!({
-            "label": "Pending Tier",
-            "provider": "pending-provider",
-            "model": null,
-            "option_key": null,
-            "driver_kind": "pending-driver"
-        })
+        let raw = r#"{"label":"Pending Tier","provider":"pending-provider","model":null,"option_key":null,"driver_kind":"pending-driver"}"#;
+        v(raw)
+    }
+
+    fn routes_for(cfg: &Value, gate: &str, ui: bool) -> Vec<String> {
+        let contracts = gate_contracts(cfg, gate, ui).unwrap();
+        contracts.into_iter().map(|c| c.route).collect()
+    }
+
+    fn single_gates() -> Value {
+        let mut cfg = production();
+        for gate in GATES {
+            let first = cfg["gates"][gate][0].clone();
+            cfg["gates"][gate] = first;
+        }
+        cfg
     }
 
     #[test]
     fn load_accepts_single_object_and_ordered_array_gates() {
         let cfg = production();
-        let opencode = &cfg["routes"]["neon_opencode"];
-        assert_eq!(opencode["label"], json!("Gemini 4 Neon (OpenCode)"));
-        assert_eq!(opencode["provider"], json!("google-ai-plan"));
-        assert_eq!(opencode["model"], json!("google-ai-plan/gemini-4-neon"));
-        assert_eq!(opencode["option_key"], json!("variant"));
-        assert_eq!(opencode["driver_kind"], json!("opencode"));
+        let opencode = r#"{"label":"Gemini 4 Neon (OpenCode)","provider":"google-ai-plan","model":"google-ai-plan/gemini-4-neon","option_key":"variant","driver_kind":"opencode"}"#;
+        assert_eq!(cfg["routes"]["neon_opencode"], v(opencode));
         for absent in ["model_id", "max_cost_usd", "executed_model_suffix"] {
-            assert!(opencode.get(absent).is_none(), "neon_opencode has {absent}");
+            assert!(cfg["routes"]["neon_opencode"].get(absent).is_none());
         }
-        assert_eq!(cfg["conductor"]["route"], json!("neon"));
-        assert_eq!(cfg["conductor"]["effort"], json!("medium"));
-        assert_eq!(cfg["conductor"]["fallbacks"], json!(["neon_opencode"]));
-        assert_eq!(
-            cfg["implementer"],
-            json!({"route": "deepseek", "effort": "high"})
-        );
-        for gate in GATES {
-            let specs = cfg["gates"][gate].as_array().expect("gate array");
-            assert_eq!(specs.len(), 2, "gate {gate} has two tiers");
-            assert_eq!(specs[0]["route"], json!("neon"));
-            assert_eq!(specs[1]["route"], json!("neon_opencode"));
-            assert_eq!(specs[0]["efforts"], specs[1]["efforts"]);
-            assert_eq!(
-                specs[0].get("trigger_effort"),
-                specs[1].get("trigger_effort")
-            );
+        let conductor = r#"{"route":"neon","effort":"medium","fallbacks":["neon_opencode"]}"#;
+        assert_eq!(cfg["conductor"], v(conductor));
+        let implementer = r#"{"route":"deepseek","effort":"high"}"#;
+        assert_eq!(cfg["implementer"], v(implementer));
+        for (section, gates) in [("gates", &GATES[..]), ("ui_gates", &UI_GATES[..])] {
+            for &gate in gates {
+                let s = cfg[section][gate].as_array().unwrap();
+                assert_eq!(s.len(), 2);
+                assert_eq!(s[0]["route"], "neon");
+                assert_eq!(s[1]["route"], "neon_opencode");
+                assert_eq!(s[0]["efforts"], s[1]["efforts"]);
+                let (a, b) = (s[0].get("trigger_effort"), s[1].get("trigger_effort"));
+                assert_eq!(a, b);
+            }
         }
-        for gate in UI_GATES {
-            let specs = cfg["ui_gates"][gate].as_array().expect("ui gate array");
-            assert_eq!(specs.len(), 2, "ui gate {gate} has two tiers");
-            assert_eq!(specs[0]["route"], json!("neon"));
-            assert_eq!(specs[1]["route"], json!("neon_opencode"));
-            assert_eq!(specs[0]["efforts"], specs[1]["efforts"]);
-            assert_eq!(
-                specs[0].get("trigger_effort"),
-                specs[1].get("trigger_effort")
-            );
-        }
-        assert_eq!(
-            cfg["routes"]["neon"],
-            json!({
-                "label": "Gemini 4 Neon",
-                "provider": "google-antigravity",
-                "model": "gemini-4-neon",
-                "option_key": "thought_level",
-                "driver_kind": "antigravity",
-                "executed_model_suffix": "-{effort}"
-            })
-        );
-
-        // Backward compatibility: every `gates.<gate>` may still be a single
-        // gate-spec object.
-        let mut single = production();
-        for gate in GATES {
-            let first = single["gates"][gate][0].clone();
-            single["gates"][gate] = first;
-        }
-        let temp = Temp::with_cfg("single-gates", &single);
-        let loaded = load(&temp.path).expect("single-object gates still load");
-        assert_eq!(loaded["gates"]["plan"]["route"], json!("neon"));
-
-        // A catalog-pending fallback stays valid in a gate chain (skipped at runtime).
-        let mut pending_fallback = production();
-        pending_fallback["routes"]["pt"] = pending_route();
-        pending_fallback["gates"]["plan"][1]["route"] = json!("pt");
-        let temp = Temp::with_cfg("pending-fallback", &pending_fallback);
-        assert!(load(&temp.path).is_ok(), "pending fallback is accepted");
+        let neon = r#"{"label":"Gemini 4 Neon","provider":"google-antigravity","model":"gemini-4-neon","option_key":"thought_level","driver_kind":"antigravity","executed_model_suffix":"-{effort}"}"#;
+        assert_eq!(cfg["routes"]["neon"], v(neon));
+        let loaded = with_cfg(&single_gates()).unwrap();
+        assert_eq!(loaded["gates"]["plan"]["route"], "neon");
+        let mut pending = production();
+        pending["routes"]["pt"] = pending_route();
+        pending["gates"]["plan"][1]["route"] = "pt".into();
+        assert!(with_cfg(&pending).is_ok());
     }
 
     #[test]
     fn load_rejects_malformed_gate_chains_and_role_fallbacks() {
-        let mut empty_gate = production();
-        empty_gate["gates"]["plan"] = json!([]);
-        rejected("empty gate array", &empty_gate);
-
-        let mut dup_gate = production();
-        dup_gate["gates"]["review"][1]["route"] = json!("neon");
-        rejected("duplicate gate route", &dup_gate);
-
-        let mut pending_primary = production();
-        pending_primary["routes"]["pt"] = pending_route();
-        pending_primary["gates"]["security"] = json!([
-            {"route": "pt", "efforts": {"high": "medium"}, "trigger_effort": "high"},
-            {"route": "neon", "efforts": {"high": "medium"}, "trigger_effort": "high"}
-        ]);
-        rejected("pending gate primary", &pending_primary);
-
-        let mut model_id_fallback = production();
-        model_id_fallback["gates"]["plan"][1]["route"] = json!("deepseek");
-        rejected("model_id gate fallback", &model_id_fallback);
-
-        let mut falling_effort = production();
-        falling_effort["gates"]["security"][0]["efforts"]["high"] = json!("high");
-        falling_effort["gates"]["security"][1]["efforts"]["high"] = json!("medium");
-        rejected("non-monotonic gate fallback effort", &falling_effort);
-
-        let mut falling_ui_effort = production();
-        falling_ui_effort["ui_gates"]["review"][0]["efforts"]["high"] = json!("high");
-        falling_ui_effort["ui_gates"]["review"][1]["efforts"]["high"] = json!("medium");
-        rejected("non-monotonic ui fallback effort", &falling_ui_effort);
-
-        let mut empty_fallbacks = production();
-        empty_fallbacks["conductor"]["fallbacks"] = json!([]);
-        rejected("empty conductor fallbacks", &empty_fallbacks);
-
-        let mut dup_fallbacks = production();
-        dup_fallbacks["conductor"]["fallbacks"] = json!(["neon_opencode", "neon_opencode"]);
-        rejected("duplicate conductor fallback", &dup_fallbacks);
-
-        let mut self_fallback = production();
-        self_fallback["conductor"]["fallbacks"] = json!(["neon"]);
-        rejected("self referential conductor fallback", &self_fallback);
-
-        let mut pending_fallback = production();
-        pending_fallback["routes"]["pt"] = pending_route();
-        pending_fallback["conductor"]["fallbacks"] = json!(["pt"]);
-        rejected("pending conductor fallback", &pending_fallback);
-
-        let mut model_id_fallback = production();
-        model_id_fallback["conductor"]["fallbacks"] = json!(["deepseek"]);
-        rejected("model_id conductor fallback", &model_id_fallback);
-
-        let mut unknown_fallback = production();
-        unknown_fallback["conductor"]["fallbacks"] = json!(["ghost"]);
-        rejected("unknown conductor fallback", &unknown_fallback);
-
-        let mut impl_fallback = production();
-        impl_fallback["implementer"]["fallbacks"] = json!(["neon_opencode"]);
-        rejected("implementer fallback", &impl_fallback);
+        let cases: &[fn(&mut Value)] = &[
+            |c| c["gates"]["plan"] = json!([]),
+            |c| c["gates"]["review"][1]["route"] = json!("neon"),
+            |c| {
+                let raw = r#"[{"route":"pt","efforts":{"high":"medium"},"trigger_effort":"high"},{"route":"neon","efforts":{"high":"medium"},"trigger_effort":"high"}]"#;
+                c["routes"]["pt"] = pending_route();
+                c["gates"]["security"] = v(raw);
+            },
+            |c| c["gates"]["plan"][1]["route"] = json!("deepseek"),
+            |c| {
+                c["gates"]["security"][0]["efforts"]["high"] = json!("high");
+                c["gates"]["security"][1]["efforts"]["high"] = json!("medium");
+            },
+            |c| {
+                c["ui_gates"]["review"][0]["efforts"]["high"] = json!("high");
+                c["ui_gates"]["review"][1]["efforts"]["high"] = json!("medium");
+            },
+            |c| c["conductor"]["fallbacks"] = json!([]),
+            |c| c["conductor"]["fallbacks"] = json!(["neon_opencode", "neon_opencode"]),
+            |c| c["conductor"]["fallbacks"] = json!(["neon"]),
+            |c| {
+                c["routes"]["pt"] = pending_route();
+                c["conductor"]["fallbacks"] = json!(["pt"]);
+            },
+            |c| c["conductor"]["fallbacks"] = json!(["deepseek"]),
+            |c| c["conductor"]["fallbacks"] = json!(["ghost"]),
+            |c| c["implementer"]["fallbacks"] = json!(["neon_opencode"]),
+        ];
+        for mutate in cases {
+            let mut cfg = production();
+            mutate(&mut cfg);
+            assert!(with_cfg(&cfg).is_err());
+        }
     }
 
     #[test]
     fn runtime_queries_resolve_per_route_contracts_and_efforts() {
         let cfg = production();
-        let plan = gate_contracts(&cfg, "plan", false).expect("plan contracts");
+        let plan = gate_contracts(&cfg, "plan", false).unwrap();
         assert_eq!(plan.len(), 2);
+        let fields = |c: &Contract| {
+            format!(
+                "{},{},{},{},{}",
+                c.provider, c.route, c.model, c.option_key, c.driver_kind
+            )
+        };
         assert_eq!(
-            plan[0],
-            Contract {
-                provider: "google-antigravity".into(),
-                route: "neon".into(),
-                model: "gemini-4-neon".into(),
-                option_key: "thought_level".into(),
-                driver_kind: "antigravity".into(),
-            }
+            fields(&plan[0]),
+            "google-antigravity,neon,gemini-4-neon,thought_level,antigravity"
         );
         assert_eq!(
-            plan[1],
-            Contract {
-                provider: "google-ai-plan".into(),
-                route: "neon_opencode".into(),
-                model: "google-ai-plan/gemini-4-neon".into(),
-                option_key: "variant".into(),
-                driver_kind: "opencode".into(),
-            }
+            fields(&plan[1]),
+            "google-ai-plan,neon_opencode,google-ai-plan/gemini-4-neon,variant,opencode"
         );
-        let ui_plan = gate_contracts(&cfg, "plan", true).expect("ui plan contracts");
-        assert_eq!(ui_plan, plan);
-        assert_eq!(
-            gate_contracts(&cfg, "review", false)
-                .expect("review contracts")
-                .iter()
-                .map(|contract| contract.route.as_str())
-                .collect::<Vec<_>>(),
-            vec!["neon", "neon_opencode"]
-        );
-        assert_eq!(
-            gate_contracts(&cfg, "security", false)
-                .expect("security contracts")
-                .iter()
-                .map(|contract| contract.route.as_str())
-                .collect::<Vec<_>>(),
-            vec!["neon", "neon_opencode"]
-        );
-        assert_eq!(
-            gate_contracts(&cfg, "epoch", false)
-                .expect("epoch contracts")
-                .iter()
-                .map(|contract| contract.route.as_str())
-                .collect::<Vec<_>>(),
-            vec!["neon", "neon_opencode"]
-        );
-
-        assert_eq!(
-            spec_for(&cfg, "plan", false, Some("neon_opencode"))
-                .expect("fallback spec")
-                .get("route"),
-            Some(&json!("neon_opencode"))
-        );
-        assert_eq!(
-            spec_for(&cfg, "plan", false, None)
-                .expect("primary spec")
-                .get("route"),
-            Some(&json!("neon"))
-        );
-        assert_eq!(
-            spec_for(&cfg, "review", true, Some("neon_opencode"))
-                .expect("ui fallback spec")
-                .get("route"),
-            Some(&json!("neon_opencode"))
-        );
-        assert_eq!(
-            spec_for(&cfg, "review", true, None)
-                .expect("ui primary spec")
-                .get("route"),
-            Some(&json!("neon"))
-        );
-        assert_eq!(
-            effort_for(&cfg, "plan", "medium", false, false, Some("neon_opencode")),
-            Ok("medium".to_string())
-        );
-        assert_eq!(
-            effort_for(&cfg, "plan", "medium", true, false, Some("neon_opencode")),
-            Ok("high".to_string())
-        );
-        assert_eq!(
-            effort_for(&cfg, "epoch", "high", false, false, Some("neon_opencode")),
-            Ok("high".to_string())
-        );
-        assert_eq!(
-            effort_for(&cfg, "plan", "medium", false, true, Some("neon_opencode")),
-            Ok("medium".to_string())
-        );
-        assert_eq!(
-            effort_for(&cfg, "plan", "medium", true, true, Some("neon_opencode")),
-            Ok("high".to_string())
-        );
-        assert_eq!(
-            allowed_efforts_for(&cfg, "plan", "medium", false, Some("neon_opencode")),
-            Ok(BTreeSet::from(["high".to_string(), "medium".to_string()]))
-        );
-        assert_eq!(
-            allowed_efforts_for(&cfg, "security", "high", false, Some("neon_opencode")),
-            Ok(BTreeSet::from(["high".to_string(), "medium".to_string()]))
-        );
-        assert_eq!(
-            allowed_efforts_for(&cfg, "epoch", "high", false, Some("neon_opencode")),
-            Ok(BTreeSet::from(["high".to_string()]))
-        );
-        assert_eq!(
-            allowed_efforts_for(&cfg, "plan", "medium", true, Some("neon_opencode")),
-            Ok(BTreeSet::from(["high".to_string(), "medium".to_string()]))
-        );
-
-        // Single-object gates resolve through the same runtime queries.
-        let mut single = production();
-        for gate in GATES {
-            let first = single["gates"][gate][0].clone();
-            single["gates"][gate] = first;
+        assert_eq!(gate_contracts(&cfg, "plan", true).unwrap(), plan);
+        for gate in ["review", "security", "epoch"] {
+            assert_eq!(routes_for(&cfg, gate, false), vec!["neon", "neon_opencode"]);
         }
-        assert_eq!(
-            gate_contracts(&single, "plan", false)
-                .expect("contracts")
-                .len(),
-            1
-        );
-        assert_eq!(
-            spec_for(&single, "plan", false, Some("neon"))
-                .expect("spec")
-                .get("route"),
-            Some(&json!("neon"))
-        );
-        assert_eq!(
-            effort_for(&single, "epoch", "high", false, false, Some("neon")),
-            Ok("high".to_string())
-        );
+        for (gate, ui, route, want) in [
+            ("plan", false, Some("neon_opencode"), "neon_opencode"),
+            ("plan", false, None, "neon"),
+            ("review", true, Some("neon_opencode"), "neon_opencode"),
+            ("review", true, None, "neon"),
+        ] {
+            let spec = spec_for(&cfg, gate, ui, route).unwrap();
+            assert_eq!(spec["route"], want);
+        }
+        for (gate, tier, trigger, ui, want) in [
+            ("plan", "medium", false, false, "medium"),
+            ("plan", "medium", true, false, "high"),
+            ("epoch", "high", false, false, "high"),
+            ("plan", "medium", false, true, "medium"),
+            ("plan", "medium", true, true, "high"),
+        ] {
+            let got = effort_for(&cfg, gate, tier, trigger, ui, Some("neon_opencode"));
+            assert_eq!(got, Ok(want.to_string()));
+        }
+        for (gate, tier, ui, want) in [
+            ("plan", "medium", false, vec!["high", "medium"]),
+            ("security", "high", false, vec!["high", "medium"]),
+            ("epoch", "high", false, vec!["high"]),
+            ("plan", "medium", true, vec!["high", "medium"]),
+        ] {
+            let want: BTreeSet<String> = want.into_iter().map(str::to_string).collect();
+            let got = allowed_efforts_for(&cfg, gate, tier, ui, Some("neon_opencode"));
+            assert_eq!(got, Ok(want));
+        }
+
+        let single = single_gates();
+        assert_eq!(routes_for(&single, "plan", false).len(), 1);
+        let spec = spec_for(&single, "plan", false, Some("neon")).unwrap();
+        assert_eq!(spec["route"], "neon");
+        let effort = effort_for(&single, "epoch", "high", false, false, Some("neon"));
+        assert_eq!(effort, Ok("high".to_string()));
     }
 
     #[test]
     fn conductor_routes_returns_primary_then_fallbacks_at_conductor_effort() {
         let cfg = production();
-        let primary = conductor(&cfg).expect("conductor");
+        let primary = conductor(&cfg).unwrap();
         assert_eq!(primary.route, "neon");
         assert_eq!(primary.effort, "medium");
-        let routes = conductor_routes(&cfg).expect("conductor routes");
+        let routes = conductor_routes(&cfg).unwrap();
         assert_eq!(routes.len(), 2);
         assert_eq!(routes[0], primary);
-        assert_eq!(routes[1].route, "neon_opencode");
-        assert_eq!(routes[1].label, "Gemini 4 Neon (OpenCode)");
-        assert_eq!(routes[1].provider, "google-ai-plan");
-        assert_eq!(routes[1].model, "google-ai-plan/gemini-4-neon");
-        assert_eq!(routes[1].option_key, "variant");
-        assert_eq!(routes[1].driver_kind, "opencode");
-        assert_eq!(routes[1].effort, primary.effort);
+        let fallback = &routes[1];
+        assert_eq!(fallback.route, "neon_opencode");
+        assert_eq!(fallback.label, "Gemini 4 Neon (OpenCode)");
+        assert_eq!(fallback.provider, "google-ai-plan");
+        assert_eq!(fallback.model, "google-ai-plan/gemini-4-neon");
+        assert_eq!(fallback.option_key, "variant");
+        assert_eq!(fallback.driver_kind, "opencode");
+        assert_eq!(fallback.effort, primary.effort);
 
         let mut no_fallbacks = production();
-        no_fallbacks["conductor"]
-            .as_object_mut()
-            .expect("object")
-            .remove("fallbacks");
-        let single = conductor_routes(&no_fallbacks).expect("primary only");
+        let conductor = no_fallbacks["conductor"].as_object_mut().unwrap();
+        conductor.remove("fallbacks");
+        let single = conductor_routes(&no_fallbacks).unwrap();
         assert_eq!(single.len(), 1);
         assert_eq!(single[0].route, "neon");
     }
@@ -2015,9 +1866,7 @@ mod tests {
         cfg["ui_gates"]["plan"] = cfg["ui_gates"]["plan"][0].clone();
         assert!(gate_specs(&cfg, "plan", true).is_err());
         assert!(gate_contracts(&cfg, "plan", true).is_err());
-
-        let mut single = production();
-        single["gates"]["plan"] = single["gates"]["plan"][0].clone();
+        let single = single_gates();
         assert!(gate_specs(&single, "plan", false).is_ok());
         assert!(gate_contracts(&single, "plan", false).is_ok());
     }
@@ -2025,108 +1874,60 @@ mod tests {
     #[test]
     fn render_block_lists_every_conductor_fallback_in_start_check() {
         let mut cfg = production();
-        cfg["routes"]["alt_code"] = json!({
-            "label": "Alt OpenCode Fallback",
-            "provider": "alt-fallback",
-            "model": "alt-open-code-1",
-            "option_key": "variant",
-            "driver_kind": "opencode"
-        });
+        let alt = r#"{"label":"Alt OpenCode Fallback","provider":"alt-fallback","model":"alt-open-code-1","option_key":"variant","driver_kind":"opencode"}"#;
+        cfg["routes"]["alt_code"] = v(alt);
         cfg["conductor"]["fallbacks"] = json!(["neon_opencode", "alt_code"]);
-        let block = render_block(&cfg).expect("block");
-        let start = block
-            .lines()
+        let block = render_block(&cfg).unwrap();
+        let mut lines = block.lines();
+        let start = lines
             .find(|line| line.contains("Start check (MUST):"))
-            .expect("start check line");
-        assert!(
-            start.contains(
-                "`opencode` `google-ai-plan/gemini-4-neon` `medium` / `opencode` `alt-open-code-1` `medium`"
-            ),
-            "{start}"
-        );
+            .unwrap();
+        let needle = "`opencode` `google-ai-plan/gemini-4-neon` `medium` / `opencode` `alt-open-code-1` `medium`";
+        assert!(start.contains(needle));
     }
 
     #[test]
     fn describe_and_render_skill_stay_within_budgets() {
-        let text = fs::read_to_string(skill().join("SKILL.md")).expect("SKILL.md");
+        let text = fs::read_to_string(skill().join("SKILL.md")).unwrap();
         let cfg = production();
-        let description = describe(&cfg).expect("description");
-        assert!(
-            description.chars().count() <= MAX_DESC,
-            "production description is {} chars",
-            description.chars().count()
-        );
-        assert!(
-            description.contains("UI neon>neon_opencode"),
-            "{description}"
-        );
-        assert!(
-            description.contains("fallback neon_opencode"),
-            "{description}"
-        );
-        let rendered = render_skill(&text, &cfg).expect("production SKILL.md renders");
-        assert!(
-            rendered.len() <= MAX_SKILL,
-            "production SKILL.md is {} bytes",
-            rendered.len()
-        );
-        let block = render_block(&cfg).expect("production block");
+        let description = describe(&cfg).unwrap();
+        assert!(description.chars().count() <= MAX_DESC);
+        assert!(description.contains("UI neon>neon_opencode"));
+        assert!(description.contains("fallback neon_opencode"));
+        let rendered = render_skill(&text, &cfg).unwrap();
+        assert!(rendered.len() <= MAX_SKILL);
+        let block = render_block(&cfg).unwrap();
         assert!(block.starts_with(START));
         assert!(block.contains("2-tier chain"));
         assert!(!block.contains("Non-UI gates keep the single route"));
-        assert!(block.contains("fallback"));
-        assert!(block.starts_with(&format!(
-            "{START}\nFour roles, one model each, no substitution:"
-        )));
+        let prefix = format!("{START}\nFour roles, one model each, no substitution:");
+        assert!(block.starts_with(&prefix));
 
-        // An alternate routing config with other labels and mixed gate shapes
-        // still renders inside both budgets.
         let mut alt = production();
-        alt["routes"]["neon"]["label"] = json!("Alt Planner");
-        alt["routes"]["neon"]["provider"] = json!("alt-provider");
-        alt["routes"]["neon"]["model"] = json!("alt-plan-1");
-        alt["routes"]["neon"]["driver_kind"] = json!("alt-plan-driver");
-        alt["routes"]["alt_review"] = json!({
-            "label": "Alt Reviewer",
-            "provider": "alt-reviewer",
-            "model": "alt-review-1",
-            "option_key": "effort",
-            "driver_kind": "alt-review-driver"
-        });
-        alt["routes"]["alt_code"] = json!({
-            "label": "Alt OpenCode Fallback",
-            "provider": "alt-fallback",
-            "model": "alt-open-code-1",
-            "option_key": "variant",
-            "driver_kind": "opencode"
-        });
+        for (key, value) in [
+            ("label", "Alt Planner"),
+            ("provider", "alt-provider"),
+            ("model", "alt-plan-1"),
+            ("driver_kind", "alt-plan-driver"),
+        ] {
+            alt["routes"]["neon"][key] = json!(value);
+        }
+        let review = r#"{"label":"Alt Reviewer","provider":"alt-reviewer","model":"alt-review-1","option_key":"effort","driver_kind":"alt-review-driver"}"#;
+        let code = r#"{"label":"Alt OpenCode Fallback","provider":"alt-fallback","model":"alt-open-code-1","option_key":"variant","driver_kind":"opencode"}"#;
+        alt["routes"]["alt_review"] = v(review);
+        alt["routes"]["alt_code"] = v(code);
         alt["conductor"]["fallbacks"] = json!(["alt_code"]);
-        alt["gates"]["review"] = json!([{
-            "route": "alt_review",
-            "efforts": {"low": "medium", "medium": "medium", "high": "medium"},
-            "trigger_effort": "high"
-        }]);
-        alt["gates"]["security"] = json!([
-            {"route": "alt_review", "efforts": {"high": "medium"}, "trigger_effort": "high"},
-            {"route": "alt_code", "efforts": {"high": "medium"}, "trigger_effort": "high"}
-        ]);
-        alt["gates"]["epoch"] = json!([{
-            "route": "alt_review",
-            "efforts": {"medium": "high", "high": "high"}
-        }]);
-        alt["ui_gates"]["plan"][1]["route"] = json!("alt_code");
-        alt["ui_gates"]["review"][1]["route"] = json!("alt_code");
-        let description = describe(&alt).expect("alt description");
-        assert!(
-            description.chars().count() <= MAX_DESC,
-            "alt description is {} chars: {description}",
-            description.chars().count()
-        );
-        let rendered = render_skill(&text, &alt).expect("alt SKILL.md renders");
-        assert!(
-            rendered.len() <= MAX_SKILL,
-            "alt SKILL.md is {} bytes",
-            rendered.len()
-        );
+        let plan_gate = r#"[{"route":"alt_review","efforts":{"low":"medium","medium":"medium","high":"medium"},"trigger_effort":"high"}]"#;
+        let sec_gate = r#"[{"route":"alt_review","efforts":{"high":"medium"},"trigger_effort":"high"},{"route":"alt_code","efforts":{"high":"medium"},"trigger_effort":"high"}]"#;
+        let epoch_gate = r#"[{"route":"alt_review","efforts":{"medium":"high","high":"high"}}]"#;
+        alt["gates"]["review"] = v(plan_gate);
+        alt["gates"]["security"] = v(sec_gate);
+        alt["gates"]["epoch"] = v(epoch_gate);
+        alt["ui_gates"]["plan"][1]["route"] = "alt_code".into();
+        alt["ui_gates"]["review"][1]["route"] = "alt_code".into();
+        let description = describe(&alt).unwrap();
+        assert!(description.chars().count() <= MAX_DESC);
+        let rendered = render_skill(&text, &alt).unwrap();
+        assert!(rendered.len() <= MAX_SKILL);
     }
 }

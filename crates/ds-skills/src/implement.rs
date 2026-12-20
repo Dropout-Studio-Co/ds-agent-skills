@@ -3635,11 +3635,9 @@ mod tests {
         assert!(left.is_empty(), "left {left:?}");
     }
     fn plan_setup() -> Setup {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join("skills/ds-dev-protocol");
-        let cfg = routing::load(&dir).expect("production routing.json");
-        let implementer = routing::implementer(&cfg).expect("production implementer");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/ds-dev-protocol");
+        let cfg = routing::load(&dir).unwrap();
+        let implementer = routing::implementer(&cfg).unwrap();
         Setup { cfg, implementer }
     }
 
@@ -3657,39 +3655,17 @@ mod tests {
             COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("temp evid");
+        fs::create_dir_all(&dir).unwrap();
         let plan_file = dir.join("plan-k.json");
-        fs::write(
-            &plan_file,
-            "{\"structured_output\":{\"gate\":\"plan\",\"tier\":\"medium\",\"acceptance_criteria\":[\"a\"],\"design\":\"d\",\"files\":[\"f\"],\"tests\":[\"t\"],\"risks\":[],\"rollback\":\"r\"}}\n",
-        )
-        .expect("plan file");
+        let body = r#"{"structured_output":{"gate":"plan","tier":"medium","acceptance_criteria":["a"],"design":"d","files":["f"],"tests":["t"],"risks":[],"rollback":"r"}}"#;
+        fs::write(&plan_file, format!("{body}\n")).unwrap();
         let digest = sha(&plan_file);
-        let mut row = serde_json::json!({
-            "gate": "plan",
-            "status": "ok",
-            "verdict": "pass",
-            "key": "k",
-            "route": route,
-            "model": model,
-            "effort": effort,
-            "driver_kind": driver_kind,
-            "account": "account-a",
-            "provenance_mode": "t3-verified",
-            "engine": "t3-delegate",
-            "file": "plan-k.json",
-            "file_sha256": digest,
-            "session_id": "child-1",
-            "parent_thread_id": "parent-1"
-        });
+        let mut row = serde_json::json!({"gate":"plan","status":"ok","verdict":"pass","key":"k","route":route,"model":model,"effort":effort,"driver_kind":driver_kind,"account":"account-a","provenance_mode":"t3-verified","engine":"t3-delegate","file":"plan-k.json","file_sha256":digest,"session_id":"child-1","parent_thread_id":"parent-1"});
         if let Some(ui) = ui {
             row["ui"] = Value::Bool(ui);
         }
-        fs::write(
-            dir.join("gates.log"),
-            format!("{}\n", serde_json::to_string(&row).expect("row")),
-        )
-        .expect("gates.log");
+        let log = format!("{}\n", serde_json::to_string(&row).unwrap());
+        fs::write(dir.join("gates.log"), log).unwrap();
         let code = plan_command(&plan_setup(), &dir, "step-1");
         let _ = fs::remove_dir_all(&dir);
         code
@@ -3697,59 +3673,33 @@ mod tests {
 
     #[test]
     fn plan_lookup_accepts_t3_verified_neon_opencode_plan_rows() {
+        let route = "neon_opencode";
+        let model = "google-ai-plan/gemini-4-neon";
+        let dk = "opencode";
+        let ok = |ui: Option<bool>, effort: &str| plan_lookup_case(route, model, effort, dk, ui);
         for (ui, effort) in [
             (None, "medium"),
             (Some(false), "high"),
             (Some(true), "medium"),
         ] {
-            assert_eq!(
-                plan_lookup_case(
-                    "neon_opencode",
-                    "google-ai-plan/gemini-4-neon",
-                    effort,
-                    "opencode",
-                    ui
-                ),
-                0,
-                "neon_opencode plan ui={ui:?} effort={effort} is accepted"
-            );
+            assert_eq!(ok(ui, effort), 0);
         }
     }
 
     #[test]
     fn plan_lookup_rejects_bad_neon_opencode_plan_rows() {
-        for (model, effort, driver_kind, label) in [
-            (
-                "google-ai-plan/gemini-4-neon",
-                "medium",
-                "antigravity",
-                "wrong driver_kind",
-            ),
-            ("gemini-4-neon", "medium", "opencode", "wrong model"),
-            (
-                "google-ai-plan/gemini-4-neon",
-                "low",
-                "opencode",
-                "low effort",
-            ),
-        ] {
-            assert_eq!(
-                plan_lookup_case("neon_opencode", model, effort, driver_kind, None),
-                1,
-                "{label} is rejected"
-            );
+        let run = |route: &str, model: &str, effort: &str, driver_kind: &str| {
+            plan_lookup_case(route, model, effort, driver_kind, None)
+        };
+        let raw = [
+            "neon_opencode|google-ai-plan/gemini-4-neon|medium|antigravity",
+            "neon_opencode|gemini-4-neon|medium|opencode",
+            "neon_opencode|google-ai-plan/gemini-4-neon|low|opencode",
+            "deepseek|opencode-go/deepseek-v4.1-flash|high|opencode",
+        ];
+        for line in raw {
+            let f: Vec<&str> = line.split('|').collect();
+            assert_eq!(run(f[0], f[1], f[2], f[3]), 1);
         }
-        // The implementer stays pinned strictly to deepseek.
-        assert_eq!(
-            plan_lookup_case(
-                "deepseek",
-                "opencode-go/deepseek-v4.1-flash",
-                "high",
-                "opencode",
-                None
-            ),
-            1,
-            "deepseek plan row is not a gate route"
-        );
     }
 }
