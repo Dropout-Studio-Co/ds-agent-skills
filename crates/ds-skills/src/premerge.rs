@@ -1458,14 +1458,6 @@ impl Evidence {
                     ));
                 }
             }
-            if prior_gdiff_fail && source.is_some() {
-                source = None;
-                if reason.is_none() {
-                    reason = Some(format!(
-                        "{gate} failed on this exact diff at an earlier head; never carried"
-                    ));
-                }
-            }
             let no_candidates = candidates.is_empty();
             match source {
                 Some(source) => {

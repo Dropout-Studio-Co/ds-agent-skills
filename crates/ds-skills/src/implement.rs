@@ -233,7 +233,6 @@ fn plan_required(path: &Path) -> Result<Value, String> {
 pub(crate) struct LowBrief {
     pub path: PathBuf,
     pub sha256: String,
-    pub facts_sha256: String,
     pub ts: i64,
 }
 
@@ -412,12 +411,8 @@ pub(crate) fn validate_low_brief(
     let brief = LowBrief {
         path,
         sha256: crate::task_protocol::sha256_hex(&bytes),
-        facts_sha256,
         ts,
     };
-    if brief.facts_sha256.len() != 64 {
-        return Err("brief-low.json facts_sha256 is not 64 lowercase hex characters".to_string());
-    }
     Ok(brief)
 }
 
@@ -4001,7 +3996,6 @@ mod tests {
         let digest = write_low_brief(&dir, &low_plan(), &facts_sha, "2026-11-01T00:00:00Z");
         let brief = validate_low_brief(&dir, true).expect("valid low brief");
         assert_eq!(brief.sha256, digest);
-        assert_eq!(brief.facts_sha256, facts_sha);
         assert_eq!(
             brief.ts,
             pytext::parse_timestamp("2026-11-01T00:00:00Z").unwrap()

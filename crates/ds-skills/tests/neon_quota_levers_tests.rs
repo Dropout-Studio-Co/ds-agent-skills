@@ -107,21 +107,6 @@ macro_rules! px {
         xr!($e, &v, $h, $t, $nd);
     }};
 }
-macro_rules! gd {
-    ($t:expr,$n:expr,$gf:expr,$hf:expr) => {
-        gated($t, $n, $gf, $hf)
-    };
-}
-macro_rules! aj {
-    ($p:expr,$v:expr) => {
-        aj($p, $v)
-    };
-}
-macro_rules! fc {
-    ($r:expr,$f:expr,$d:expr,$m:expr) => {
-        $r.fc($f, $d, $m)
-    };
-}
 
 struct Temp {
     path: PathBuf,
@@ -385,7 +370,7 @@ fn high_row(e: &Env, v: &Path, t: &str, k: &str, f: &Value, s: &str) -> Value {
     row["round"] = json!(3);
     row["effort"] = json!("high");
     row["effort_triggers"] = json!(["reactive-round"]);
-    aj!(&v.join(G), &row);
+    aj(&v.join(G), &row);
     row
 }
 
@@ -535,13 +520,13 @@ fn reactive_round_two_stays_medium_and_round_three_is_reactive() {
     let repo = Repo::new(&temp, "repo");
     let e = Env::new(&temp, &repo);
     let ev = e.evid("evid");
-    aj!(
+    aj(
         &ev.join(G),
-        &json!({"gate": "plan", "status": "ok", "verdict": "pass"})
+        &json!({"gate": "plan", "status": "ok", "verdict": "pass"}),
     );
-    aj!(
+    aj(
         &ev.join(G),
-        &json!({"gate": "review", "status": "ok", "verdict": "fail"})
+        &json!({"gate": "review", "status": "ok", "verdict": "fail"}),
     );
     let skill = skill_dir();
     let pe = |ev: &Path, high: &str| -> String {
@@ -562,12 +547,12 @@ fn reactive_round_two_stays_medium_and_round_three_is_reactive() {
     };
     assert_eq!(pe(&ev, ""), M);
     assert_eq!(pe(&ev, "diff-large"), "high (diff-large)");
-    aj!(
+    aj(
         &ev.join(G),
-        &json!({"gate": "review", "status": "ok", "verdict": "pass"})
+        &json!({"gate": "review", "status": "ok", "verdict": "pass"}),
     );
     assert_eq!(pe(&ev, ""), "high (reactive-round)");
-    let head = fc!(repo, &[(S, "change\n")], TR, "feature");
+    let head = repo.fc(&[(S, "change\n")], TR, "feature");
     let make = |name: &str| -> (PathBuf, String) {
         let v = e.evid(name);
         let f = e.facts(&v);
@@ -594,7 +579,7 @@ fn reactive_round_two_stays_medium_and_round_three_is_reactive() {
 fn low_brief_plan_lookup_and_premerge_happy_path() {
     let temp = Temp::new("low-brief");
     let repo = Repo::new(&temp, "repo");
-    let head = fc!(repo, &[(S, "low\n")], TR, "feature");
+    let head = repo.fc(&[(S, "low\n")], TR, "feature");
     let e = Env::new(&temp, &repo);
     let v = e.evid("evid");
     let f = e.facts(&v);
@@ -632,9 +617,9 @@ fn low_brief_plan_lookup_and_premerge_happy_path() {
     let tampered = e.evid("tampered");
     let tf = e.facts(&tampered);
     low_brief(&tampered, &tf, TP, &[S]);
-    aj!(
+    aj(
         &tampered.join(G),
-        &json!({"gate": "plan", "status": "ok", "verdict": "pass", "key": "k", "file": "plan-k.json", "file_sha256": "00"})
+        &json!({"gate": "plan", "status": "ok", "verdict": "pass", "key": "k", "file": "plan-k.json", "file_sha256": "00"}),
     );
     let o = rj!(e, &tampered, &head, L);
     has!(o, "plan provenance");
@@ -675,7 +660,7 @@ fn low_brief_plan_lookup_and_premerge_happy_path() {
 fn raised_from_low_accepts_brief_low_and_low_review_or_refusal() {
     let temp = Temp::new("raised");
     let repo = Repo::new(&temp, "repo");
-    let head = fc!(repo, &[(S, "raised\n")], R1, "feature");
+    let head = repo.fc(&[(S, "raised\n")], R1, "feature");
     let e = Env::new(&temp, &repo);
     let build = |v: &Path, low_review: &str| {
         fs::write(v.join("facts.md"), "facts\n").unwrap();
@@ -688,7 +673,7 @@ fn raised_from_low_accepts_brief_low_and_low_review_or_refusal() {
             }
             "refusal" => {
                 let row = json!({"ts": D3, "engine": "t3-delegate", "provenance_mode": "", "gate": "review", "tier": L, "round": 1, "key": head, "base_ref": "", "base_sha": "", "diff_sha256": "", "head_sha": head, "facts_sha256": "", "route": "", "model": "", "effort": "", "session_id": next_session(), "parent_thread_id": "parent-1", "account": "", "driver_kind": "", "input_tokens": 0, "output_tokens": 0, "cost_usd": 0, "verdict": "", "status": "invalid", "reason": "agent config changed: tier must be at least medium", "file": "", "file_sha256": ""});
-                aj!(&v.join(G), &row);
+                aj(&v.join(G), &row);
             }
             _ => {}
         }
@@ -717,7 +702,7 @@ fn raised_from_low_accepts_brief_low_and_low_review_or_refusal() {
 #[test]
 fn polish_nits_carry_happy_path_and_fail_closed_boundaries() {
     let temp = Temp::new("polish");
-    let (repo, g, h) = gd!(&temp, "repo", &[(S, "v1\n")], &[(S, "v2\n")]);
+    let (repo, g, h) = gated(&temp, "repo", &[(S, "v1\n")], &[(S, "v2\n")]);
     let e = Env::new(&temp, &repo);
     let nit = nf("src/a.txt:1");
     let v = po!(e, "happy", M, &g, &h, &nit, &[S]);
@@ -797,11 +782,11 @@ fn polish_nits_carry_happy_path_and_fail_closed_boundaries() {
         &[],
         "was not changed by a polish-nits row"
     );
-    let (outside_repo, g2, h2) = gd!(
+    let (outside_repo, g2, h2) = gated(
         &temp,
         "outside",
         &[(S, "v1\n")],
-        &[(S, "v2\n"), ("src/new.txt", "new\n")]
+        &[(S, "v2\n"), ("src/new.txt", "new\n")],
     );
     let eo = Env::new(&temp, &outside_repo);
     px!(
@@ -815,13 +800,8 @@ fn polish_nits_carry_happy_path_and_fail_closed_boundaries() {
         "outside the gated diff"
     );
     let lock_repo = Repo::new(&temp, "lock");
-    let lock_g = fc!(
-        lock_repo,
-        &[("bun.lock", "lock-v1\n"), (S, "v1\n")],
-        D3,
-        "g"
-    );
-    let lock_h = fc!(lock_repo, &[("bun.lock", "lock-v2\n")], D7, "h");
+    let lock_g = lock_repo.fc(&[("bun.lock", "lock-v1\n"), (S, "v1\n")], D3, "g");
+    let lock_h = lock_repo.fc(&[("bun.lock", "lock-v2\n")], D7, "h");
     let el = Env::new(&temp, &lock_repo);
     px!(
         el,
@@ -839,15 +819,10 @@ fn polish_nits_carry_happy_path_and_fail_closed_boundaries() {
 fn polish_nits_carry_blocks_renames_package_manifests_and_bad_keys() {
     let temp = Temp::new("polish-rename");
     let repo = Repo::new(&temp, "rename-lock");
-    let g = fc!(
-        repo,
-        &[("bun.lock", "lock-content\n"), (S, "v1\n")],
-        D3,
-        "g"
-    );
+    let g = repo.fc(&[("bun.lock", "lock-content\n"), (S, "v1\n")], D3, "g");
     fs::remove_file(repo.repo.join("bun.lock")).unwrap();
     fs::create_dir_all(repo.repo.join("src")).unwrap();
-    let h = fc!(repo, &[("src/new.txt", "lock-content\n")], D7, "h");
+    let h = repo.fc(&[("src/new.txt", "lock-content\n")], D7, "h");
     let e = Env::new(&temp, &repo);
     px!(
         e,
@@ -860,9 +835,9 @@ fn polish_nits_carry_blocks_renames_package_manifests_and_bad_keys() {
         "bun.lock is a lockfile"
     );
     let repo = Repo::new(&temp, "rename-outside");
-    let g = fc!(repo, &[(S, "v1\n")], D3, "g");
+    let g = repo.fc(&[(S, "v1\n")], D3, "g");
     fs::remove_file(repo.repo.join("src/base.txt")).unwrap();
-    let h = fc!(repo, &[("src/out.txt", "base\n")], D7, "h");
+    let h = repo.fc(&[("src/out.txt", "base\n")], D7, "h");
     let e = Env::new(&temp, &repo);
     px!(
         e,
@@ -875,13 +850,12 @@ fn polish_nits_carry_blocks_renames_package_manifests_and_bad_keys() {
         "src/base.txt is outside the gated diff"
     );
     let repo = Repo::new(&temp, "manifest");
-    let g = fc!(
-        repo,
+    let g = repo.fc(
         &[("package.json", "{\"name\":\"a\"}\n"), (S, "v1\n")],
         D3,
-        "g"
+        "g",
     );
-    let h = fc!(repo, &[("package.json", "{\"name\":\"b\"}\n")], D7, "h");
+    let h = repo.fc(&[("package.json", "{\"name\":\"b\"}\n")], D7, "h");
     let e = Env::new(&temp, &repo);
     px!(
         e,
@@ -894,8 +868,8 @@ fn polish_nits_carry_blocks_renames_package_manifests_and_bad_keys() {
         "package.json is a package manifest"
     );
     let repo = Repo::new(&temp, "badkey");
-    let g = fc!(repo, &[(S, "v1\n")], D3, "g");
-    let _h = fc!(repo, &[(S, "v2\n")], D7, "h");
+    let g = repo.fc(&[(S, "v1\n")], D3, "g");
+    let _h = repo.fc(&[(S, "v2\n")], D7, "h");
     let e = Env::new(&temp, &repo);
     let v = e.evid("badkey-evid");
     std!(e, &v, M, &g, &nf("src/a.txt:1"));
@@ -909,7 +883,7 @@ fn polish_nits_carry_blocks_renames_package_manifests_and_bad_keys() {
 #[test]
 fn polish_nits_carry_requires_every_post_g_row_and_all_gates_clean() {
     let temp = Temp::new("polish-strict");
-    let (repo, g, h) = gd!(&temp, "rows", &[(S, "v1\n")], &[(S, "v2\n")]);
+    let (repo, g, h) = gated(&temp, "rows", &[(S, "v1\n")], &[(S, "v2\n")]);
     let e = Env::new(&temp, &repo);
     let v = po!(e, "rows-evid", M, &g, &h, &nf("src/a.txt:1"), &[S]);
     ir(
@@ -922,8 +896,8 @@ fn polish_nits_carry_requires_every_post_g_row_and_all_gates_clean() {
     );
     xr!(e, &v, &h, M, "does not match the active plan");
     let repo = Repo::new(&temp, "high-partial");
-    let g = fc!(repo, &[(S, "v1\n")], D3, "g");
-    let h = fc!(repo, &[(S, "v2\n")], D7, "h");
+    let g = repo.fc(&[(S, "v1\n")], D3, "g");
+    let h = repo.fc(&[(S, "v2\n")], D7, "h");
     let empty = git_raw(
         &repo.repo,
         &[
@@ -961,37 +935,96 @@ fn polish_nits_carry_requires_every_post_g_row_and_all_gates_clean() {
 }
 
 #[test]
-fn polish_nits_carry_blocks_github_on_medium_case_insensitively() {
-    let temp = Temp::new("github-medium");
-    for (name, path) in [
-        ("lower", ".github/workflows/ci.yml"),
-        ("mixed", ".GitHub/workflows/ci.yml"),
-    ] {
-        let (repo, g, h) = gd!(
-            &temp,
-            name,
-            &[(path, "on: push\n"), (S, "v1\n")],
-            &[(path, "on: pull_request\n")]
-        );
-        let e = Env::new(&temp, &repo);
-        px!(
-            e,
-            &format!("{name}-evid"),
-            M,
-            &g,
-            &h,
-            &nf(&format!("{path}:1")),
-            &[path],
-            "is agent config or .github/ on the medium tier"
-        );
+fn polish_nits_carry_blocks_github_and_agent_config_on_low_and_medium() {
+    let temp = Temp::new("github-tiers");
+    for tier in [M, L] {
+        for (name, path) in [
+            ("lower", ".github/workflows/ci.yml"),
+            ("mixed", ".GitHub/workflows/ci.yml"),
+        ] {
+            let (repo, g, h) = gated(
+                &temp,
+                &format!("{name}-{tier}"),
+                &[(path, "on: push\n"), (S, "v1\n")],
+                &[(path, "on: pull_request\n")],
+            );
+            let e = Env::new(&temp, &repo);
+            px!(
+                e,
+                &format!("{name}-{tier}-evid"),
+                tier,
+                &g,
+                &h,
+                &nf(&format!("{path}:1")),
+                &[path],
+                &format!("is agent config or .github/ on the {tier} tier")
+            );
+        }
     }
+    let (repo, g, h) = gated(
+        &temp,
+        "agents-low",
+        &[("AGENTS.md", "a\n"), (S, "v1\n")],
+        &[("AGENTS.md", "b\n")],
+    );
+    let e = Env::new(&temp, &repo);
+    px!(
+        e,
+        "agents-low-evid",
+        L,
+        &g,
+        &h,
+        &nf("AGENTS.md:1"),
+        &["AGENTS.md"],
+        "AGENTS.md is agent config or .github/ on the low tier"
+    );
+}
+
+#[test]
+fn polish_nits_carry_security_carries_when_other_gate_failed_identically() {
+    let temp = Temp::new("carry-other-gate");
+    let repo = Repo::new(&temp, "repo");
+    let _g = commit(&repo.repo, &[(S, "v1\n")], D3, "g");
+    let empty = |date: &str, msg: &str| {
+        let out = git_raw(
+            &repo.repo,
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                msg,
+            ],
+            Some(date),
+        );
+        assert!(out.status.success(), "empty commit");
+        git(&repo.repo, &["rev-parse", "HEAD"])
+    };
+    let x = empty(D5, "x");
+    let h = empty(D7, "h");
+    let e = Env::new(&temp, &repo);
+    let v = e.evid("evid");
+    let f = e.facts(&v);
+    let sha = psha(&gp(e, &v, H, &f, TP));
+    ir(&v, "main", "done", &sha, TI, &[S]);
+    grf(e, &v, H, &x, D6);
+    gsc(e, &v, &x, &json!([]), D6);
+    grv(e, &v, H, &h, &json!([]), D10);
+    let out = ps!(e, &v, &h, H);
+    has!(out, &format!("CARRY security {x} -> {h}"));
 }
 
 #[test]
 fn raised_from_low_requires_a_pre_raise_done_row_bound_to_brief() {
     let temp = Temp::new("raised-no-done");
     let repo = Repo::new(&temp, "repo");
-    let head = fc!(repo, &[(S, "raised\n")], R1, "feature");
+    let head = repo.fc(&[(S, "raised\n")], R1, "feature");
     let e = Env::new(&temp, &repo);
     let v = e.evid("evid");
     let f = e.facts(&v);
