@@ -42,7 +42,7 @@ const MAX_BYTES: usize = 65536;
 const MAX_SKILL: usize = 25600;
 const MAX_DESC: usize = 450;
 
-const USAGE: &str = "usage: routing_lib.py <check|sync|check-triggers GATE RAW|opencode-config|impl-tsv|gate-tsv GATE|ui-gate-tsv GATE|conductor-tsv|effort GATE TIER [trigger]|ui-effort GATE TIER [trigger] [route]>";
+const USAGE: &str = "usage: routing_lib.py <check|sync|check-triggers GATE RAW|opencode-config|impl-tsv|gate-tsv GATE|ui-gate-tsv GATE|conductor-tsv|effort GATE TIER [trigger] [route]|ui-effort GATE TIER [trigger] [route]>";
 
 /// Tiers each gate accepts, in effort order.
 fn tiers(gate: &str) -> &'static [&'static str] {
@@ -301,6 +301,88 @@ fn effort_value(value: Option<&Value>, allowed: &[String], what: &str) -> Result
     Err(format!("{what} {shown} is not in allowed_efforts"))
 }
 
+/// True when every later tier effort and trigger effort is at least the
+/// earlier tier's (efforts must not fall down a gate chain).
+fn efforts_monotonic(earlier: &Value, later: &Value, gate: &str) -> bool {
+    let rank_of = |spec: &Value, tier: Option<&str>| -> Option<u8> {
+        let raw = match tier {
+            Some(tier) => spec.get("efforts").and_then(|efforts| efforts.get(tier)),
+            None => spec.get("trigger_effort"),
+        };
+        raw.and_then(Value::as_str).and_then(effort_rank)
+    };
+    for tier in tiers(gate).iter().copied().map(Some).chain([None]) {
+        match (rank_of(earlier, tier), rank_of(later, tier)) {
+            (Some(before), Some(after)) if after < before => return false,
+            (Some(_), None) => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Validate one `gates` or `ui_gates` entry: a non-empty ordered chain of
+/// unique-route gate specs. `gates` also accepts a single spec object for
+/// backward compatibility.
+fn validate_gate_chain(
+    section: &str,
+    gate: &str,
+    raw: &Value,
+    allow_single: bool,
+    routes: &Map<String, Value>,
+    allowed: &[String],
+) -> Result<(), String> {
+    let list_problem = format!("{section} {gate} must be a non-empty list with unique routes");
+    let specs: Vec<&Value> = if raw.is_array() {
+        raw.as_array()
+            .filter(|specs| !specs.is_empty())
+            .ok_or_else(|| list_problem.clone())?
+            .iter()
+            .collect()
+    } else if allow_single && raw.is_object() {
+        vec![raw]
+    } else {
+        return Err(list_problem);
+    };
+    let mut seen: Vec<Option<&Value>> = Vec::new();
+    for spec in &specs {
+        let name = spec.get("route");
+        if seen.contains(&name) {
+            return Err(list_problem.clone());
+        }
+        seen.push(name);
+    }
+    let mut previous: Option<&Value> = None;
+    for (position, spec) in specs.iter().enumerate() {
+        let name = spec.get("route").and_then(Value::as_str);
+        let route = name.and_then(|route| routes.get(route));
+        let ready = route.is_some_and(|value| {
+            value.is_object()
+                && (pending(value)
+                    || (value.get("model").is_some() && value.get("option_key").is_some()))
+                && !(position == 0 && pending(value))
+        });
+        if !ready {
+            let shown = spec
+                .get("route")
+                .map_or_else(|| "None".to_string(), py_repr);
+            return Err(format!(
+                "{section} {gate} route {shown} is not an active model/option_key route or is a pending primary"
+            ));
+        }
+        check_efforts(spec, gate, allowed)?;
+        if let Some(earlier) = previous
+            && !efforts_monotonic(earlier, spec, gate)
+        {
+            return Err(format!(
+                "{section} {gate} fallback efforts must not fall below the previous tier"
+            ));
+        }
+        previous = Some(spec);
+    }
+    Ok(())
+}
+
 fn check_efforts(spec: &Value, gate: &str, allowed: &[String]) -> Result<(), String> {
     let accepted = tiers(gate);
     let expected = accepted.join("/");
@@ -488,6 +570,50 @@ pub fn load(skill_dir: &Path) -> Result<Value, String> {
         "implementer model_id",
         true,
     )?;
+    if cfg
+        .get("implementer")
+        .and_then(|value| value.get("fallbacks"))
+        .is_some()
+    {
+        return Err("implementer must not declare fallbacks".to_string());
+    }
+    let conductor_spec = cfg.get("conductor").filter(|value| value.is_object());
+    if let Some(fallbacks) = conductor_spec.and_then(|value| value.get("fallbacks")) {
+        let problem = "conductor fallbacks must be a non-empty list of unique active routes";
+        let Some(items) = fallbacks.as_array().filter(|items| !items.is_empty()) else {
+            return Err(problem.to_string());
+        };
+        let conductor_route = conductor_spec.and_then(|value| as_text(value.get("route")));
+        let mut seen: Vec<&str> = Vec::new();
+        for item in items {
+            let Some(name) = item.as_str() else {
+                return Err(problem.to_string());
+            };
+            if conductor_route == Some(name) {
+                return Err("conductor fallbacks must not name the conductor route".to_string());
+            }
+            if seen.contains(&name) {
+                return Err("conductor fallbacks must be unique".to_string());
+            }
+            let Some(route) = routes.get(name).filter(|route| route.is_object()) else {
+                return Err(format!(
+                    "conductor fallback route {} is not defined",
+                    py_repr_str(name)
+                ));
+            };
+            if route.get("model_id").is_some()
+                || pending(route)
+                || missing_or_null(route, "model")
+                || missing_or_null(route, "option_key")
+            {
+                return Err(format!(
+                    "conductor fallback route {} is not an active model/option_key route",
+                    py_repr_str(name)
+                ));
+            }
+            seen.push(name);
+        }
+    }
     let Some(gates) = cfg.get("gates").and_then(Value::as_object) else {
         return Err("gates must be exactly plan, review, security, epoch".to_string());
     };
@@ -495,19 +621,7 @@ pub fn load(skill_dir: &Path) -> Result<Value, String> {
         return Err("gates must be exactly plan, review, security, epoch".to_string());
     }
     for gate in GATES {
-        let spec = &gates[gate];
-        let route = as_text(spec.get("route"))
-            .and_then(|name| routes.get(name))
-            .filter(|value| value.is_object());
-        let ready = route.is_some_and(|value| {
-            value.get("model").is_some() && value.get("option_key").is_some() && !pending(value)
-        });
-        if !ready {
-            return Err(format!(
-                "gate {gate} needs an active route with model and option_key"
-            ));
-        }
-        check_efforts(spec, gate, &allowed)?;
+        validate_gate_chain("gates", gate, &gates[gate], true, routes, &allowed)?;
     }
     let ui_problem = "ui_gates must be exactly plan, review";
     let Some(ui) = cfg.get("ui_gates").and_then(Value::as_object) else {
@@ -517,37 +631,7 @@ pub fn load(skill_dir: &Path) -> Result<Value, String> {
         return Err(ui_problem.to_string());
     }
     for gate in UI_GATES {
-        let list_problem = format!("ui_gates {gate} must be a non-empty list with unique routes");
-        let Some(specs) = ui[gate].as_array().filter(|specs| !specs.is_empty()) else {
-            return Err(list_problem);
-        };
-        let mut seen: Vec<Option<&Value>> = Vec::new();
-        for spec in specs {
-            let name = spec.get("route");
-            if seen.contains(&name) {
-                return Err(list_problem.clone());
-            }
-            seen.push(name);
-        }
-        for (position, spec) in specs.iter().enumerate() {
-            let name = spec.get("route").and_then(Value::as_str);
-            let route = name.and_then(|route| routes.get(route));
-            let ready = route.is_some_and(|value| {
-                value.is_object()
-                    && (pending(value)
-                        || (value.get("model").is_some() && value.get("option_key").is_some()))
-                    && !(position == 0 && pending(value))
-            });
-            if !ready {
-                let shown = spec
-                    .get("route")
-                    .map_or_else(|| "None".to_string(), py_repr);
-                return Err(format!(
-                    "ui_gates {gate} route {shown} is not an active model/option_key route or is a pending primary"
-                ));
-            }
-            check_efforts(spec, gate, &allowed)?;
-        }
+        validate_gate_chain("ui_gates", gate, &ui[gate], false, routes, &allowed)?;
     }
     Ok(cfg)
 }
@@ -702,6 +786,36 @@ pub fn conductor(cfg: &Value) -> Result<Conductor, String> {
     })
 }
 
+/// The active conductor route followed by every configured fallback, all
+/// pinned to `conductor.effort`.
+pub fn conductor_routes(cfg: &Value) -> Result<Vec<Conductor>, String> {
+    let primary = conductor(cfg)?;
+    let mut routes = vec![primary.clone()];
+    let spec = cfg.get("conductor").filter(|value| value.is_object());
+    let Some(fallbacks) = spec.and_then(|value| value.get("fallbacks")) else {
+        return Ok(routes);
+    };
+    let items = fallbacks.as_array().ok_or_else(|| {
+        "conductor fallbacks must be a non-empty list of unique active routes".to_string()
+    })?;
+    for item in items {
+        let name = item.as_str().ok_or_else(|| {
+            "conductor fallbacks must be a non-empty list of unique active routes".to_string()
+        })?;
+        let route = route_of(cfg, name)?;
+        routes.push(Conductor {
+            route: name.to_string(),
+            provider: required_text(route, "provider")?,
+            model: required_text(route, "model")?,
+            option_key: required_text(route, "option_key")?,
+            driver_kind: required_text(route, "driver_kind")?,
+            effort: primary.effort.clone(),
+            label: required_text(route, "label")?,
+        });
+    }
+    Ok(routes)
+}
+
 /// Every distinct `option_key` a route declares, in `routing.json` order.
 pub fn option_keys(cfg: &Value) -> Vec<String> {
     let mut keys: Vec<String> = Vec::new();
@@ -716,25 +830,35 @@ pub fn option_keys(cfg: &Value) -> Vec<String> {
     keys
 }
 
-/// The `(provider, route, model, option_key, driver_kind)` contracts of a gate.
-pub fn gate_contracts(cfg: &Value, gate: &str, ui: bool) -> Result<Vec<Contract>, String> {
+/// The ordered gate specs of one gate (`gates` also accepts a single object).
+fn gate_specs<'a>(cfg: &'a Value, gate: &str, ui: bool) -> Result<Vec<&'a Value>, String> {
     if ui && !UI_GATES.contains(&gate) {
         return Err(format!("gate {gate} has no ui route"));
     }
-    let specs: Vec<&Value> = if ui {
-        cfg.get("ui_gates")
-            .and_then(|gates| gates.get(gate))
-            .and_then(Value::as_array)
-            .ok_or_else(|| format!("unknown gate {gate}"))?
-            .iter()
-            .collect()
+    let section = if ui { "ui_gates" } else { "gates" };
+    let entry = cfg
+        .get(section)
+        .and_then(|gates| gates.get(gate))
+        .ok_or_else(|| format!("unknown gate {gate}"))?;
+    let specs: Vec<&'a Value> = if entry.is_array() {
+        entry
+            .as_array()
+            .map(|items| items.iter().collect())
+            .unwrap_or_default()
+    } else if !ui && entry.is_object() {
+        vec![entry]
     } else {
-        vec![
-            cfg.get("gates")
-                .and_then(|gates| gates.get(gate))
-                .ok_or_else(|| format!("unknown gate {gate}"))?,
-        ]
+        return Err(format!("unknown gate {gate}"));
     };
+    if specs.is_empty() {
+        return Err(format!("gate {gate} has no active route"));
+    }
+    Ok(specs)
+}
+
+/// The `(provider, route, model, option_key, driver_kind)` contracts of a gate.
+pub fn gate_contracts(cfg: &Value, gate: &str, ui: bool) -> Result<Vec<Contract>, String> {
+    let specs = gate_specs(cfg, gate, ui)?;
     let mut contracts = Vec::new();
     for spec in specs {
         let name = as_text(spec.get("route"))
@@ -765,34 +889,19 @@ pub fn gate_contract(cfg: &Value, gate: &str) -> Result<Contract, String> {
         .ok_or_else(|| format!("gate {gate} has no active route"))
 }
 
-/// The gate spec a runtime query resolves to (UI chains pick by route).
+/// The gate spec a runtime query resolves to (chains pick by route).
 pub fn spec_for<'a>(
     cfg: &'a Value,
     gate: &str,
     ui: bool,
     route: Option<&str>,
 ) -> Result<&'a Value, String> {
-    if ui && !UI_GATES.contains(&gate) {
-        return Err(format!("gate {gate} has no ui route"));
-    }
-    let some_spec = cfg
-        .get("gates")
-        .and_then(|gates| gates.get(gate))
-        .ok_or_else(|| format!("unknown gate {gate}"))?;
-    if !ui {
-        return Ok(some_spec);
-    }
-    let Some(specs) = cfg
-        .get("ui_gates")
-        .and_then(|gates| gates.get(gate))
-        .and_then(Value::as_array)
-    else {
-        return Err(format!("unknown gate {gate}"));
-    };
-    for spec in specs {
-        if route.is_none() || spec.get("route").and_then(Value::as_str) == route {
-            return Ok(spec);
-        }
+    let specs = gate_specs(cfg, gate, ui)?;
+    if let Some(spec) = specs
+        .into_iter()
+        .find(|spec| route.is_none() || spec.get("route").and_then(Value::as_str) == route)
+    {
+        return Ok(spec);
     }
     let shown = route.map_or_else(|| "None".to_string(), py_repr_str);
     Err(format!("gate {gate} has no route {shown}"))
@@ -937,8 +1046,9 @@ fn capitalize(text: &str) -> String {
 }
 
 fn gate_spec<'a>(cfg: &'a Value, name: &str) -> Result<&'a Value, String> {
-    cfg.get("gates")
-        .and_then(|gates| gates.get(name))
+    gate_specs(cfg, name, false)?
+        .into_iter()
+        .next()
         .ok_or_else(|| format!("unknown gate {name}"))
 }
 
@@ -967,8 +1077,22 @@ pub fn describe(cfg: &Value) -> Result<String, String> {
         .iter()
         .map(|spec| required_text(spec, "route"))
         .collect::<Result<_, _>>()?;
+    let mut fallbacks: Vec<String> = Vec::new();
+    for gate in GATES {
+        for spec in gate_specs(cfg, gate, false)?.iter().skip(1) {
+            let name = required_text(spec, "route")?;
+            if !fallbacks.contains(&name) {
+                fallbacks.push(name);
+            }
+        }
+    }
+    let fallback = if fallbacks.is_empty() {
+        String::new()
+    } else {
+        format!("; fallback {}", fallbacks.join(">"))
+    };
     Ok(format!(
-        "ds-dev-protocol: Always on by default for all work across every harness, model, AI agent & T3 Code; off only on explicit request, session-only (never globally). {who} conducts ({} always), plans ({}); {} {} implementer (implement.sh, no model fallback); {reviewer} review/security/epoch ({}, {}, {}); UI {} (plan {}, review {}).",
+        "ds-dev-protocol: Always on by default for all work across every harness, model, AI agent & T3 Code; off only on explicit request, session-only (never globally). {who} conducts ({} always), plans ({}); {} {} implementer (implement.sh, no model fallback); {reviewer} review/security/epoch ({}, {}, {}); UI {} (plan {}, review {}){}.",
         capitalize(&conductor.effort),
         effort_text(gate_spec(cfg, "plan")?, tiers("plan"), true)?,
         implementer.label,
@@ -979,6 +1103,7 @@ pub fn describe(cfg: &Value) -> Result<String, String> {
         chain.join(">"),
         ui_summary(ui_specs(ui, "plan")?)?,
         ui_summary(ui_specs(ui, "review")?)?,
+        fallback,
     ))
 }
 
@@ -1012,12 +1137,21 @@ fn ui_routes<'a>(
 pub fn render_block(cfg: &Value) -> Result<String, String> {
     let conductor = conductor(cfg)?;
     let implementer = implementer(cfg)?;
-    let plan_spec = gate_spec(cfg, "plan")?;
-    let review_spec = gate_spec(cfg, "review")?;
-    let security_spec = gate_spec(cfg, "security")?;
-    let epoch_spec = gate_spec(cfg, "epoch")?;
-    let planner = gate_route(cfg, "plan")?;
-    let reviewer = gate_route(cfg, "security")?;
+    let conductor_routes = conductor_routes(cfg)?;
+    let plan_specs = gate_specs(cfg, "plan", false)?;
+    let review_specs = gate_specs(cfg, "review", false)?;
+    let security_specs = gate_specs(cfg, "security", false)?;
+    let epoch_specs = gate_specs(cfg, "epoch", false)?;
+    let plan_spec = plan_specs[0];
+    let review_spec = review_specs[0];
+    let security_spec = security_specs[0];
+    let epoch_spec = epoch_specs[0];
+    let route_for = |spec: &Value| -> Result<&Value, String> {
+        let name = required_text(spec, "route")?;
+        route_of(cfg, &name)
+    };
+    let planner = route_for(plan_spec)?;
+    let reviewer = route_for(security_spec)?;
     let allowed: Vec<String> = cfg
         .get("allowed_efforts")
         .and_then(Value::as_array)
@@ -1070,51 +1204,137 @@ pub fn render_block(cfg: &Value) -> Result<String, String> {
     };
     let ui_plan_text = billing(ui_plan, "plan")?;
     let ui_review_text = billing(ui_review, "review")?;
+    let fallback_label = |spec: &Value, gate: &str, primary: &Value| -> Result<String, String> {
+        let mut text = required_text(spec, "route")?;
+        let base = effort_text(primary, tiers(gate), false)?;
+        let raised = effort_text(spec, tiers(gate), false)?;
+        if raised != base {
+            text.push_str(&format!(" at {raised}"));
+        }
+        Ok(text)
+    };
+    let mut plan_fallbacks: Vec<String> = Vec::new();
+    for spec in plan_specs.iter().skip(1) {
+        let text = fallback_label(spec, "plan", plan_spec)?;
+        if !plan_fallbacks.contains(&text) {
+            plan_fallbacks.push(text);
+        }
+    }
+    let plan_fallback = if plan_fallbacks.is_empty() {
+        String::new()
+    } else {
+        format!("; last-resort {}", plan_fallbacks.join("; "))
+    };
+    let mut reviewer_fallbacks: Vec<String> = Vec::new();
+    for (specs, gate, primary) in [
+        (&review_specs, "review", review_spec),
+        (&security_specs, "security", security_spec),
+        (&epoch_specs, "epoch", epoch_spec),
+    ] {
+        for spec in specs.iter().skip(1) {
+            let text = fallback_label(spec, gate, primary)?;
+            if !reviewer_fallbacks.contains(&text) {
+                reviewer_fallbacks.push(text);
+            }
+        }
+    }
+    let reviewer_fallback = if reviewer_fallbacks.is_empty() {
+        String::new()
+    } else {
+        format!("; last-resort {}", reviewer_fallbacks.join("; "))
+    };
+    let conductor_fallback = if conductor_routes.len() > 1 {
+        let extras: Vec<String> = conductor_routes
+            .iter()
+            .skip(1)
+            .map(|route| route.route.clone())
+            .collect();
+        format!("; last-resort {}", extras.join("; "))
+    } else {
+        String::new()
+    };
+    let start_fallback = if conductor_routes.len() > 1 {
+        let fallbacks: Vec<String> = conductor_routes
+            .iter()
+            .skip(1)
+            .map(|fallback| {
+                format!(
+                    "`{}` `{}` `{}`",
+                    fallback.driver_kind, fallback.model, fallback.effort
+                )
+            })
+            .collect();
+        format!(
+            "; last-resort {} only after all live `{}` accounts are exhausted",
+            fallbacks.join(" / "),
+            conductor.driver_kind
+        )
+    } else {
+        String::new()
+    };
     let rows = [
         "Four roles, one model each, no substitution:".to_string(),
         String::new(),
-        format!(
-            "| Role | Model and effort ({} only) | Path |",
-            allowed.join("/")
-        ),
+        "| Role | Model and effort | Path |".to_string(),
         "|---|---|---|".to_string(),
         format!(
-            "| Conductor | {} `{}`, `{}` always (never `{}` or other) | this T3 Code thread (`{}`) |",
-            conductor.label, conductor.model, conductor.effort, other, conductor.driver_kind
+            "| Conductor | {} `{}`, `{}` always (never `{}` or other){} | this T3 Code thread (`{}`) |",
+            conductor.label,
+            conductor.model,
+            conductor.effort,
+            other,
+            conductor_fallback,
+            conductor.driver_kind
         ),
         format!(
-            "| Architect & Planner | {} `{}`, {} | fresh `delegate_task` on a live `{}` instance, then `gate.sh plan --record` |",
+            "| Architect & Planner | {} `{}`, {}{} | `delegate_task` (`{}`), then `gate.sh plan --record` |",
             required_text(planner, "label")?,
             required_text(planner, "model")?,
             effort_text(plan_spec, tiers("plan"), false)?,
+            plan_fallback,
             required_text(planner, "driver_kind")?
         ),
         format!(
-            "| Implementer | {} `{}`, `variant: {}` always | `scripts/implement.sh`, the documented mechanical runner, no OS sandbox; sole implementer, no fallback |",
+            "| Implementer | {} `{}`, `variant: {}` always | `scripts/implement.sh`, mechanical runner, no OS sandbox; sole implementer, no fallback |",
             implementer.label, implementer.pinned, implementer.effort
         ),
-        format!(
-            "| Reviewer, Security & Epoch | {} `{}`, review {}; security {}; epoch {} | fresh `delegate_task` on a live `{}` instance, then `gate.sh <gate> --record` |",
-            required_text(reviewer, "label")?,
-            required_text(reviewer, "model")?,
-            effort_text(review_spec, tiers("review"), false)?,
-            effort_text(security_spec, tiers("security"), false)?,
-            effort_text(epoch_spec, tiers("epoch"), false)?,
-            required_text(reviewer, "driver_kind")?
-        ),
+        {
+            let review_text = effort_text(review_spec, tiers("review"), false)?;
+            let security_text = effort_text(security_spec, tiers("security"), false)?;
+            let epoch_text = effort_text(epoch_spec, tiers("epoch"), false)?;
+            let duties = if review_text == security_text {
+                format!("review/security {review_text}; epoch {epoch_text}")
+            } else {
+                format!("review {review_text}; security {security_text}; epoch {epoch_text}")
+            };
+            format!(
+                "| Reviewer, Security & Epoch | {} `{}`, {}{} | `delegate_task` (`{}`), then `gate.sh <gate> --record` |",
+                required_text(reviewer, "label")?,
+                required_text(reviewer, "model")?,
+                duties,
+                reviewer_fallback,
+                required_text(reviewer, "driver_kind")?
+            )
+        },
         String::new(),
-        "- **Dynamic `driver_kind` failover:** call `orchestrator_capabilities`; use only live `providerInstanceId` serial IDs (never display names or emails). A child hitting `usage_limit` is `task_cancel`led and re-dispatched as a fresh `delegate_task` on the next live instance of the same `driver_kind`, model and effort: never cross a `driver_kind` or model, never ask. When every live pair is tried, log `blocked` (exit 3), record `STATUS: blocked external — <model> quota exhausted; waiting for reset` with `Routes tried:`, stop cleanly.".to_string(),
+        "- **Dynamic `driver_kind` failover:** call `orchestrator_capabilities`; use only live `providerInstanceId` serial IDs (no display names or emails). Ordered primary-first failover: on `usage_limit` `task_cancel` and re-dispatch a fresh `delegate_task` on the next live instance of that tier; never cross a `driver_kind` or model within a tier, never ask. A fallback tier applies only after every live earlier-tier instance logged `usage_limit` (or has none); a refusal never unlocks it. When every live pair is tried, log `blocked` (exit 3), record `STATUS: blocked external — <model> quota exhausted; waiting for reset` with `Routes tried:`, stop cleanly.".to_string(),
         format!(
-            "- **Start check (MUST):** session must be {} at `{}` in T3 Code; any other model or effort stops. {} never conducts: runs only its brief, no gate, premerge, git mutation or PR.",
-            conductor.label, conductor.effort, non_conductor
+            "- **Start check (MUST):** session must be {} at `{}` in T3 Code; any other model or effort stops{}. {} never conducts: runs only its brief, no gate, premerge, git mutation or PR.",
+            conductor.label, conductor.effort, start_fallback, non_conductor
         ),
-        format!(
-            "- **Frontend & UI routing (`--ui`, plan and review only):** with `--ui` and `Scope: ui` in the packet the gate uses this {}-tier chain in priority order: {}. A tier applies when a live `orchestrator_capabilities` instance of its `driver_kind` runs its model; a `ui_gates` route with zero live instances is skipped automatically. UI plan: {}; UI review {}. Non-UI gates keep the single route above. If every UI tier is exhausted, log `blocked` (exit 3) and never use another model.",
-            ui_plan.len(),
-            ui_names,
-            ui_plan_text,
-            ui_review_text
-        ),
+        {
+            let suite = if ui_plan_text == ui_review_text {
+                format!("UI plan and UI review: {ui_plan_text}")
+            } else {
+                format!("UI plan: {ui_plan_text}; UI review: {ui_review_text}")
+            };
+            format!(
+                "- **Frontend & UI routing (`--ui`, plan and review only):** with `--ui` and `Scope: ui` the gate uses this {}-tier chain in priority order: {}. A tier needs a live `orchestrator_capabilities` instance of its `driver_kind` running its model; zero-instance routes are skipped; a fallback tier only after every live earlier-tier instance logged `usage_limit`. {}. If every tier is exhausted, log `blocked` (exit 3) and never use another model.",
+                ui_plan.len(),
+                ui_names,
+                suite
+            )
+        },
     ];
     let mut lines = vec![START.to_string()];
     lines.extend(rows);
@@ -1381,8 +1601,9 @@ fn dispatch(skill_dir: &Path, args: &[String]) -> Result<u8, String> {
                     Ok(0)
                 }
                 "gate-tsv" if rest.len() == 1 => {
-                    let contract = gate_contract(&cfg, &rest[0])?;
-                    emit(&tsv(&contract.fields()))?;
+                    for contract in gate_contracts(&cfg, &rest[0], false)? {
+                        emit(&tsv(&contract.fields()))?;
+                    }
                     Ok(0)
                 }
                 "ui-gate-tsv" if rest.len() == 1 => {
@@ -1392,21 +1613,25 @@ fn dispatch(skill_dir: &Path, args: &[String]) -> Result<u8, String> {
                     Ok(0)
                 }
                 "conductor-tsv" => {
-                    let cond = conductor(&cfg)?;
-                    emit(&tsv(&[
-                        &cond.provider,
-                        &cond.route,
-                        &cond.model,
-                        &cond.option_key,
-                        &cond.effort,
-                        &cond.label,
-                        &cond.driver_kind,
-                    ]))?;
+                    for cond in conductor_routes(&cfg)? {
+                        emit(&tsv(&[
+                            &cond.provider,
+                            &cond.route,
+                            &cond.model,
+                            &cond.option_key,
+                            &cond.effort,
+                            &cond.label,
+                            &cond.driver_kind,
+                        ]))?;
+                    }
                     Ok(0)
                 }
-                "effort" if matches!(rest.len(), 2 | 3) => {
-                    let trigger = rest.len() == 3 && !matches!(rest[2].as_str(), "" | "0");
-                    emit(&effort_for(&cfg, &rest[0], &rest[1], trigger, false, None)?)?;
+                "effort" if matches!(rest.len(), 2..=4) => {
+                    let trigger = rest.len() >= 3 && !matches!(rest[2].as_str(), "" | "0");
+                    let route = rest.get(3).map(String::as_str);
+                    emit(&effort_for(
+                        &cfg, &rest[0], &rest[1], trigger, false, route,
+                    )?)?;
                     Ok(0)
                 }
                 "ui-effort" if matches!(rest.len(), 2..=4) => {
@@ -1421,5 +1646,288 @@ fn dispatch(skill_dir: &Path, args: &[String]) -> Result<u8, String> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn skill() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("skills/ds-dev-protocol")
+    }
+
+    fn v(text: &str) -> Value {
+        serde_json::from_str(text).unwrap()
+    }
+
+    fn with_cfg(cfg: &Value) -> Result<Value, String> {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "dsr-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        fs::write(p.join("routing.json"), serde_json::to_string(cfg).unwrap()).unwrap();
+        let r = load(&p);
+        let _ = fs::remove_dir_all(&p);
+        r
+    }
+
+    fn production() -> Value {
+        load(&skill()).unwrap()
+    }
+
+    fn pending_route() -> Value {
+        let raw = r#"{"label":"Pending Tier","provider":"pending-provider","model":null,"option_key":null,"driver_kind":"pending-driver"}"#;
+        v(raw)
+    }
+
+    fn routes_for(cfg: &Value, gate: &str, ui: bool) -> Vec<String> {
+        let contracts = gate_contracts(cfg, gate, ui).unwrap();
+        contracts.into_iter().map(|c| c.route).collect()
+    }
+
+    fn single_gates() -> Value {
+        let mut cfg = production();
+        for gate in GATES {
+            let first = cfg["gates"][gate][0].clone();
+            cfg["gates"][gate] = first;
+        }
+        cfg
+    }
+
+    #[test]
+    fn load_accepts_single_object_and_ordered_array_gates() {
+        let cfg = production();
+        let opencode = r#"{"label":"Gemini 4 Neon (OpenCode)","provider":"google-ai-plan","model":"google-ai-plan/gemini-4-neon","option_key":"variant","driver_kind":"opencode"}"#;
+        assert_eq!(cfg["routes"]["neon_opencode"], v(opencode));
+        for absent in ["model_id", "max_cost_usd", "executed_model_suffix"] {
+            assert!(cfg["routes"]["neon_opencode"].get(absent).is_none());
+        }
+        let conductor = r#"{"route":"neon","effort":"medium","fallbacks":["neon_opencode"]}"#;
+        assert_eq!(cfg["conductor"], v(conductor));
+        let implementer = r#"{"route":"deepseek","effort":"high"}"#;
+        assert_eq!(cfg["implementer"], v(implementer));
+        for (section, gates) in [("gates", &GATES[..]), ("ui_gates", &UI_GATES[..])] {
+            for &gate in gates {
+                let s = cfg[section][gate].as_array().unwrap();
+                assert_eq!(s.len(), 2);
+                assert_eq!(s[0]["route"], "neon");
+                assert_eq!(s[1]["route"], "neon_opencode");
+                assert_eq!(s[0]["efforts"], s[1]["efforts"]);
+                let (a, b) = (s[0].get("trigger_effort"), s[1].get("trigger_effort"));
+                assert_eq!(a, b);
+            }
+        }
+        let neon = r#"{"label":"Gemini 4 Neon","provider":"google-antigravity","model":"gemini-4-neon","option_key":"thought_level","driver_kind":"antigravity","executed_model_suffix":"-{effort}"}"#;
+        assert_eq!(cfg["routes"]["neon"], v(neon));
+        let loaded = with_cfg(&single_gates()).unwrap();
+        assert_eq!(loaded["gates"]["plan"]["route"], "neon");
+        let mut pending = production();
+        pending["routes"]["pt"] = pending_route();
+        pending["gates"]["plan"][1]["route"] = "pt".into();
+        assert!(with_cfg(&pending).is_ok());
+    }
+
+    #[test]
+    fn load_rejects_malformed_gate_chains_and_role_fallbacks() {
+        let cases: &[fn(&mut Value)] = &[
+            |c| c["gates"]["plan"] = json!([]),
+            |c| c["gates"]["review"][1]["route"] = json!("neon"),
+            |c| {
+                let raw = r#"[{"route":"pt","efforts":{"high":"medium"},"trigger_effort":"high"},{"route":"neon","efforts":{"high":"medium"},"trigger_effort":"high"}]"#;
+                c["routes"]["pt"] = pending_route();
+                c["gates"]["security"] = v(raw);
+            },
+            |c| c["gates"]["plan"][1]["route"] = json!("deepseek"),
+            |c| {
+                c["gates"]["security"][0]["efforts"]["high"] = json!("high");
+                c["gates"]["security"][1]["efforts"]["high"] = json!("medium");
+            },
+            |c| {
+                c["ui_gates"]["review"][0]["efforts"]["high"] = json!("high");
+                c["ui_gates"]["review"][1]["efforts"]["high"] = json!("medium");
+            },
+            |c| c["conductor"]["fallbacks"] = json!([]),
+            |c| c["conductor"]["fallbacks"] = json!(["neon_opencode", "neon_opencode"]),
+            |c| c["conductor"]["fallbacks"] = json!(["neon"]),
+            |c| {
+                c["routes"]["pt"] = pending_route();
+                c["conductor"]["fallbacks"] = json!(["pt"]);
+            },
+            |c| c["conductor"]["fallbacks"] = json!(["deepseek"]),
+            |c| c["conductor"]["fallbacks"] = json!(["ghost"]),
+            |c| c["implementer"]["fallbacks"] = json!(["neon_opencode"]),
+        ];
+        for mutate in cases {
+            let mut cfg = production();
+            mutate(&mut cfg);
+            assert!(with_cfg(&cfg).is_err());
+        }
+    }
+
+    #[test]
+    fn runtime_queries_resolve_per_route_contracts_and_efforts() {
+        let cfg = production();
+        let plan = gate_contracts(&cfg, "plan", false).unwrap();
+        assert_eq!(plan.len(), 2);
+        let fields = |c: &Contract| {
+            format!(
+                "{},{},{},{},{}",
+                c.provider, c.route, c.model, c.option_key, c.driver_kind
+            )
+        };
+        assert_eq!(
+            fields(&plan[0]),
+            "google-antigravity,neon,gemini-4-neon,thought_level,antigravity"
+        );
+        assert_eq!(
+            fields(&plan[1]),
+            "google-ai-plan,neon_opencode,google-ai-plan/gemini-4-neon,variant,opencode"
+        );
+        assert_eq!(gate_contracts(&cfg, "plan", true).unwrap(), plan);
+        for gate in ["review", "security", "epoch"] {
+            assert_eq!(routes_for(&cfg, gate, false), vec!["neon", "neon_opencode"]);
+        }
+        for (gate, ui, route, want) in [
+            ("plan", false, Some("neon_opencode"), "neon_opencode"),
+            ("plan", false, None, "neon"),
+            ("review", true, Some("neon_opencode"), "neon_opencode"),
+            ("review", true, None, "neon"),
+        ] {
+            let spec = spec_for(&cfg, gate, ui, route).unwrap();
+            assert_eq!(spec["route"], want);
+        }
+        for (gate, tier, trigger, ui, want) in [
+            ("plan", "medium", false, false, "medium"),
+            ("plan", "medium", true, false, "high"),
+            ("epoch", "high", false, false, "high"),
+            ("plan", "medium", false, true, "medium"),
+            ("plan", "medium", true, true, "high"),
+        ] {
+            let got = effort_for(&cfg, gate, tier, trigger, ui, Some("neon_opencode"));
+            assert_eq!(got, Ok(want.to_string()));
+        }
+        for (gate, tier, ui, want) in [
+            ("plan", "medium", false, vec!["high", "medium"]),
+            ("security", "high", false, vec!["high", "medium"]),
+            ("epoch", "high", false, vec!["high"]),
+            ("plan", "medium", true, vec!["high", "medium"]),
+        ] {
+            let want: BTreeSet<String> = want.into_iter().map(str::to_string).collect();
+            let got = allowed_efforts_for(&cfg, gate, tier, ui, Some("neon_opencode"));
+            assert_eq!(got, Ok(want));
+        }
+
+        let single = single_gates();
+        assert_eq!(routes_for(&single, "plan", false).len(), 1);
+        let spec = spec_for(&single, "plan", false, Some("neon")).unwrap();
+        assert_eq!(spec["route"], "neon");
+        let effort = effort_for(&single, "epoch", "high", false, false, Some("neon"));
+        assert_eq!(effort, Ok("high".to_string()));
+    }
+
+    #[test]
+    fn conductor_routes_returns_primary_then_fallbacks_at_conductor_effort() {
+        let cfg = production();
+        let primary = conductor(&cfg).unwrap();
+        assert_eq!(primary.route, "neon");
+        assert_eq!(primary.effort, "medium");
+        let routes = conductor_routes(&cfg).unwrap();
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0], primary);
+        let fallback = &routes[1];
+        assert_eq!(fallback.route, "neon_opencode");
+        assert_eq!(fallback.label, "Gemini 4 Neon (OpenCode)");
+        assert_eq!(fallback.provider, "google-ai-plan");
+        assert_eq!(fallback.model, "google-ai-plan/gemini-4-neon");
+        assert_eq!(fallback.option_key, "variant");
+        assert_eq!(fallback.driver_kind, "opencode");
+        assert_eq!(fallback.effort, primary.effort);
+
+        let mut no_fallbacks = production();
+        let conductor = no_fallbacks["conductor"].as_object_mut().unwrap();
+        conductor.remove("fallbacks");
+        let single = conductor_routes(&no_fallbacks).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].route, "neon");
+    }
+
+    #[test]
+    fn gate_specs_rejects_single_object_ui_gates() {
+        let mut cfg = production();
+        cfg["ui_gates"]["plan"] = cfg["ui_gates"]["plan"][0].clone();
+        assert!(gate_specs(&cfg, "plan", true).is_err());
+        assert!(gate_contracts(&cfg, "plan", true).is_err());
+        let single = single_gates();
+        assert!(gate_specs(&single, "plan", false).is_ok());
+        assert!(gate_contracts(&single, "plan", false).is_ok());
+    }
+
+    #[test]
+    fn render_block_lists_every_conductor_fallback_in_start_check() {
+        let mut cfg = production();
+        let alt = r#"{"label":"Alt OpenCode Fallback","provider":"alt-fallback","model":"alt-open-code-1","option_key":"variant","driver_kind":"opencode"}"#;
+        cfg["routes"]["alt_code"] = v(alt);
+        cfg["conductor"]["fallbacks"] = json!(["neon_opencode", "alt_code"]);
+        let block = render_block(&cfg).unwrap();
+        let mut lines = block.lines();
+        let start = lines
+            .find(|line| line.contains("Start check (MUST):"))
+            .unwrap();
+        let needle = "`opencode` `google-ai-plan/gemini-4-neon` `medium` / `opencode` `alt-open-code-1` `medium`";
+        assert!(start.contains(needle));
+    }
+
+    #[test]
+    fn describe_and_render_skill_stay_within_budgets() {
+        let text = fs::read_to_string(skill().join("SKILL.md")).unwrap();
+        let cfg = production();
+        let description = describe(&cfg).unwrap();
+        assert!(description.chars().count() <= MAX_DESC);
+        assert!(description.contains("UI neon>neon_opencode"));
+        assert!(description.contains("fallback neon_opencode"));
+        let rendered = render_skill(&text, &cfg).unwrap();
+        assert!(rendered.len() <= MAX_SKILL);
+        let block = render_block(&cfg).unwrap();
+        assert!(block.starts_with(START));
+        assert!(block.contains("2-tier chain"));
+        assert!(!block.contains("Non-UI gates keep the single route"));
+        let prefix = format!("{START}\nFour roles, one model each, no substitution:");
+        assert!(block.starts_with(&prefix));
+
+        let mut alt = production();
+        for (key, value) in [
+            ("label", "Alt Planner"),
+            ("provider", "alt-provider"),
+            ("model", "alt-plan-1"),
+            ("driver_kind", "alt-plan-driver"),
+        ] {
+            alt["routes"]["neon"][key] = json!(value);
+        }
+        let review = r#"{"label":"Alt Reviewer","provider":"alt-reviewer","model":"alt-review-1","option_key":"effort","driver_kind":"alt-review-driver"}"#;
+        let code = r#"{"label":"Alt OpenCode Fallback","provider":"alt-fallback","model":"alt-open-code-1","option_key":"variant","driver_kind":"opencode"}"#;
+        alt["routes"]["alt_review"] = v(review);
+        alt["routes"]["alt_code"] = v(code);
+        alt["conductor"]["fallbacks"] = json!(["alt_code"]);
+        let review_gate = r#"[{"route":"alt_review","efforts":{"low":"medium","medium":"medium","high":"medium"},"trigger_effort":"high"}]"#;
+        let sec_gate = r#"[{"route":"alt_review","efforts":{"high":"medium"},"trigger_effort":"high"},{"route":"alt_code","efforts":{"high":"medium"},"trigger_effort":"high"}]"#;
+        let epoch_gate = r#"[{"route":"alt_review","efforts":{"medium":"high","high":"high"}}]"#;
+        alt["gates"]["review"] = v(review_gate);
+        alt["gates"]["security"] = v(sec_gate);
+        alt["gates"]["epoch"] = v(epoch_gate);
+        alt["ui_gates"]["plan"][1]["route"] = "alt_code".into();
+        alt["ui_gates"]["review"][1]["route"] = "alt_code".into();
+        let description = describe(&alt).unwrap();
+        assert!(description.chars().count() <= MAX_DESC);
+        let rendered = render_skill(&text, &alt).unwrap();
+        assert!(rendered.len() <= MAX_SKILL);
     }
 }

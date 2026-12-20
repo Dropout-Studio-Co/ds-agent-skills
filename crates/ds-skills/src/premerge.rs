@@ -634,7 +634,7 @@ impl Evidence {
             {
                 return Some("epoch tier is below the task tier".to_string());
             }
-            let wanted = self.routed_effort(gate, epoch_tier, false, false, None);
+            let wanted = self.routed_effort(gate, epoch_tier, false, false, Some(&hit.route));
             return if row.get("effort").and_then(Value::as_str) == wanted.as_deref() {
                 None
             } else {
@@ -1650,5 +1650,88 @@ mod tests {
     #[test]
     fn accepts_a_refusal_after_an_active_epoch_reset() {
         assert!(evidence(4, Some(4)).is_agent_config_low_review_refusal(5, &refusal()));
+    }
+    fn production_cfg() -> Value {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/ds-dev-protocol");
+        routing::load(&p).unwrap()
+    }
+
+    fn production_evidence() -> Evidence {
+        let mut ev = evidence(-1, None);
+        ev.cfg = production_cfg();
+        ev.tier = "high".to_string();
+        ev.task_rank = 2;
+        ev
+    }
+
+    fn opencode_row(gate: &str, tier: &str, effort: &str, ui: Option<bool>) -> Value {
+        let mut row = serde_json::json!({"ts":"2026-11-11T00:00:00Z","engine":"t3-delegate","provenance_mode":"t3-verified","gate":gate,"tier":tier,"route":"neon_opencode","model":"google-ai-plan/gemini-4-neon","effort":effort,"session_id":"child-1","parent_thread_id":"parent-1","account":"opencode-a","driver_kind":"opencode","status":"ok","verdict":"pass"});
+        if let Some(ui) = ui {
+            row["ui"] = Value::Bool(ui);
+        }
+        row
+    }
+
+    #[test]
+    fn prov_accepts_t3_verified_neon_opencode_rows_on_every_gate() {
+        let ev = production_evidence();
+        for (gate, tier, effort, ui) in [
+            ("plan", "medium", "medium", None),
+            ("plan", "medium", "high", Some(true)),
+            ("review", "high", "medium", None),
+            ("review", "medium", "medium", Some(true)),
+            ("security", "high", "medium", None),
+            ("epoch", "high", "high", None),
+            ("epoch", "medium", "high", None),
+        ] {
+            let row = opencode_row(gate, tier, effort, ui);
+            assert_eq!(ev.prov(&row, gate, Some(tier), false), None);
+        }
+    }
+
+    #[test]
+    fn prov_rejects_neon_opencode_with_wrong_driver_model_or_effort() {
+        let ev = production_evidence();
+        for gate in ["plan", "review", "security", "epoch"] {
+            let tier = if gate == "plan" { "medium" } else { "high" };
+            let effort = if gate == "epoch" { "high" } else { "medium" };
+            let good = opencode_row(gate, tier, effort, None);
+            assert_eq!(ev.prov(&good, gate, Some(tier), false), None);
+
+            let mut row = good.clone();
+            row["driver_kind"] = "antigravity".into();
+            let reason = ev.prov(&row, gate, Some(tier), false).unwrap();
+            assert!(reason.contains("driver_kind"));
+
+            let mut row = good.clone();
+            row["model"] = "gemini-4-neon".into();
+            let reason = ev.prov(&row, gate, Some(tier), false).unwrap();
+            assert!(reason.contains("not one of"));
+
+            for bad in ["low", "xhigh", "t3:default"] {
+                let mut row = good.clone();
+                row["effort"] = bad.into();
+                assert!(ev.prov(&row, gate, Some(tier), false).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn prov_epoch_resolves_the_hit_route_effort() {
+        let mut ev = production_evidence();
+        let primary_efforts = r#"{"medium":"medium","high":"medium"}"#;
+        let fallback_efforts = r#"{"medium":"high","high":"high"}"#;
+        ev.cfg["gates"]["epoch"][0]["efforts"] = serde_json::from_str(primary_efforts).unwrap();
+        ev.cfg["gates"]["epoch"][1]["efforts"] = serde_json::from_str(fallback_efforts).unwrap();
+        ev.tier = "medium".to_string();
+        ev.task_rank = 1;
+        let fallback = opencode_row("epoch", "medium", "high", None);
+        assert_eq!(ev.prov(&fallback, "epoch", Some("medium"), false), None);
+        let mut primary = fallback.clone();
+        primary["route"] = "neon".into();
+        primary["model"] = "gemini-4-neon".into();
+        primary["driver_kind"] = "antigravity".into();
+        primary["effort"] = "medium".into();
+        assert_eq!(ev.prov(&primary, "epoch", Some("medium"), false), None);
     }
 }

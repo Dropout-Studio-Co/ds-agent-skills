@@ -10,6 +10,13 @@
    "driver_kind": "antigravity",
    "executed_model_suffix": "-{effort}"
   },
+  "neon_opencode": {
+   "label": "Gemini 4 Neon (OpenCode)",
+   "provider": "google-ai-plan",
+   "model": "google-ai-plan/gemini-4-neon",
+   "option_key": "variant",
+   "driver_kind": "opencode"
+  },
   "deepseek": {
    "label": "DeepSeek V4.1 Flash 1214",
    "provider": "opencode-go",
@@ -18,20 +25,34 @@
    "max_cost_usd": 0
   }
  },
- "conductor": {"route": "neon", "effort": "medium"},
+ "conductor": {"route": "neon", "effort": "medium", "fallbacks": ["neon_opencode"]},
  "implementer": {"route": "deepseek", "effort": "high"},
  "gates": {
-  "plan": {"route": "neon", "efforts": {"low": "medium", "medium": "medium", "high": "medium"}, "trigger_effort": "high"},
-  "review": {"route": "neon", "efforts": {"low": "medium", "medium": "medium", "high": "medium"}, "trigger_effort": "high"},
-  "security": {"route": "neon", "efforts": {"high": "medium"}, "trigger_effort": "high"},
-  "epoch": {"route": "neon", "efforts": {"medium": "high", "high": "high"}}
+  "plan": [
+   {"route": "neon", "efforts": {"low": "medium", "medium": "medium", "high": "medium"}, "trigger_effort": "high"},
+   {"route": "neon_opencode", "efforts": {"low": "medium", "medium": "medium", "high": "medium"}, "trigger_effort": "high"}
+  ],
+  "review": [
+   {"route": "neon", "efforts": {"low": "medium", "medium": "medium", "high": "medium"}, "trigger_effort": "high"},
+   {"route": "neon_opencode", "efforts": {"low": "medium", "medium": "medium", "high": "medium"}, "trigger_effort": "high"}
+  ],
+  "security": [
+   {"route": "neon", "efforts": {"high": "medium"}, "trigger_effort": "high"},
+   {"route": "neon_opencode", "efforts": {"high": "medium"}, "trigger_effort": "high"}
+  ],
+  "epoch": [
+   {"route": "neon", "efforts": {"medium": "high", "high": "high"}},
+   {"route": "neon_opencode", "efforts": {"medium": "high", "high": "high"}}
+  ]
  },
  "ui_gates": {
   "plan": [
-   {"route": "neon", "efforts": {"low": "medium", "medium": "medium", "high": "medium"}, "trigger_effort": "high"}
+   {"route": "neon", "efforts": {"low": "medium", "medium": "medium", "high": "medium"}, "trigger_effort": "high"},
+   {"route": "neon_opencode", "efforts": {"low": "medium", "medium": "medium", "high": "medium"}, "trigger_effort": "high"}
   ],
   "review": [
-   {"route": "neon", "efforts": {"low": "medium", "medium": "medium", "high": "medium"}, "trigger_effort": "high"}
+   {"route": "neon", "efforts": {"low": "medium", "medium": "medium", "high": "medium"}, "trigger_effort": "high"},
+   {"route": "neon_opencode", "efforts": {"low": "medium", "medium": "medium", "high": "medium"}, "trigger_effort": "high"}
   ]
  }
 }

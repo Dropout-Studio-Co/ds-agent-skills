@@ -1239,6 +1239,81 @@ fn load_gate_state(evid: &Path, gate: &str) -> GateState {
     }
 }
 
+/// Why `child_thread` may not be replayed as a fresh child, if it already
+/// appears on an `ok` row or on a `usage_limit` row.
+fn replayed_child_thread(rows: &[Value], child_thread: &str) -> Option<&'static str> {
+    let mut usage_limit = false;
+    for row in rows {
+        if row.get("session_id").and_then(Value::as_str) != Some(child_thread) {
+            continue;
+        }
+        let status = row.get("status").and_then(Value::as_str);
+        let reason = row.get("reason").and_then(Value::as_str);
+        if status == Some("ok") {
+            return Some("ok");
+        }
+        if (status == Some("invalid") && reason == Some("usage_limit"))
+            || (status == Some("blocked")
+                && reason
+                    .is_some_and(|text| text.ends_with(" quota exhausted on every live instance")))
+        {
+            usage_limit = true;
+        }
+    }
+    usage_limit.then_some("usage_limit")
+}
+
+/// Every `(model, account)` pair already logged `usage_limit` for `(gate, key)`
+/// after the last `ok` row of that gate.
+fn usage_limit_tried(
+    rows: &[Value],
+    last_ok: i64,
+    gate: &str,
+    key: &str,
+) -> Vec<(Option<String>, Option<String>)> {
+    rows.get((last_ok + 1).max(0) as usize..)
+        .unwrap_or_default()
+        .iter()
+        .filter(|row| {
+            row.get("gate").and_then(Value::as_str) == Some(gate)
+                && row.get("key").and_then(Value::as_str) == Some(key)
+                && row.get("status").and_then(Value::as_str) == Some("invalid")
+                && row.get("reason").and_then(Value::as_str) == Some("usage_limit")
+        })
+        .map(|row| {
+            (
+                row.get("model").and_then(Value::as_str).map(str::to_string),
+                row.get("account")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            )
+        })
+        .collect()
+}
+
+/// The live instances of every tier before `hit_idx` that have not logged
+/// `usage_limit` for this `(gate, key)` since the last `ok` row.
+fn untried_earlier_tiers(
+    contracts: &[routing::Contract],
+    hit_idx: usize,
+    live_for: impl Fn(&str) -> Vec<String>,
+    tried: &[(Option<String>, Option<String>)],
+) -> Vec<String> {
+    let mut untried: Vec<String> = Vec::new();
+    for earlier in contracts.iter().take(hit_idx) {
+        for account in live_for(&earlier.route) {
+            let pair = (Some(earlier.model.clone()), Some(account.clone()));
+            if !tried.iter().any(|known| known == &pair) {
+                let label = format!("{} {account}", earlier.model);
+                if !untried.contains(&label) {
+                    untried.push(label);
+                }
+            }
+        }
+    }
+    untried
+}
+
 /// Every effort an active route of `gate` may verify for `tier` (in contract
 /// order, without duplicates), failing closed on an inactive gate.
 fn expected_efforts(
@@ -1760,12 +1835,16 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
     if log.args.child_thread == log.args.parent_thread {
         stop!(2, "reason" => "child thread id equals the parent thread id");
     }
-    let reused = rows.iter().any(|row| {
-        row.get("session_id").and_then(Value::as_str) == Some(log.args.child_thread.as_str())
-            && row.get("status").and_then(Value::as_str) == Some("ok")
-    });
-    if reused {
-        stop!(2, "reason" => "child thread id was already recorded on an ok gate row");
+    match replayed_child_thread(rows, &log.args.child_thread) {
+        Some("ok") => stop!(
+            2,
+            "reason" => "child thread id was already recorded on an ok gate row"
+        ),
+        Some(_) => stop!(
+            2,
+            "reason" => "child thread id was already recorded on a usage_limit gate row"
+        ),
+        None => {}
     }
     if (gate == "review" || gate == "security") && !state.epochs.is_empty() {
         let last_epoch = state.epochs.last().copied().unwrap_or(0);
@@ -1921,7 +2000,7 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
         fields
     };
 
-    // A UI chain whose active routes verify different efforts re-checks the
+    // A gate chain whose active routes verify different efforts re-checks the
     // header against the exact effort of the route T3 resolved.
     if expected.len() > 1
         && let Err(problem) = check_packet_effort(
@@ -1993,24 +2072,7 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
             .iter()
             .any(|pattern| meta_lower.contains(pattern) || notice_lower.contains(pattern))
     {
-        let mut tried: Vec<(Option<String>, Option<String>)> = Vec::new();
-        for row in rows
-            .get((state.last_ok + 1).max(0) as usize..)
-            .unwrap_or_default()
-        {
-            if row.get("gate").and_then(Value::as_str) == Some(gate.as_str())
-                && row.get("key").and_then(Value::as_str) == Some(log.args.key.as_str())
-                && row.get("status").and_then(Value::as_str) == Some("invalid")
-                && row.get("reason").and_then(Value::as_str) == Some("usage_limit")
-            {
-                tried.push((
-                    row.get("model").and_then(Value::as_str).map(str::to_string),
-                    row.get("account")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                ));
-            }
-        }
+        let mut tried = usage_limit_tried(rows, state.last_ok, &gate, &log.args.key);
         tried.push((
             Some(info.model.as_str().unwrap_or("").to_string()),
             Some(instance_text.to_string()),
@@ -2193,6 +2255,38 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
                         "observed account {} disagrees with the modelSelection instance {}",
                         pytext::py_repr_str(&seen.instance),
                         pytext::py_repr(&info.instance)
+                    ),
+                )])
+            );
+        }
+    }
+
+    // Last-resort order: a fallback tier is accepted only after every live
+    // instance of every earlier tier logged `usage_limit` for this gate key
+    // since the last ok row (or an earlier tier has zero live instances).
+    let Some(hit_idx) = contracts
+        .iter()
+        .position(|contract| contract.route == route)
+    else {
+        stop!(
+            2,
+            with_obs(vec![(
+                "reason",
+                format!("route {route} is not in gate {gate} contracts")
+            )])
+        );
+    };
+    if hit_idx > 0 {
+        let tried = usage_limit_tried(rows, state.last_ok, &gate, &log.args.key);
+        let untried = untried_earlier_tiers(&contracts, hit_idx, live_for, &tried);
+        if !untried.is_empty() {
+            stop!(
+                2,
+                with_obs(vec![(
+                    "reason",
+                    format!(
+                        "fallback route {route} is last-resort only; live earlier-tier instance(s) not yet exhausted: {}",
+                        untried.join(", ")
                     ),
                 )])
             );
@@ -3249,5 +3343,177 @@ mod tests {
             &[],
         );
         assert!(notice.notice.contains("rate limit"));
+    }
+    fn usage_row(
+        gate: &str,
+        key: &str,
+        status: &str,
+        reason: &str,
+        model: &str,
+        account: &str,
+    ) -> Value {
+        json!({"gate": gate, "key": key, "status": status, "reason": reason, "model": model, "account": account})
+    }
+
+    fn v(text: &str) -> Value {
+        serde_json::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn replayed_child_thread_rejects_ok_and_usage_limit_rows_only() {
+        let raw = [
+            r#"{"session_id":"used-ok","gate":"plan","key":"k","status":"ok","reason":""}"#,
+            r#"{"session_id":"used-limit","gate":"review","key":"other-key","status":"invalid","reason":"usage_limit"}"#,
+            r#"{"session_id":"blocked-quota","gate":"plan","key":"k","status":"blocked","reason":"neon-model quota exhausted on every live instance"}"#,
+            r#"{"session_id":"retry-invalid","gate":"plan","key":"k","status":"invalid","reason":"invalid output: bad"}"#,
+            r#"{"session_id":"refused","gate":"plan","key":"k","status":"blocked","reason":"safety refusal"}"#,
+        ];
+        let rows: Vec<Value> = raw.into_iter().map(v).collect();
+        assert_eq!(replayed_child_thread(&rows, "used-ok"), Some("ok"));
+        let got = replayed_child_thread(&rows, "used-limit");
+        assert_eq!(got, Some("usage_limit"));
+        assert_eq!(
+            replayed_child_thread(&rows, "blocked-quota"),
+            Some("usage_limit")
+        );
+        assert_eq!(replayed_child_thread(&rows, "retry-invalid"), None);
+        assert_eq!(replayed_child_thread(&rows, "refused"), None);
+        assert_eq!(replayed_child_thread(&rows, "fresh"), None);
+    }
+
+    #[test]
+    fn usage_limit_tried_filters_gate_key_window_status_and_reason() {
+        let raw = [
+            r#"{"gate":"plan","key":"k","status":"invalid","reason":"usage_limit","model":"neon-model","account":"neon-a0"}"#,
+            r#"{"gate":"plan","key":"k","status":"ok","verdict":"pass"}"#,
+            r#"{"gate":"plan","key":"k","status":"invalid","reason":"usage_limit","model":"neon-model","account":"neon-a1"}"#,
+            r#"{"gate":"plan","key":"k","status":"invalid","reason":"invalid output: bad","model":"neon-model","account":"neon-a2"}"#,
+            r#"{"gate":"plan","key":"k","status":"ok","reason":"usage_limit","model":"neon-model","account":"neon-a3"}"#,
+            r#"{"gate":"plan","key":"other-key","status":"invalid","reason":"usage_limit","model":"neon-model","account":"neon-a4"}"#,
+            r#"{"gate":"review","key":"k","status":"invalid","reason":"usage_limit","model":"neon-model","account":"neon-a5"}"#,
+            r#"{"gate":"plan","key":"k","status":"invalid","reason":"usage_limit","model":"neon-model","account":"neon-a2"}"#,
+        ];
+        let rows: Vec<Value> = raw.into_iter().map(v).collect();
+        let pair = |account: &str| (Some("neon-model".to_string()), Some(account.to_string()));
+        let got = usage_limit_tried(&rows, 1, "plan", "k");
+        assert_eq!(got, vec![pair("neon-a1"), pair("neon-a2")]);
+        let got = usage_limit_tried(&rows, 2, "plan", "k");
+        assert_eq!(got, vec![pair("neon-a2")]);
+        assert!(usage_limit_tried(&rows, 2, "plan", "nope").is_empty());
+        let got = usage_limit_tried(&rows, -1, "plan", "k");
+        assert_eq!(got, vec![pair("neon-a0"), pair("neon-a1"), pair("neon-a2")]);
+    }
+
+    fn contract(spec: &str) -> routing::Contract {
+        let f: Vec<&str> = spec.split(',').collect();
+        routing::Contract {
+            provider: f[0].into(),
+            route: f[1].into(),
+            model: f[2].into(),
+            option_key: f[3].into(),
+            driver_kind: f[4].into(),
+        }
+    }
+
+    fn contracts() -> Vec<routing::Contract> {
+        let raw = [
+            "prov-neon,neon,neon-model,thought_level,antigravity",
+            "prov-open,neon_opencode,opencode-model,variant,opencode",
+        ];
+        raw.into_iter().map(contract).collect()
+    }
+
+    fn live(route: &str) -> Vec<String> {
+        match route {
+            "neon" => strings(&["neon-a", "neon-b", "neon-c"]),
+            _ => strings(&["opencode-a"]),
+        }
+    }
+
+    #[test]
+    fn untried_earlier_tiers_enforces_last_resort_order() {
+        let contracts = contracts();
+        let tried_for = |accounts: &[&str]| -> Vec<(Option<String>, Option<String>)> {
+            accounts
+                .iter()
+                .map(|a| (Some("neon-model".to_string()), Some((*a).to_string())))
+                .collect()
+        };
+        let split = |s: &str| s.split(';').map(str::to_string).collect::<Vec<_>>();
+        let untried = split("neon-model neon-a;neon-model neon-b;neon-model neon-c");
+        let none: Vec<(Option<String>, Option<String>)> = Vec::new();
+        assert_eq!(untried_earlier_tiers(&contracts, 1, live, &none), untried);
+        let partial = tried_for(&["neon-a", "neon-b"]);
+        let got = untried_earlier_tiers(&contracts, 1, live, &partial);
+        assert_eq!(got, strings(&["neon-model neon-c"]));
+        let exhausted = tried_for(&["neon-a", "neon-b", "neon-c"]);
+        assert!(untried_earlier_tiers(&contracts, 1, live, &exhausted).is_empty());
+
+        let limit = |a: &str| usage_row("plan", "k", "invalid", "usage_limit", "neon-model", a);
+        let malformed = r#"{"gate":"plan","key":"k","status":"invalid","reason":"invalid output: bad json","model":"opencode-model","account":"opencode-a"}"#;
+        let refusal = r#"{"gate":"plan","key":"k","status":"blocked","reason":"safety refusal","model":"neon-model","account":"neon-a"}"#;
+        let mut rows = vec![limit("neon-a"), limit("neon-b"), limit("neon-c")];
+        rows.push(v(malformed));
+        let tried = usage_limit_tried(&rows, -1, "plan", "k");
+        assert!(untried_earlier_tiers(&contracts, 1, live, &tried).is_empty());
+        rows.push(v(refusal));
+        let tried = usage_limit_tried(&rows, -1, "plan", "k");
+        assert_eq!(tried.len(), 3);
+        assert!(untried_earlier_tiers(&contracts, 1, live, &tried).is_empty());
+        let refused_rows = vec![v(refusal)];
+        let tried = usage_limit_tried(&refused_rows, -1, "plan", "k");
+        assert!(tried.is_empty());
+        assert_eq!(untried_earlier_tiers(&contracts, 1, live, &tried), untried);
+
+        let none = |_route: &str| -> Vec<String> { Vec::new() };
+        assert!(untried_earlier_tiers(&contracts, 1, none, &tried).is_empty());
+        assert!(untried_earlier_tiers(&contracts, 0, live, &tried).is_empty());
+    }
+
+    #[test]
+    fn expected_efforts_and_packet_effort_value_cover_multi_tier_chains() {
+        let rcfg = routing::load(&skill()).unwrap();
+        let check = |gate: &str, tier: &str, ui: bool, triggers: &[&str], want: &str| {
+            let got = expected_efforts(&rcfg, gate, tier, ui, &strings(triggers));
+            assert_eq!(got, Ok(strings(&[want])));
+        };
+        check("plan", "medium", false, &[], "medium");
+        check("plan", "medium", false, &["arch-trust-state"], "high");
+        check("security", "high", false, &[], "medium");
+        check("epoch", "high", false, &[], "high");
+        check("plan", "medium", true, &[], "medium");
+        check("review", "medium", true, &["diff-large"], "high");
+
+        let mut alt = rcfg.clone();
+        alt["gates"]["plan"][1]["efforts"]["low"] = json!("high");
+        alt["ui_gates"]["plan"][1]["efforts"]["low"] = json!("high");
+        for ui in [false, true] {
+            let got = expected_efforts(&alt, "plan", "low", ui, &[]);
+            assert_eq!(got, Ok(strings(&["medium", "high"])));
+        }
+
+        let temp = Temp::new("packet-effort-chains");
+        let packet = |gate: &str, tier: &str, ui: bool, high: &str| {
+            packet_effort_value(&skill(), &temp.path, gate, tier, ui, high)
+        };
+        let check = |gate: &str, tier: &str, ui: bool, high: &str, want: &str| {
+            let got = packet(gate, tier, ui, high);
+            assert_eq!(got, Ok(want.to_string()));
+        };
+        check("plan", "medium", false, "", "medium");
+        check(
+            "plan",
+            "medium",
+            false,
+            "arch-trust-state",
+            "high (arch-trust-state)",
+        );
+        check("review", "high", false, "diff-large", "high (diff-large)");
+        check("security", "high", false, "", "medium");
+        check("epoch", "high", false, "", "high");
+        check("plan", "medium", true, "", "medium");
+        check("review", "medium", true, "diff-large", "high (diff-large)");
+        let got = packet("epoch", "high", true, "");
+        assert_eq!(got, Err("gate epoch has no ui route".to_string()));
     }
 }

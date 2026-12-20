@@ -4,7 +4,7 @@
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P); PM=$ROOT/scripts/premerge-and-merge.sh
 . "$(dirname "$0")/ds-skills-env.sh"; rt() { ds_skills routing --skill-dir "$ROOT" "$@"; }
-IFS=$'\t' read -r NP NR NM NO NDK <<< "$(rt gate-tsv plan)"; IFS=$'\t' read -r OP OR OM OO ODK <<< "$(rt gate-tsv review)"
+IFS=$'\t' read -r NP NR NM NO NDK <<< "$(rt gate-tsv plan | sed -n 1p)"; IFS=$'\t' read -r OP OR OM OO ODK <<< "$(rt gate-tsv review | sed -n 1p)"
 IFS=$'\t' read -r IR IP IM ID IE IPIN IDK ICM <<< "$(rt impl-tsv)"; NEON_ACCT=neon-a; REV_ACCT=neon-a
 export NR NM NEON_ACCT NDK OR OM REV_ACCT ODK IR IM IE
 T=$(mktemp -d "${TMPDIR:-/tmp}/premerge-smoke.XXXXXX"); T=$(cd "$T" && pwd -P)
@@ -326,6 +326,8 @@ f=$(gf "$E" epoch a pass '[]' high); row "$E" epoch a high ok pass "$f"
 f=$(gf "$E" review "$H" pass '[]' high); rowb "$E" review "$H" high ok pass "$f"
 f=$(gf "$E" security "$H" pass '[]' high); rowb "$E" security "$H" high ok pass "$f"
 pm_reset; pmrun "$E" "$R" 1; chk "refuse:missing fresh plan after epoch" bash -c "[ $PRC = 1 ] && grep -q 'predates the epoch reset' '$T/pm.out'"
+epoch_replan r-oc; jq -c --arg r "$(rt gate-tsv plan | sed -n 2p | cut -f2)" --arg m "$(rt gate-tsv plan | sed -n 2p | cut -f3)" --arg dk "$(rt gate-tsv plan | sed -n 2p | cut -f5)" '.route=$r | .model=$m | .driver_kind=$dk' "$E/gates.log" > "$E/g.tmp" && mv "$E/g.tmp" "$E/gates.log"; pm_reset; pmrun "$E" "$R" 1; chk "premerge accepts neon_opencode provenance on plan/review/security/epoch" test "$PRC" = 0
+jq -c '.driver_kind="foreign-driver"' "$E/gates.log" > "$E/g.tmp" && mv "$E/g.tmp" "$E/gates.log"; pm_reset; pmrun "$E" "$R" 1; chk "premerge rejects neon_opencode with driver_kind mismatch" bash -c "[ $PRC = 1 ] && grep -q 'provenance' '$T/pm.out'"
 # --- stray gate JSON and off-route / legacy impl rows
 base_ev r-stray medium "$H"; printf '{}' > "$E/plan-other.json"; pm_reset; pmrun "$E" "$R" 1
 chk "refuse:stray gate JSON" bash -c "[ $PRC = 1 ] && grep -q 'not written by gate.sh: plan-other.json' '$T/pm.out' && [ \$(grep -cE 'pr (edit|merge)' '$T/calls.log') = 0 ]"

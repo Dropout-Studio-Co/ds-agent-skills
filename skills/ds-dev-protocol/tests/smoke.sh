@@ -11,8 +11,8 @@ FAILED=0; trap 'rm -rf "$T"' EXIT
 ok() { printf 'ok   %s\n' "$1"; }; bad() { printf 'FAIL %s\n' "$1"; FAILED=1; }
 chk() { local d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
 SCRIPT=$ROOT/scripts; TESTS=$ROOT/tests
-IFS=$'\t' read -r NPROV NROUTE NMODEL NOPT NDK <<< "$(rt gate-tsv plan)"; IFS=$'\t' read -r OPROV OROUTE OMODEL OOPT ODK <<< "$(rt gate-tsv review)"
-IFS=$'\t' read -r IROUTE IPROV IMODEL IMODELID IEFF IPIN IDK IMAX <<< "$(rt impl-tsv)"; CE=$(rt conductor-tsv | cut -f5); CLABEL=$(rt conductor-tsv | cut -f6)
+IFS=$'\t' read -r NPROV NROUTE NMODEL NOPT NDK <<< "$(rt gate-tsv plan | sed -n 1p)"; IFS=$'\t' read -r OPROV OROUTE OMODEL OOPT ODK <<< "$(rt gate-tsv review | sed -n 1p)"
+IFS=$'\t' read -r IROUTE IPROV IMODEL IMODELID IEFF IPIN IDK IMAX <<< "$(rt impl-tsv)"; CE=$(rt conductor-tsv | sed -n 1p | cut -f5); CLABEL=$(rt conductor-tsv | sed -n 1p | cut -f6)
 NEON_INST=(neon-a neon-b neon-c); NEON_ACCT=${NEON_INST[0]}
 export NMODEL CE CLABEL NDK ODK
 # --- syntax: every shell script parses; no Python file remains under the skill ---
@@ -54,7 +54,7 @@ chk "all 12 workflow skills in SKILL.md" bash -c "f='$ROOT/SKILL.md'; bt=\$(prin
 chk "shortcuts in SKILL.md" bash -c "grep -qF 'Shortcuts' '$ROOT/SKILL.md' && grep -qF 'shortcut:' '$ROOT/SKILL.md'"
 chk "routing/policy stays High" grep -qF 'routing/policy' "$ROOT/SKILL.md"; chk "dynamic ds-* skill discovery in SKILL.md" bash -c "f='$ROOT/SKILL.md'; grep -qF '~/.agents/skills/ds-*/SKILL.md' \"\$f\" && grep -qF 'disable-model-invocation: true' \"\$f\" && grep -qF 'names it explicitly' \"\$f\" && grep -qF 'newly added or updated skill is picked up automatically' \"\$f\""
 chk "zero hardcoded sibling ds-* skill names in SKILL.md" bash -c "! grep -oE 'ds-[a-z0-9-]+' '$ROOT/SKILL.md' | grep -vx 'ds-dev-protocol'"
-chk "UI 1-tier plan/review routing in SKILL.md" bash -c "f='$ROOT/SKILL.md'; grep -qF '1-tier chain' \"\$f\" && grep -qF 'Scope: ui' \"\$f\" && grep -qF 'UI review' \"\$f\" && ! grep -qF '2-tier' \"\$f\" && ! grep -qF '3-tier' \"\$f\""
+chk "UI 2-tier plan/review routing in SKILL.md" bash -c "f='$ROOT/SKILL.md'; grep -qF '2-tier chain' \"\$f\" && grep -qF 'Scope: ui' \"\$f\" && grep -qF 'UI review' \"\$f\" && ! grep -qF '1-tier' \"\$f\" && ! grep -qF '3-tier' \"\$f\""
 chk "reference.md documents the UI gates" bash -c "f='$ROOT/reference.md'; grep -qF 'ui_gates' \"\$f\" && grep -qF 'catalog-pending' \"\$f\" && grep -qF -- '--ui' \"\$f\" && grep -qF '(model, providerInstanceId)' \"\$f\" && grep -qF '25600' \"\$f\" && grep -qF 'ds-*/SKILL.md' \"\$f\""
 chk "reference.md documents Trail blast" grep -qF 'trail blast --no-owners' "$ROOT/reference.md"
 chk "decoupled effort docs and briefs" bash -c "grep -qF 'Effort-Triggers:' '$ROOT/SKILL.md' && grep -qF -- '--high-effort' '$ROOT/SKILL.md' && grep -qF 'target.options.<option_key>' '$ROOT/SKILL.md' && grep -qF 'A new effort trigger raises only that gate' '$ROOT/SKILL.md' && grep -qF -- '--high-effort' '$ROOT/reference.md' && grep -qF 'high-effort trigger' '$ROOT/review-gate-brief.md' && grep -qF 'Effort: high (<tags>)' '$ROOT/review-gate-brief.md' && grep -qF 'high-effort review or security trigger' '$ROOT/plan-gate-brief.md'"
@@ -70,8 +70,8 @@ chk "6-lane ceiling stated" grep -qF 'At most 6 concurrent lanes' "$ROOT/SKILL.m
 chk "repo tier floor before the first plan" bash -c "grep -qF 'before the first plan' '$ROOT/SKILL.md' && grep -qF 'tier is never below it' '$ROOT/SKILL.md'"
 chk "no local E2E that PR CI already runs" bash -c "grep -qF 'run locally only what PR CI does not run' '$ROOT/SKILL.md' && grep -qF 'all MUST pass before any review gate' '$ROOT/SKILL.md'"
 chk "resume line lists the state files" bash -c "l=\$(grep -F 'after a restart re-read it' '$ROOT/SKILL.md'); [ -n \"\$l\" ] && for n in PROGRESS.md PLAN.md gates.log impl.log 'git log'; do printf '%s' \"\$l\" | grep -qF \"\$n\" || exit 1; done"
-chk "contract 5 live; removed aliases, models and run origins stay gone" bash -c "test \"\$('$DS_SKILLS_BIN' --contract)\" = 5 && ( unset _DS_SKILLS_CONTRACT_KEY; printf '#!/bin/sh\necho 4\n' > '$T/old'; chmod +x '$T/old'; DS_SKILLS_BIN='$T/old' bash -c '. \"$ROOT/scripts/ds-skills.sh\"; ds_skills --contract' ) >/dev/null 2>'$T/contract.err'; r=\$?; [ \$r = 127 ] && grep -qF 'older than contract 5' '$T/contract.err' && ! grep -rqE -- '--trigger|legacy-trigger' '$ROOT/SKILL.md' '$ROOT/reference.md' '$ROOT/implementer-brief.md' '$SCRIPT' '$ROOT/evals' && ! grep -qF 'Haiku' '$ROOT/SKILL.md' && ! grep -qE 'subscription[ ]OAuth' '$ROOT/SKILL.md' && ! grep -qF 'Claude' '$ROOT/implementer-brief.md' && ! grep -qE '2026-11-14|sp-apply' '$ROOT/evals/README.md' && ! grep -qF 'the port of' '$ROOT/reference.md'"
-chk "contract cache re-checks on path switch and in-place replacement" bash -c '. "$ROOT/scripts/ds-skills.sh"; printf "#!/bin/sh\necho 5\n" > "$T/c5"; printf "#!/bin/sh\necho 4\n" > "$T/c4"; chmod +x "$T/c5" "$T/c4"; DS_SKILLS_BIN="$T/c5" ds_skills --contract >/dev/null || exit 1; ( DS_SKILLS_BIN="$T/c4" ds_skills --contract ) >/dev/null 2>"$T/cache1.err"; [ $? = 127 ] || exit 1; ( DS_SKILLS_BIN="$T/c5" ds_skills --contract ) >/dev/null 2>&1 || exit 1; printf "#!/bin/sh\necho 4\n" > "$T/new"; chmod +x "$T/new"; mv "$T/new" "$T/c5"; ( DS_SKILLS_BIN="$T/c5" ds_skills --contract ) >/dev/null 2>"$T/cache2.err"; [ $? = 127 ] || exit 1; grep -qF "older than contract 5" "$T/cache1.err" && grep -qF "older than contract 5" "$T/cache2.err"'
+chk "contract 6 live; removed aliases, models and run origins stay gone" bash -c "test \"\$('$DS_SKILLS_BIN' --contract)\" = 6 && ( unset _DS_SKILLS_CONTRACT_KEY; printf '#!/bin/sh\necho 5\n' > '$T/old'; chmod +x '$T/old'; DS_SKILLS_BIN='$T/old' bash -c '. \"$ROOT/scripts/ds-skills.sh\"; ds_skills --contract' ) >/dev/null 2>'$T/contract.err'; r=\$?; [ \$r = 127 ] && grep -qF 'older than contract 6' '$T/contract.err' && ! grep -rqE -- '--trigger|legacy-trigger' '$ROOT/SKILL.md' '$ROOT/reference.md' '$ROOT/implementer-brief.md' '$SCRIPT' '$ROOT/evals' && ! grep -qF 'Haiku' '$ROOT/SKILL.md' && ! grep -qE 'subscription[ ]OAuth' '$ROOT/SKILL.md' && ! grep -qF 'Claude' '$ROOT/implementer-brief.md' && ! grep -qE '2026-11-14|sp-apply' '$ROOT/evals/README.md' && ! grep -qF 'the port of' '$ROOT/reference.md'"
+chk "contract cache re-checks on path switch and in-place replacement" bash -c '. "$ROOT/scripts/ds-skills.sh"; printf "#!/bin/sh\necho 5\n" > "$T/c5"; printf "#!/bin/sh\necho 6\n" > "$T/c6"; chmod +x "$T/c5" "$T/c6"; DS_SKILLS_BIN="$T/c6" ds_skills --contract >/dev/null || exit 1; ( DS_SKILLS_BIN="$T/c5" ds_skills --contract ) >/dev/null 2>"$T/cache1.err"; [ $? = 127 ] || exit 1; ( DS_SKILLS_BIN="$T/c6" ds_skills --contract ) >/dev/null 2>&1 || exit 1; printf "#!/bin/sh\necho 5\n" > "$T/new"; chmod +x "$T/new"; mv "$T/new" "$T/c6"; ( DS_SKILLS_BIN="$T/c6" ds_skills --contract ) >/dev/null 2>"$T/cache2.err"; [ $? = 127 ] || exit 1; grep -qF "older than contract 6" "$T/cache1.err" && grep -qF "older than contract 6" "$T/cache2.err"'
 # --- script wiring and route pins ---
 chk "gate.sh never runs a model itself" bash -c "! grep -qE 'claude -p|opencode run|cswap' '$SCRIPT/gate.sh' && grep -qF 'T3_ACP_MCP_NODE' '$CRATE/src/gate.rs' && grep -qF 'ELECTRON_RUN_AS_NODE' '$CRATE/src/gate.rs'"
 chk "src/gate.rs defines log_metrics" grep -qF 'fn log_metrics' "$CRATE/src/gate.rs"
@@ -95,48 +95,49 @@ chk "routing check" rt check
 chk "routing.json contract" jq -e '
   .schema_version==1 and
   .allowed_efforts==["medium","high"] and
-  ((.routes|keys)==["deepseek","neon"]) and
+  ((.routes|keys)==["deepseek","neon","neon_opencode"]) and
   ([.routes[]|has("accounts")]|any|not) and
-  ({neon:.routes.neon.driver_kind, deepseek:.routes.deepseek.driver_kind}=={"neon":"\u0061ntigravity","deepseek":"opencode"}) and
+  ({neon:.routes.neon.driver_kind, deepseek:.routes.deepseek.driver_kind, neon_opencode:.routes.neon_opencode.driver_kind}=={"neon":"\u0061ntigravity","deepseek":"opencode","neon_opencode":"opencode"}) and
+  .routes.neon_opencode=={label:"Gemini 4 Neon (OpenCode)",provider:"google-ai-pl\u0061n",model:"google-ai-pl\u0061n/gemini-4-ne\u006fn",option_key:"variant",driver_kind:"opencode"} and
   .routes.deepseek.max_cost_usd==0 and
   ((.gates|keys)==["epoch","plan","review","security"]) and
-  .gates.plan.efforts=={"low":"medium","medium":"medium","high":"medium"} and
-  .gates.plan.trigger_effort=="high" and
-  .gates.review.efforts=={"low":"medium","medium":"medium","high":"medium"} and
-  .gates.review.trigger_effort=="high" and
-  .gates.security.efforts=={"high":"medium"} and
-  .gates.security.trigger_effort=="high" and
-  .gates.epoch.efforts=={"medium":"high","high":"high"} and
-  (.gates.epoch|has("trigger_effort")|not) and
-  .conductor=={"route":"neon","effort":"medium"} and
+  (.gates.plan|length)==2 and ([.gates.plan[].route]==["neon","neon_opencode"]) and
+  .gates.plan[0].efforts=={"low":"medium","medium":"medium","high":"medium"} and
+  .gates.plan[1].efforts==.gates.plan[0].efforts and .gates.plan[0].trigger_effort=="high" and .gates.plan[1].trigger_effort=="high" and
+  (.gates.review|length)==2 and ([.gates.review[].route]==["neon","neon_opencode"]) and
+  .gates.review[0].efforts=={"low":"medium","medium":"medium","high":"medium"} and
+  .gates.review[1].efforts==.gates.review[0].efforts and .gates.review[0].trigger_effort=="high" and .gates.review[1].trigger_effort=="high" and
+  (.gates.security|length)==2 and ([.gates.security[].route]==["neon","neon_opencode"]) and
+  .gates.security[0].efforts=={"high":"medium"} and .gates.security[1].efforts==.gates.security[0].efforts and
+  .gates.security[0].trigger_effort=="high" and .gates.security[1].trigger_effort=="high" and
+  (.gates.epoch|length)==2 and ([.gates.epoch[].route]==["neon","neon_opencode"]) and
+  .gates.epoch[0].efforts=={"medium":"high","high":"high"} and .gates.epoch[1].efforts==.gates.epoch[0].efforts and
+  (.gates.epoch[0]|has("trigger_effort")|not) and (.gates.epoch[1]|has("trigger_effort")|not) and
+  .conductor=={"route":"neon","effort":"medium","fallbacks":["neon_opencode"]} and
   .implementer=={"route":"deepseek","effort":"high"} and
   ((.ui_gates|keys)==["plan","review"]) and
-  ([.ui_gates.plan[].route]==["neon"]) and (.ui_gates.plan|length)==1 and
+  (.ui_gates.plan|length)==2 and ([.ui_gates.plan[].route]==["neon","neon_opencode"]) and
   .ui_gates.plan[0].efforts=={"low":"medium","medium":"medium","high":"medium"} and
-  .ui_gates.plan[0].trigger_effort=="high" and
-  ([.ui_gates.review[].route]==["neon"]) and (.ui_gates.review|length)==1 and
+  .ui_gates.plan[1].efforts==.ui_gates.plan[0].efforts and .ui_gates.plan[0].trigger_effort=="high" and .ui_gates.plan[1].trigger_effort=="high" and
+  (.ui_gates.review|length)==2 and ([.ui_gates.review[].route]==["neon","neon_opencode"]) and
   .ui_gates.review[0].efforts=={"low":"medium","medium":"medium","high":"medium"} and
-  .ui_gates.review[0].trigger_effort=="high" and
+  .ui_gates.review[1].efforts==.ui_gates.review[0].efforts and .ui_gates.review[0].trigger_effort=="high" and .ui_gates.review[1].trigger_effort=="high" and
   .routes.neon.executed_model_suffix=="-{effort}" and
-  (.routes.deepseek|has("executed_model_suffix")|not)
+  (.routes.deepseek|has("executed_model_suffix")|not) and
+  (.routes.neon_opencode|has("model_id") or has("max_cost_usd") or has("executed_model_suffix")|not)
 ' "$ROOT/routing.json"
 chk "routing derives roles" bash -c '
-  IFS=$'"'"'\t'"'"' read -r IR IP IM IMDL IE IPIN IDK ICM <<< "$(ds_skills routing --skill-dir "$1" impl-tsv)"
-  IFS=$'"'"'\t'"'"' read -r CP CR CM CO CE CL CDK <<< "$(ds_skills routing --skill-dir "$1" conductor-tsv)"
-  IFS=$'"'"'\t'"'"' read -r GP GR GM GO GDK <<< "$(ds_skills routing --skill-dir "$1" gate-tsv plan)"
-  [ "$IPIN" = "$IM#$IE" ] && [ "$IDK" = "$(jq -r .routes.deepseek.driver_kind "$1/routing.json")" ] &&
-  [ "$CE" = medium ] && [ "$CL" = "$(jq -r .routes.neon.label "$1/routing.json")" ] &&
-  [ "$GR" = neon ] && [ "$GM" = "$(jq -r .routes.neon.model "$1/routing.json")" ] &&
-  [ "$GDK" = "$(jq -r .routes.neon.driver_kind "$1/routing.json")" ] &&
-  [ -n "$GO" ] && [ -n "$CO" ] &&
-  [ "$(ds_skills routing --skill-dir "$1" effort review low "")" = medium ] &&
-  [ "$(ds_skills routing --skill-dir "$1" effort review low 1)" = high ] &&
-  [ "$(ds_skills routing --skill-dir "$1" effort review medium "")" = medium ] &&
-  [ "$(ds_skills routing --skill-dir "$1" effort review high "")" = medium ] &&
-  [ "$(ds_skills routing --skill-dir "$1" effort plan high "")" = medium ] &&
-  [ "$(ds_skills routing --skill-dir "$1" effort plan high 1)" = high ] &&
-  [ "$(ds_skills routing --skill-dir "$1" effort security high)" = medium ] &&
-  [ "$(ds_skills routing --skill-dir "$1" effort epoch high)" = high ]
+  S() { local d=$1; shift; ds_skills routing --skill-dir "$d" "$@"; }
+  IFS=$'"'"'\t'"'"' read -r IR IP IM IMDL IE IPIN IDK ICM <<< "$(S "$1" impl-tsv)"
+  IFS=$'"'"'\t'"'"' read -r CP CR CM CO CE CL CDK <<< "$(S "$1" conductor-tsv | sed -n 1p)"
+  IFS=$'"'"'\t'"'"' read -r GP GR GM GO GDK <<< "$(S "$1" gate-tsv plan | sed -n 1p)"
+  [ "$IPIN" = "$IM#$IE" ] && [ "$IDK" = "$(jq -r .routes.deepseek.driver_kind "$1/routing.json")" ] && [ "$CE" = medium ] && [ "$CL" = "$(jq -r .routes.neon.label "$1/routing.json")" ] &&
+  [ "$GR" = neon ] && [ "$GM" = "$(jq -r .routes.neon.model "$1/routing.json")" ] && [ "$GDK" = "$(jq -r .routes.neon.driver_kind "$1/routing.json")" ] && [ -n "$GO" ] && [ -n "$CO" ] &&
+  [ "$(S "$1" gate-tsv plan | wc -l | tr -d " ")" = 2 ] && [ "$(S "$1" gate-tsv plan | sed -n 2p | cut -f2)" = neon_opencode ] && [ "$(S "$1" gate-tsv plan | sed -n 2p | cut -f3)" = "$(jq -r .routes.neon_opencode.model "$1/routing.json")" ] && [ "$(S "$1" gate-tsv plan | sed -n 2p | cut -f4)" = variant ] && [ "$(S "$1" gate-tsv plan | sed -n 2p | cut -f5)" = opencode ] &&
+  [ "$(S "$1" conductor-tsv | wc -l | tr -d " ")" = 2 ] && [ "$(S "$1" conductor-tsv | sed -n 2p | cut -f2)" = neon_opencode ] && [ "$(S "$1" conductor-tsv | sed -n 2p | cut -f3)" = "$(jq -r .routes.neon_opencode.model "$1/routing.json")" ] && [ "$(S "$1" conductor-tsv | sed -n 2p | cut -f5)" = medium ] &&
+  [ "$(S "$1" effort review low "")" = medium ] && [ "$(S "$1" effort review low 1)" = high ] && [ "$(S "$1" effort review medium "")" = medium ] && [ "$(S "$1" effort review high "")" = medium ] &&
+  [ "$(S "$1" effort plan high "")" = medium ] && [ "$(S "$1" effort plan high 1)" = high ] && [ "$(S "$1" effort security high)" = medium ] && [ "$(S "$1" effort epoch high)" = high ] &&
+  [ "$(S "$1" effort plan medium "" neon_opencode)" = medium ] && [ "$(S "$1" effort plan medium 1 neon_opencode)" = high ] && [ "$(S "$1" effort epoch high "" neon_opencode)" = high ]
 ' _ "$ROOT"
 chk "check-triggers normalizes tags and rejects empty/omitted/whitespace/unknown/wrong-gate/epoch" bash -c '
   t() { local dir=$1; shift; ds_skills routing --skill-dir "$dir" check-triggers "$@"; }
@@ -193,7 +194,7 @@ mutate() { rm -rf "$T/skill"; cp -R "$ROOT" "$T/skill"; local pt='.routes.pt // 
     pending-model) setcfg "($pt) as \$p | .routes.pt = \$p | .routes.pt.model = \"half-model\"" ;;
     pending-option) setcfg "($pt) as \$p | .routes.pt = \$p | .routes.pt.option_key = \"effort\"" ;;
     pending-conductor) setcfg "($pt) as \$p | .routes.pt = \$p | .conductor = {route:\"pt\",effort:\"medium\"}" ;;
-    pending-gate) setcfg "($pt) as \$p | .routes.pt = \$p | .gates.plan.route = \"pt\"" ;;
+    pending-gate) setcfg "($pt) as \$p | .routes.pt = \$p | .gates.plan[0].route = \"pt\"" ;;
     ui-primary) setcfg "($pt) as \$p | .routes.pt = \$p | .ui_gates.plan[0] = {route:\"pt\",efforts:.ui_gates.plan[0].efforts}" ;;
     ui-missing) setcfg 'del(.ui_gates.review)' ;;
     ui-extra) setcfg '.ui_gates.security = []' ;;
@@ -201,8 +202,13 @@ mutate() { rm -rf "$T/skill"; cp -R "$ROOT" "$T/skill"; local pt='.routes.pt // 
     ui-dup) setcfg '.ui_gates.plan += [.ui_gates.plan[0]]' ;;
     ui-model-id) setcfg '.ui_gates.plan += [{route:"deepseek",efforts:.ui_gates.plan[0].efforts,trigger_effort:"high"}]' ;;
     ui-effort) setcfg '.ui_gates.plan[0].efforts.low = "max"' ;;
-    gate-nonmono) setcfg '.gates.plan.efforts.low = "high"' ;;
+    gate-nonmono) setcfg '.gates.plan[0].efforts.low = "high"' ;;
     ui-nonmono) setcfg '.ui_gates.review[0].efforts.low = "high"' ;;
+    gate-empty) setcfg '.gates.plan = []' ;;
+    gate-dup) setcfg '.gates.review[1].route = "neon"' ;;
+    gate-model-id) setcfg '.gates.plan[1].route = "deepseek"' ;;
+    conductor-fallback-self) setcfg '.conductor.fallbacks = ["neon"]' ;;
+    impl-fallback) setcfg '.implementer.fallbacks = ["neon_opencode"]' ;;
     none) : ;;
   esac
 }
@@ -211,7 +217,7 @@ invalid_case() { local a b rc1 rc2; mutate "$1"
   rt2 check >/dev/null 2>"$T/err"; rc1=$?; rt2 sync >/dev/null 2>>"$T/err"; rc2=$?
   b=$(shasum -a 256 "$T/skill/SKILL.md" "$T/skill/opencode/opencode.json" | shasum -a 256 | awk '{print $1}')
   if [ "$rc1" = 2 ] && [ "$rc2" = 2 ] && [ "$a" = "$b" ] && ! grep -q Traceback "$T/err"; then ok "routing invalid: $1"; else bad "routing invalid: $1 (rc $rc1/$rc2, unchanged $([ "$a" = "$b" ] && echo yes || echo no), traceback $(grep -q Traceback "$T/err" && echo yes || echo no))"; fi; }
-for c in missing corrupt schema low max tab-model hash-model legacy-accounts suffix bad-driver empty-driver cost symlink no-marker dup-marker desc huge oc conductor-option allowed-unhashable nan-cost pending-model pending-option pending-conductor pending-gate ui-primary ui-missing ui-extra ui-empty ui-dup ui-model-id ui-effort gate-nonmono ui-nonmono; do invalid_case "$c"; done
+for c in missing corrupt schema low max tab-model hash-model legacy-accounts suffix bad-driver empty-driver cost symlink no-marker dup-marker desc huge oc conductor-option allowed-unhashable nan-cost pending-model pending-option pending-conductor pending-gate ui-primary ui-missing ui-extra ui-empty ui-dup ui-model-id ui-effort gate-nonmono ui-nonmono gate-empty gate-dup gate-model-id conductor-fallback-self impl-fallback; do invalid_case "$c"; done
 mutate none; jq '.model = "drifted/model#low"' "$T/skill/opencode/opencode.json" > "$T/oc.tmp" && mv "$T/oc.tmp" "$T/skill/opencode/opencode.json"
 sed 's/Four roles, one model each/Drifted roles/' "$T/skill/SKILL.md" > "$T/skill.md.tmp" && mv "$T/skill.md.tmp" "$T/skill/SKILL.md"
 rt2 check >/dev/null 2>&1; drc=$?
@@ -222,15 +228,19 @@ s2=$(shasum -a 256 "$T/skill/SKILL.md" "$T/skill/opencode/opencode.json"); SPIN=
 chk "routing sync repairs drift and is idempotent" bash -c "[ '$drc' = 1 ] && [ '$src' = 0 ] && [ '$crc' = 0 ] && [ '$s1' = '$s2' ] && ds_skills routing --skill-dir '$T/skill' opencode-config | grep -qF '\"model\": \"$SPIN\"'"
 # --- alt routing: only routing.json changes, sync, then every runtime accepts the new route and rejects the old one ---
 rm -rf "$T/skill"; cp -R "$ROOT" "$T/skill"
-IFS=$'\t' read -r ONP ONR ONM ONO ONDK <<< "$(rt gate-tsv plan)"
-IFS=$'\t' read -r OPP OPR OPM OPO OPDK <<< "$(rt gate-tsv review)"
+IFS=$'\t' read -r ONP ONR ONM ONO ONDK <<< "$(rt gate-tsv plan | sed -n 1p)"
+IFS=$'\t' read -r OPP OPR OPM OPO OPDK <<< "$(rt gate-tsv review | sed -n 1p)"
 IFS=$'\t' read -r OIR OIP OIM OID OIE OIPIN OIA OIC <<< "$(rt impl-tsv)"
 ONAC=old-plan-a; OPAC=old-review-a
 jq '
   .routes.neon += {label:"Alt Planner", provider:"alt-provider", model:"alt-plan-1", driver_kind:"alt-plan-driver"} |
   .routes.alt_review = {label:"Alt Reviewer", provider:"alt-reviewer", model:"alt-review-1", option_key:"effort", driver_kind:"alt-review-driver"} |
+  .routes.alt_fallback = {label:"Alt Fallback", provider:"alt-fallback", model:"alt-fallback-1", option_key:"effort", driver_kind:"alt-fallback-driver"} |
   .routes.deepseek += {label:"Alt Implementer", provider:"alt-impl", model_id:"alt-code-1", driver_kind:"alt-code-driver"} |
-  .gates.review.route = "alt_review" | .gates.security.route = "alt_review" | .gates.epoch.route = "alt_review"
+  .conductor = {route:"neon", effort:"medium", fallbacks:["alt_review"]} | .gates.plan = .gates.plan[0] |
+  .gates.review = [(.gates.review[0] | .route = "alt_review"), (.gates.review[1] | .route = "alt_fallback")] |
+  .gates.security = [(.gates.security[0] | .route = "alt_review"), (.gates.security[1] | .route = "alt_fallback")] |
+  .gates.epoch = [(.gates.epoch[0] | .route = "alt_review"), (.gates.epoch[1] | .route = "alt_fallback")]
 ' "$T/skill/routing.json" > "$T/routing.tmp" && mv "$T/routing.tmp" "$T/skill/routing.json"
 rt2 sync || bad "alt routing sync"
 caps() { local out='[]' spec model dk inst can
@@ -238,7 +248,7 @@ caps() { local out='[]' spec model dk inst can
     if [ "${can:-1}" = 0 ]; then can=false; else can=true; fi
     out=$(jq -cn --argjson prev "$out" --arg model "$model" --arg dk "$dk" --arg inst "$inst" --argjson can "$can" '$prev + [{providerInstanceId:$inst,driverKind:$dk,canRunChildTask:$can,models:[{id:$model}]}]')
   done; printf '{"providers":%s}\n' "$out"; }
-APDK=$(rt2 gate-tsv plan | cut -f5); ARDK=$(rt2 gate-tsv review | cut -f5)
+APDK=$(rt2 gate-tsv plan | sed -n 1p | cut -f5); ARDK=$(rt2 gate-tsv review | sed -n 1p | cut -f5)
 export CAPS=$(caps "alt-plan-1|$APDK|alt-plan-a" "alt-plan-1|$APDK|alt-plan-b" "alt-review-1|$ARDK|alt-review-a")
 chk "alt routing derived files follow routing.json" bash -c "ds_skills routing --skill-dir '$T/skill' check && ds_skills routing --skill-dir '$T/skill' opencode-config | grep -qF '\"model\": \"alt-impl/alt-code-1#high\"' && grep -qF 'alt-plan-1' '$T/skill/SKILL.md' && grep -qF 'alt-review-1' '$T/skill/SKILL.md'"
 cat > "$T/acp" <<'FAKE'
@@ -265,7 +275,7 @@ GE=$T/gev; mkdir -p "$GE"; printf 'facts\n' > "$GE/facts.md"; GK=$(shasum -a 256
 ( cd "$GR" && EVID="$GE" bash "$T/skill/scripts/build-packet.sh" plan medium )
 printf '{"gate":"plan","tier":"medium","acceptance_criteria":["a"],"design":"d","files":["f.txt"],"tests":["t"],"risks":[],"rollback":"r"}\n' > "$GE/rec.json"
 gaterc() { ( cd "$GR" && EVID="$GE" REC="$GE/rec.json" INST="$1" MODEL="$2" OPTION="$3" EFF="$4" T3_ACP_MCP_NODE="$T/acp" T3_ACP_MCP_ENTRYPOINT="" bash "$T/skill/scripts/gate.sh" plan medium --record "$GE/rec.json" --child-thread "$5" --parent-thread parent-1 ) > "$T/gout" 2>&1; }
-gaterc alt-plan-a alt-plan-1 "$(rt2 gate-tsv plan | cut -f4)" "$(rt2 effort plan medium)" alt-c1; gr1=$?
+gaterc alt-plan-a alt-plan-1 "$(rt2 gate-tsv plan | sed -n 1p | cut -f4)" "$(rt2 effort plan medium)" alt-c1; gr1=$?
 gaterc "$ONAC" "$ONM" "$ONO" "$(rt effort plan medium)" old-c1; gr2=$?
 chk "gate.sh accepts the synced alt route and rejects the old one" bash -c "[ $gr1 = 0 ] && [ $gr2 = 2 ] && test -s '$GE/plan-$GK.json'"
 RB=$(git -C "$GR" merge-base origin/main "$GH"); printf 'review notes\n' > "$GR/REVIEW.md"; git -C "$GR" add REVIEW.md; git -C "$GR" -c user.name=t -c user.email=t@e commit -qm review; GH=$(git -C "$GR" rev-parse HEAD)
@@ -290,7 +300,7 @@ chk "gate.sh fails closed on invalid routing.json" bash -c "[ $rr3 = 2 ] && [ ! 
 IR=$T/irepo; git init -q "$IR"; mkdir -p "$IR/src"; printf 'a\n' > "$IR/src/a.txt"; git -C "$IR" add -A; git -C "$IR" -c user.name=t -c user.email=t@e commit -qm base
 IW=$T/iwt; git -C "$IR" worktree add -q --detach "$IW"; IE=$T/iev; mkdir -p "$IE"
 alt_route=$(rt2 impl-tsv | cut -f1); alt_model=$(rt2 impl-tsv | cut -f3); alt_pin=$(rt2 impl-tsv | cut -f6)
-alt_plan_route=$(rt2 gate-tsv plan | cut -f2); alt_plan_model=$(rt2 gate-tsv plan | cut -f3); alt_plan_acct=alt-plan-a
+alt_plan_route=$(rt2 gate-tsv plan | sed -n 1p | cut -f2); alt_plan_model=$(rt2 gate-tsv plan | sed -n 1p | cut -f3); alt_plan_acct=alt-plan-a
 plan_row() { local route=$1 model=$2 account=$3 effort=$4 provider=$5 fs
   jq -n '{structured_output:{gate:"plan",tier:"medium",acceptance_criteria:["a"],design:"d",files:["src/a.txt"],tests:["t"],risks:[],rollback:"r"}}' > "$IE/plan-alt.json"
   fs=$(shasum -a 256 "$IE/plan-alt.json" | awk '{print $1}')
@@ -328,7 +338,7 @@ pev() { local d=$1 pr=$2 pm=$3 pa=$4 pe=$5 rr=$6 rm=$7 ra=$8 re=$9 fs key psha r
     {gate:"review",status:"ok",verdict:"pass",route:$rr,model:$rm,effort:$re,account:$ra,provenance_mode:"t3-verified",engine:"t3-delegate",file:("review-" + $key + ".json"),file_sha256:$rsha,key:$key,head_sha:$key,session_id:"c2",parent_thread_id:"p",ts:"2026-11-10T00:00:00Z",tier:"medium"}' > "$d/gates.log"
 }
 prun() { ( cd "$T" && EVID="$1" bash "$T/skill/scripts/premerge-and-merge.sh" --diff "$T/pdiff" ) > "$T/pout" 2>&1; PRC=$?; }
-pev "$T/pev-alt" "$(rt2 gate-tsv plan | cut -f2)" "$(rt2 gate-tsv plan | cut -f3)" "${alt_plan_acct}" "$(rt2 effort plan medium)" "$(rt2 gate-tsv review | cut -f2)" "$(rt2 gate-tsv review | cut -f3)" alt-review-a "$(rt2 effort review medium)"
+pev "$T/pev-alt" "$(rt2 gate-tsv plan | sed -n 1p | cut -f2)" "$(rt2 gate-tsv plan | sed -n 1p | cut -f3)" "${alt_plan_acct}" "$(rt2 effort plan medium)" "$(rt2 gate-tsv review | sed -n 1p | cut -f2)" "$(rt2 gate-tsv review | sed -n 1p | cut -f3)" alt-review-a "$(rt2 effort review medium)"
 prun "$T/pev-alt"; pr1=$PRC
 pev "$T/pev-old" "$ONR" "$ONM" "$ONAC" "$(rt effort plan medium)" "$OPR" "$OPM" "$OPAC" "$(rt effort review medium)"
 prun "$T/pev-old"; pr2=$PRC
