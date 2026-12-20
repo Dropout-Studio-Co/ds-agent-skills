@@ -845,7 +845,7 @@ fn gate_specs<'a>(cfg: &'a Value, gate: &str, ui: bool) -> Result<Vec<&'a Value>
             .as_array()
             .map(|items| items.iter().collect())
             .unwrap_or_default()
-    } else if entry.is_object() {
+    } else if !ui && entry.is_object() {
         vec![entry]
     } else {
         return Err(format!("unknown gate {gate}"));
@@ -1254,10 +1254,20 @@ pub fn render_block(cfg: &Value) -> Result<String, String> {
         String::new()
     };
     let start_fallback = if conductor_routes.len() > 1 {
-        let fallback = conductor_routes.last().expect("fallback");
+        let fallbacks: Vec<String> = conductor_routes
+            .iter()
+            .skip(1)
+            .map(|fallback| {
+                format!(
+                    "`{}` `{}` `{}`",
+                    fallback.driver_kind, fallback.model, fallback.effort
+                )
+            })
+            .collect();
         format!(
-            "; last-resort `{}` `{}` `{}` only after all live `{}` accounts are exhausted",
-            fallback.driver_kind, fallback.model, fallback.effort, conductor.driver_kind
+            "; last-resort {} only after all live `{}` accounts are exhausted",
+            fallbacks.join(" / "),
+            conductor.driver_kind
         )
     } else {
         String::new()
@@ -1704,7 +1714,6 @@ mod tests {
     #[test]
     fn load_accepts_single_object_and_ordered_array_gates() {
         let cfg = production();
-        let neon = &cfg["routes"]["neon"];
         let opencode = &cfg["routes"]["neon_opencode"];
         assert_eq!(opencode["label"], json!("Gemini 4 Neon (OpenCode)"));
         assert_eq!(opencode["provider"], json!("google-ai-plan"));
@@ -1731,7 +1740,6 @@ mod tests {
                 specs[0].get("trigger_effort"),
                 specs[1].get("trigger_effort")
             );
-            assert_eq!(specs[0]["route"], json!("neon"));
         }
         for gate in UI_GATES {
             let specs = cfg["ui_gates"][gate].as_array().expect("ui gate array");
@@ -1744,7 +1752,17 @@ mod tests {
                 specs[1].get("trigger_effort")
             );
         }
-        assert_eq!(cfg["routes"]["neon"], *neon);
+        assert_eq!(
+            cfg["routes"]["neon"],
+            json!({
+                "label": "Gemini 4 Neon",
+                "provider": "google-antigravity",
+                "model": "gemini-4-neon",
+                "option_key": "thought_level",
+                "driver_kind": "antigravity",
+                "executed_model_suffix": "-{effort}"
+            })
+        );
 
         // Backward compatibility: every `gates.<gate>` may still be a single
         // gate-spec object.
@@ -1992,6 +2010,43 @@ mod tests {
     }
 
     #[test]
+    fn gate_specs_rejects_single_object_ui_gates() {
+        let mut cfg = production();
+        cfg["ui_gates"]["plan"] = cfg["ui_gates"]["plan"][0].clone();
+        assert!(gate_specs(&cfg, "plan", true).is_err());
+        assert!(gate_contracts(&cfg, "plan", true).is_err());
+
+        let mut single = production();
+        single["gates"]["plan"] = single["gates"]["plan"][0].clone();
+        assert!(gate_specs(&single, "plan", false).is_ok());
+        assert!(gate_contracts(&single, "plan", false).is_ok());
+    }
+
+    #[test]
+    fn render_block_lists_every_conductor_fallback_in_start_check() {
+        let mut cfg = production();
+        cfg["routes"]["alt_code"] = json!({
+            "label": "Alt OpenCode Fallback",
+            "provider": "alt-fallback",
+            "model": "alt-open-code-1",
+            "option_key": "variant",
+            "driver_kind": "opencode"
+        });
+        cfg["conductor"]["fallbacks"] = json!(["neon_opencode", "alt_code"]);
+        let block = render_block(&cfg).expect("block");
+        let start = block
+            .lines()
+            .find(|line| line.contains("Start check (MUST):"))
+            .expect("start check line");
+        assert!(
+            start.contains(
+                "`opencode` `google-ai-plan/gemini-4-neon` `medium` / `opencode` `alt-open-code-1` `medium`"
+            ),
+            "{start}"
+        );
+    }
+
+    #[test]
     fn describe_and_render_skill_stay_within_budgets() {
         let text = fs::read_to_string(skill().join("SKILL.md")).expect("SKILL.md");
         let cfg = production();
@@ -2020,7 +2075,9 @@ mod tests {
         assert!(block.contains("2-tier chain"));
         assert!(!block.contains("Non-UI gates keep the single route"));
         assert!(block.contains("fallback"));
-        assert!(!block.contains("one model each, no substitution:") || block.starts_with(START));
+        assert!(block.starts_with(&format!(
+            "{START}\nFour roles, one model each, no substitution:"
+        )));
 
         // An alternate routing config with other labels and mixed gate shapes
         // still renders inside both budgets.

@@ -1239,6 +1239,26 @@ fn load_gate_state(evid: &Path, gate: &str) -> GateState {
     }
 }
 
+/// Why `child_thread` may not be replayed as a fresh child, if it already
+/// appears on an `ok` row or on a `usage_limit` row.
+fn replayed_child_thread(rows: &[Value], child_thread: &str) -> Option<&'static str> {
+    let mut usage_limit = false;
+    for row in rows {
+        if row.get("session_id").and_then(Value::as_str) != Some(child_thread) {
+            continue;
+        }
+        let status = row.get("status").and_then(Value::as_str);
+        let reason = row.get("reason").and_then(Value::as_str);
+        if status == Some("ok") {
+            return Some("ok");
+        }
+        if status == Some("invalid") && reason == Some("usage_limit") {
+            usage_limit = true;
+        }
+    }
+    usage_limit.then_some("usage_limit")
+}
+
 /// Every `(model, account)` pair already logged `usage_limit` for `(gate, key)`
 /// after the last `ok` row of that gate.
 fn usage_limit_tried(
@@ -1811,12 +1831,16 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
     if log.args.child_thread == log.args.parent_thread {
         stop!(2, "reason" => "child thread id equals the parent thread id");
     }
-    let reused = rows.iter().any(|row| {
-        row.get("session_id").and_then(Value::as_str) == Some(log.args.child_thread.as_str())
-            && row.get("status").and_then(Value::as_str) == Some("ok")
-    });
-    if reused {
-        stop!(2, "reason" => "child thread id was already recorded on an ok gate row");
+    match replayed_child_thread(rows, &log.args.child_thread) {
+        Some("ok") => stop!(
+            2,
+            "reason" => "child thread id was already recorded on an ok gate row"
+        ),
+        Some(_) => stop!(
+            2,
+            "reason" => "child thread id was already recorded on a usage_limit gate row"
+        ),
+        None => {}
     }
     if (gate == "review" || gate == "security") && !state.epochs.is_empty() {
         let last_epoch = state.epochs.last().copied().unwrap_or(0);
@@ -1972,7 +1996,7 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
         fields
     };
 
-    // A UI chain whose active routes verify different efforts re-checks the
+    // A gate chain whose active routes verify different efforts re-checks the
     // header against the exact effort of the route T3 resolved.
     if expected.len() > 1
         && let Err(problem) = check_packet_effort(
@@ -2236,10 +2260,18 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
     // Last-resort order: a fallback tier is accepted only after every live
     // instance of every earlier tier logged `usage_limit` for this gate key
     // since the last ok row (or an earlier tier has zero live instances).
-    let hit_idx = contracts
+    let Some(hit_idx) = contracts
         .iter()
         .position(|contract| contract.route == route)
-        .unwrap_or(0);
+    else {
+        stop!(
+            2,
+            with_obs(vec![(
+                "reason",
+                format!("route {route} is not in gate {gate} contracts")
+            )])
+        );
+    };
     if hit_idx > 0 {
         let tried = usage_limit_tried(rows, state.last_ok, &gate, &log.args.key);
         let untried = untried_earlier_tiers(&contracts, hit_idx, live_for, &tried);
@@ -3324,6 +3356,45 @@ mod tests {
             "model": model,
             "account": account
         })
+    }
+
+    #[test]
+    fn replayed_child_thread_rejects_ok_and_usage_limit_rows_only() {
+        let row = |session: &str, gate: &str, key: &str, status: &str, reason: &str| {
+            json!({
+                "session_id": session,
+                "gate": gate,
+                "key": key,
+                "status": status,
+                "reason": reason
+            })
+        };
+        let rows = vec![
+            row("used-ok", "plan", "k", "ok", ""),
+            row(
+                "used-limit",
+                "review",
+                "other-key",
+                "invalid",
+                "usage_limit",
+            ),
+            row(
+                "retry-invalid",
+                "plan",
+                "k",
+                "invalid",
+                "invalid output: bad",
+            ),
+            row("refused", "plan", "k", "blocked", "safety refusal"),
+        ];
+        assert_eq!(replayed_child_thread(&rows, "used-ok"), Some("ok"));
+        assert_eq!(
+            replayed_child_thread(&rows, "used-limit"),
+            Some("usage_limit")
+        );
+        assert_eq!(replayed_child_thread(&rows, "retry-invalid"), None);
+        assert_eq!(replayed_child_thread(&rows, "refused"), None);
+        assert_eq!(replayed_child_thread(&rows, "fresh"), None);
     }
 
     #[test]

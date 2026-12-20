@@ -89,10 +89,10 @@ fresh; rec_plan low; setc "$P1MODEL" "${P1_ALL[0]}" "$P1OPT" "$(rt ui-effort pla
 factev u-fo; rec_plan medium; export ERR='{"error":"usage_limit"}'
 setc "$P1MODEL" "${P1_ALL[0]}" "$P1OPT" "$(rt ui-effort plan medium '' "$P1ROUTE")"; run plan medium --ui --record "$E/rec.json" --child-thread f1 --parent-thread p1; f1=$RC; cp "$T/out" "$T/f1"
 setc "$P1MODEL" "${P1_ALL[1]}" "$P1OPT" "$(rt ui-effort plan medium '' "$P1ROUTE")"; run plan medium --ui --record "$E/rec.json" --child-thread f2 --parent-thread p1; f2=$RC
-chk "single-tier failover Neon instance -> blocked" bash -c "[ $f1 = 2 ] && [ $f2 = 3 ] && grep -q '${P1_ALL[1]}' '$T/f1' && tail -1 '$E/gates.log' | grep -q '\"status\": \"blocked\"' && tail -1 '$E/gates.log' | grep -q 'quota exhausted on every live instance'"
+chk "primary-tier failover Neon instance -> blocked" bash -c "[ $f1 = 2 ] && [ $f2 = 3 ] && grep -q '${P1_ALL[1]}' '$T/f1' && tail -1 '$E/gates.log' | grep -q '\"status\": \"blocked\"' && tail -1 '$E/gates.log' | grep -q 'quota exhausted on every live instance'"
 factev u-zero; rec_plan medium; export ERR='{"error":"usage_limit"}'; export FAKE_CAPS=$(caps "other-model|other-driver|other-a")
 setc "$P1MODEL" "${P1_ALL[0]}" "$P1OPT" "$(rt ui-effort plan medium '' "$P1ROUTE")"; run plan medium --ui --record "$E/rec.json" --child-thread z0 --parent-thread p1
-chk "zero live instances for the single UI tier block exit 3" bash -c "[ $RC = 3 ] && tail -1 '$E/gates.log' | grep -q '\"status\": \"blocked\"' && ! grep -q 'other-a' '$T/out'"
+chk "zero live instances for the primary UI tier block exit 3" bash -c "[ $RC = 3 ] && tail -1 '$E/gates.log' | grep -q '\"status\": \"blocked\"' && ! grep -q 'other-a' '$T/out'"
 factev u-2pre; rec_plan medium; export FAKE_CAPS=$(caps "$P1MODEL|$P1DK|${P1_ALL[0]}" "$P1MODEL|$P1DK|${P1_ALL[1]}" "$P2MODEL|$P2DK|oc-a"); setc "$P2MODEL" oc-a "$P2OPT" "$(rt ui-effort plan medium '' "$P2ROUTE")"; run plan medium --ui --record "$E/rec.json" --child-thread p2pre --parent-thread p1
 chk "premature neon_opencode UI fallback rejected last-resort only exit 2" bash -c "[ $RC = 2 ] && tail -1 '$E/gates.log' | grep -q 'last-resort only' && ! ls '$E'/plan-*.json 2>/dev/null"
 factev u-2fo; rec_plan medium; export FAKE_CAPS=$(caps "$P1MODEL|$P1DK|${P1_ALL[0]}" "$P1MODEL|$P1DK|${P1_ALL[1]}" "$P2MODEL|$P2DK|oc-a"); export ERR='{"error":"usage_limit"}'
@@ -185,7 +185,7 @@ pm_ev() { local ev=$T/$1 tier=$2 cfg=$3 pr=$4 pu=$5 pe=$6 ptier=$7 rr=$8 ru=$9 r
 }
 pmrun() { ( cd "$T" && EVID="$T/$1" bash "$2" --diff "$T/pdiff" >"$T/pout" 2>&1 ); PRC=$?; }
 pmc() { local n=$1 w=$2 s=$3; shift 3; pm_ev "$n" "$@"; pmrun "$n" "$s"; if [ "$w" = 0 ]; then chk "$n" test "$PRC" = 0; else chk "$n" test "$PRC" = 1; fi; }
-PM=$ROOT/scripts/premerge-and-merge.sh; APM=$ALT/scripts/premerge-and-merge.sh; OP_EFF=$(rt ui-effort plan medium '' "$P1ROUTE"); PH=$(rt ui-effort plan high '' "$P1ROUTE"); RV_M=$(rt ui-effort review medium '' "$R1ROUTE"); RV_H=$(rt ui-effort review low '' "$R1ROUTE"); DESC="the single UI route"
+PM=$ROOT/scripts/premerge-and-merge.sh; APM=$ALT/scripts/premerge-and-merge.sh; OP_EFF=$(rt ui-effort plan medium '' "$P1ROUTE"); PH=$(rt ui-effort plan high '' "$P1ROUTE"); RV_M=$(rt ui-effort review medium '' "$R1ROUTE"); RV_H=$(rt ui-effort review low '' "$R1ROUTE"); DESC="the primary UI tier"
 pmc "premerge accepts ui=true Neon plan/review" 0 "$PM" medium "$ROOT/routing.json" "$P1ROUTE" true "$OP_EFF" medium "$R1ROUTE" true "$RV_M" -
 pmc "premerge accepts active alt_mid" 0 "$APM" medium "$ALT/routing.json" "$A2R" true "$AE2" medium "$A2R" true "$AE2" -
 pmc "premerge rejects ui=true Neon medium plan low" 1 "$PM" medium "$ROOT/routing.json" "$P1ROUTE" true low medium "$R1ROUTE" true "$RV_M" -
