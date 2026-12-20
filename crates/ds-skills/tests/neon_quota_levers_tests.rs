@@ -1,9 +1,3 @@
-//! End-to-end checks for the contract-7 quota levers: Round 3+ reactive
-//! rounds, the Low-tier `brief-low.json` starting plan (including raised-from-Low),
-//! the Conductor-verified `polish-nits` carry, the contract bump and docs.
-//! Every case drives the real `ds-skills` binary against temporary git repos.
-
-use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,8 +7,121 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+const TP: &str = "2026-11-02T00:00:00Z";
+const TI: &str = "2026-11-02T12:00:00Z";
+const TR: &str = "2026-11-04T00:00:00Z";
+const TS: &str = "2026-11-04T01:00:00Z";
+const TL: &str = "2026-11-08T00:00:00Z";
+const D3: &str = "2026-11-03T00:00:00Z";
+const D5: &str = "2026-11-05T00:00:00Z";
+const D6: &str = "2026-11-06T00:00:00Z";
+const D7: &str = "2026-11-07T00:00:00Z";
+const D10: &str = "2026-11-10T00:00:00Z";
+const R0: &str = "2026-10-30T00:00:00Z";
+const R1: &str = "2026-11-01T00:00:00Z";
+const S: &str = "src/a.txt";
+const M: &str = "medium";
+const L: &str = "low";
+const H: &str = "high";
+const G: &str = "gates.log";
+
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 static SESSION: AtomicU64 = AtomicU64::new(0);
+
+macro_rules! has {
+    ($s:expr,$n:expr) => {
+        assert!($s.contains($n), "{}: missing {:?}", $s, $n)
+    };
+}
+macro_rules! nhas {
+    ($s:expr,$n:expr) => {
+        assert!(!$s.contains($n), "{}: unexpected {:?}", $s, $n)
+    };
+}
+macro_rules! gr {
+    ($a:expr,$b:expr,$c:expr,$d:expr,$e:expr,$f:expr,$g:expr,$h:expr,$i:expr,$j:expr) => {
+        grow($a, $b, $c, $d, $e, ($f, $g, $h, $i, $j))
+    };
+}
+fn gp(e: Env, v: &Path, t: &str, f: &str, s: &str) -> Value {
+    let j = json!([]);
+    gr!(Some(e.repo), v, "plan", t, f, "ok", "pass", &j, s, Some(f))
+}
+fn grv(e: Env, v: &Path, t: &str, k: &str, f: &Value, s: &str) -> Value {
+    gr!(Some(e.repo), v, "review", t, k, "ok", "pass", f, s, None)
+}
+fn grf(e: Env, v: &Path, t: &str, k: &str, s: &str) -> Value {
+    let j = json!([]);
+    gr!(Some(e.repo), v, "review", t, k, "ok", "fail", &j, s, None)
+}
+fn gsc(e: Env, v: &Path, k: &str, f: &Value, s: &str) -> Value {
+    gr!(Some(e.repo), v, "security", H, k, "ok", "pass", f, s, None)
+}
+macro_rules! std {
+    ($e:expr,$v:expr,$t:expr,$g:expr,$f:expr) => {{
+        let f = $e.facts($v);
+        let s = psha(&gp($e, $v, $t, &f, TP));
+        ir($v, "main", "done", &s, TI, &[S]);
+        grv($e, $v, $t, $g, $f, TR);
+        if $t == H {
+            gsc($e, $v, $g, &json!([]), TS);
+        }
+        s
+    }};
+}
+macro_rules! po {
+    ($e:expr,$n:expr,$t:expr,$g:expr,$h:expr,$f:expr,$fs:expr) => {{
+        let v = $e.evid($n);
+        let s = std!($e, &v, $t, $g, $f);
+        ir(&v, "polish-nits", "done", &s, TL, $fs);
+        wpf(&v, $h, $g);
+        v
+    }};
+}
+macro_rules! ps {
+    ($e:expr,$v:expr,$k:expr,$t:expr) => {{
+        let (c, o) = $e.pre($v, $k, $t);
+        assert!(passes(c, &o), "{o}");
+        o
+    }};
+}
+macro_rules! rj {
+    ($e:expr,$v:expr,$k:expr,$t:expr) => {{
+        let (c, o) = $e.pre($v, $k, $t);
+        assert!(!passes(c, &o), "{o}");
+        o
+    }};
+}
+macro_rules! xr {
+    ($e:expr,$v:expr,$k:expr,$t:expr,$nd:expr) => {{
+        let (c, o) = $e.pre($v, $k, $t);
+        assert!(!passes(c, &o), "{o}");
+        assert!(o.contains("polish-nits carry refused"), "{o}");
+        assert!(o.contains($nd), "{o}");
+        o
+    }};
+}
+macro_rules! px {
+    ($e:expr,$n:expr,$t:expr,$g:expr,$h:expr,$f:expr,$fs:expr,$nd:expr) => {{
+        let v = po!($e, $n, $t, $g, $h, $f, $fs);
+        xr!($e, &v, $h, $t, $nd);
+    }};
+}
+macro_rules! gd {
+    ($t:expr,$n:expr,$gf:expr,$hf:expr) => {
+        gated($t, $n, $gf, $hf)
+    };
+}
+macro_rules! aj {
+    ($p:expr,$v:expr) => {
+        aj($p, $v)
+    };
+}
+macro_rules! fc {
+    ($r:expr,$f:expr,$d:expr,$m:expr) => {
+        $r.fc($f, $d, $m)
+    };
+}
 
 struct Temp {
     path: PathBuf,
@@ -28,10 +135,9 @@ impl Temp {
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
+        fs::create_dir_all(&path).unwrap();
         Self { path }
     }
-
     fn join(&self, name: &str) -> PathBuf {
         self.path.join(name)
     }
@@ -43,17 +149,11 @@ impl Drop for Temp {
     }
 }
 
-fn late_plan_sha(evid: &Path) -> String {
-    let log = fs::read_to_string(evid.join("gates.log")).expect("gates log");
-    let value: Value = serde_json::from_str(log.lines().next().expect("row")).expect("json");
-    value["file_sha256"].as_str().unwrap().to_string()
-}
-
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
-        .expect("repository root")
+        .unwrap()
 }
 
 fn skill_dir() -> PathBuf {
@@ -113,7 +213,7 @@ fn git_raw(repo: &Path, args: &[&str], date: Option<&str>) -> std::process::Outp
             .env("GIT_AUTHOR_DATE", date)
             .env("GIT_COMMITTER_DATE", date);
     }
-    command.output().expect("run git")
+    command.output().unwrap()
 }
 
 fn git(repo: &Path, args: &[&str]) -> String {
@@ -131,9 +231,9 @@ fn commit(repo: &Path, files: &[(&str, &str)], date: &str, message: &str) -> Str
     for (path, content) in files {
         let target = repo.join(path);
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).expect("parent dirs");
+            fs::create_dir_all(parent).unwrap();
         }
-        fs::write(&target, content).expect("write file");
+        fs::write(&target, content).unwrap();
     }
     git(repo, &["add", "-A"]);
     let output = git_raw(
@@ -168,21 +268,12 @@ impl Repo {
     fn new(temp: &Temp, name: &str) -> Self {
         let origin = temp.join(&format!("{name}-origin.git"));
         let repo = temp.join(name);
-        let status = Command::new("git")
-            .args(["init", "-q", "--bare"])
-            .arg(&origin)
-            .status()
-            .expect("git init bare");
-        assert!(status.success());
-        fs::create_dir_all(&repo).expect("repo dir");
-        assert!(
-            Command::new("git")
-                .args(["init", "-q", "-b", "main"])
-                .arg(&repo)
-                .status()
-                .expect("git init")
-                .success()
+        git(
+            &temp.path,
+            &["init", "-q", "--bare", origin.to_str().unwrap()],
         );
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
         git(
             &repo,
             &["remote", "add", "origin", origin.to_str().unwrap()],
@@ -197,15 +288,12 @@ impl Repo {
         git(&repo, &["remote", "set-head", "origin", "main"]);
         Self { repo }
     }
-
-    fn feature_commit(&self, files: &[(&str, &str)], date: &str, message: &str) -> String {
+    fn fc(&self, files: &[(&str, &str)], date: &str, message: &str) -> String {
         commit(&self.repo, files, date, message)
     }
-
     fn merge_base(&self, key: &str) -> String {
         git(&self.repo, &["merge-base", "origin/main", key])
     }
-
     fn diff_sha(&self, base_sha: &str, key: &str) -> String {
         let output = git_raw(
             &self.repo,
@@ -215,7 +303,6 @@ impl Repo {
         assert!(output.status.success());
         sha_bytes(&output.stdout)
     }
-
     fn bound_fields(&self, key: &str) -> (String, String, String) {
         let base_sha = self.merge_base(key);
         let diff_sha = self.diff_sha(&base_sha, key);
@@ -223,333 +310,163 @@ impl Repo {
     }
 }
 
-struct GateRoute {
-    route: String,
-    model: String,
-    driver_kind: String,
-    efforts: BTreeMap<String, String>,
+fn rinfo(gate: &str, tier: &str) -> (String, String, String, String) {
+    let text = fs::read_to_string(skill_dir().join("routing.json")).unwrap();
+    let cfg: Value = serde_json::from_str(&text).unwrap();
+    let spec = match &cfg["gates"][gate] {
+        Value::Array(items) => items[0].clone(),
+        other => other.clone(),
+    };
+    let route = spec["route"].as_str().unwrap().to_string();
+    let entry = &cfg["routes"][&route];
+    let model = entry["model"]
+        .as_str()
+        .or(entry["model_id"].as_str())
+        .unwrap()
+        .to_string();
+    let driver = entry["driver_kind"].as_str().unwrap().to_string();
+    let effort = spec["efforts"][tier]
+        .as_str()
+        .or(spec["efforts"][M].as_str())
+        .unwrap()
+        .to_string();
+    (route, model, driver, effort)
 }
 
-struct Routes {
-    plan: GateRoute,
-    review: GateRoute,
-    security: GateRoute,
-}
-
-impl Routes {
-    fn load() -> Self {
-        let cfg: Value = serde_json::from_str(
-            &fs::read_to_string(skill_dir().join("routing.json")).expect("routing.json"),
-        )
-        .expect("routing json");
-        let route_for = |gate: &str| -> GateRoute {
-            let spec = match &cfg["gates"][gate] {
-                Value::Array(items) => items[0].clone(),
-                other => other.clone(),
-            };
-            let route = spec["route"].as_str().expect("route").to_string();
-            let entry = &cfg["routes"][&route];
-            let model = entry["model"]
-                .as_str()
-                .or_else(|| entry["model_id"].as_str())
-                .expect("model")
-                .to_string();
-            let driver_kind = entry["driver_kind"].as_str().expect("driver").to_string();
-            let efforts = spec["efforts"]
-                .as_object()
-                .expect("efforts")
-                .iter()
-                .map(|(tier, effort)| (tier.clone(), effort.as_str().expect("effort").to_string()))
-                .collect();
-            GateRoute {
-                route,
-                model,
-                driver_kind,
-                efforts,
-            }
-        };
-        Self {
-            plan: route_for("plan"),
-            review: route_for("review"),
-            security: route_for("security"),
-        }
-    }
-
-    fn route(&self, gate: &str) -> &GateRoute {
-        match gate {
-            "plan" => &self.plan,
-            "review" => &self.review,
-            "security" => &self.security,
-            other => panic!("unexpected gate {other}"),
-        }
-    }
-}
-
-fn append_json(path: &Path, value: &Value) {
+fn aj(path: &Path, value: &Value) {
     use std::io::Write;
     let mut file = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
-        .expect("open log");
-    writeln!(file, "{}", serde_json::to_string(value).expect("json")).expect("write log");
+        .unwrap();
+    writeln!(file, "{}", serde_json::to_string(value).unwrap()).unwrap();
 }
 
 fn next_session() -> String {
     format!("child-{}", SESSION.fetch_add(1, Ordering::Relaxed) + 1)
 }
 
-fn write_json(path: &Path, value: &Value) -> String {
-    fs::write(
-        path,
-        format!("{}\n", serde_json::to_string(value).expect("json")),
-    )
-    .expect("write json");
+fn wj(path: &Path, value: &Value) -> String {
+    fs::write(path, format!("{}\n", serde_json::to_string(value).unwrap())).unwrap();
     sha_file(path)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn gate_row(
-    repo: Option<&Repo>,
-    evid: &Path,
-    routes: &Routes,
-    gate: &str,
-    tier: &str,
-    key: &str,
-    status: &str,
-    verdict: &str,
-    findings: &Value,
-    ts: &str,
-    facts_sha: Option<&str>,
-) -> Value {
-    let route = routes.route(gate);
-    let effort = route
-        .efforts
-        .get(tier)
-        .or_else(|| route.efforts.get("medium"))
-        .unwrap_or_else(|| panic!("no effort for {gate} {tier}"));
-    let file_name = format!("{gate}-{key}.json");
-    let document = if gate == "plan" {
-        json!({
-            "structured_output": {
-                "gate": "plan",
-                "tier": tier,
-                "acceptance_criteria": ["a"],
-                "design": "d",
-                "files": ["src/a.txt"],
-                "tests": ["t"],
-                "risks": [],
-                "rollback": "r"
-            }
-        })
+fn psha(value: &Value) -> String {
+    value["file_sha256"].as_str().unwrap().to_string()
+}
+
+type Rst<'a> = (&'a str, &'a str, &'a Value, &'a str, Option<&'a str>);
+fn gb(r: Option<&Repo>, v: &Path, g: &str, t: &str, k: &str, a: Rst) -> Value {
+    let (st, vd, f, ts, fa) = a;
+    let (route, model, driver, effort) = rinfo(g, t);
+    let file_name = format!("{g}-{k}.json");
+    let document = if g == "plan" {
+        json!({"structured_output": {"gate": "plan", "tier": t, "acceptance_criteria": ["a"], "design": "d", "files": [S], "tests": ["t"], "risks": [], "rollback": "r"}})
     } else {
-        json!({
-            "structured_output": {
-                "gate": gate,
-                "head_sha": key,
-                "verdict": verdict,
-                "summary": "ok",
-                "findings": findings
-            }
-        })
+        json!({"structured_output": {"gate": g, "head_sha": k, "verdict": vd, "summary": "ok", "findings": f}})
     };
-    let file_sha = write_json(&evid.join(&file_name), &document);
-    let (base_ref, base_sha, diff_sha) = match repo {
-        Some(repo) if gate != "plan" => repo.bound_fields(key),
+    let file_sha = wj(&v.join(&file_name), &document);
+    let (base_ref, base_sha, diff_sha) = match r {
+        Some(repo) if g != "plan" => repo.bound_fields(k),
         _ => (String::new(), String::new(), String::new()),
     };
-    let row = json!({
-        "ts": ts,
-        "engine": "t3-delegate",
-        "provenance_mode": "t3-verified",
-        "gate": gate,
-        "tier": tier,
-        "round": 1,
-        "key": key,
-        "base_ref": base_ref,
-        "base_sha": base_sha,
-        "diff_sha256": diff_sha,
-        "head_sha": key,
-        "facts_sha256": facts_sha.unwrap_or(""),
-        "route": route.route,
-        "model": route.model,
-        "effort": effort,
-        "session_id": next_session(),
-        "parent_thread_id": "parent-1",
-        "account": "acct-1",
-        "driver_kind": route.driver_kind,
-        "input_tokens": 0,
-        "output_tokens": 0,
-        "cost_usd": 0,
-        "verdict": verdict,
-        "status": status,
-        "reason": "",
-        "file": file_name,
-        "file_sha256": file_sha
-    });
-    append_json(&evid.join("gates.log"), &row);
+    json!({"ts": ts, "engine": "t3-delegate", "provenance_mode": "t3-verified", "gate": g, "tier": t, "round": 1, "key": k, "base_ref": base_ref, "base_sha": base_sha, "diff_sha256": diff_sha, "head_sha": k, "facts_sha256": fa.unwrap_or(""), "route": route, "model": model, "effort": effort, "session_id": next_session(), "parent_thread_id": "parent-1", "account": "acct-1", "driver_kind": driver, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0, "verdict": vd, "status": st, "reason": "", "file": file_name, "file_sha256": file_sha})
+}
+fn grow(r: Option<&Repo>, v: &Path, g: &str, t: &str, k: &str, a: Rst) -> Value {
+    let row = gb(r, v, g, t, k, a);
+    aj(&v.join(G), &row);
     row
 }
 
-fn impl_row(
-    evid: &Path,
-    step: &str,
-    status: &str,
-    plan_sha: &str,
-    ts: &str,
-    files: &[&str],
-) -> Value {
-    let row = json!({
-        "ts": ts,
-        "step": step,
-        "round": 1,
-        "plan_sha256": plan_sha,
-        "tier": "low",
-        "route": "deepseek",
-        "model": "deepseek-v4.1-flash",
-        "effort": "high",
-        "status": status,
-        "reason": "",
-        "session_id": next_session(),
-        "files": files,
-        "input_tokens": 0,
-        "output_tokens": 0,
-        "cost_usd": 0
-    });
-    append_json(&evid.join("impl.log"), &row);
+fn high_row(e: &Env, v: &Path, t: &str, k: &str, f: &Value, s: &str) -> Value {
+    let a = ("ok", "pass", f, s, None);
+    let mut row = gb(Some(e.repo), v, "review", t, k, a);
+    row["round"] = json!(3);
+    row["effort"] = json!("high");
+    row["effort_triggers"] = json!(["reactive-round"]);
+    aj!(&v.join(G), &row);
+    row
+}
+
+fn ir(evid: &Path, step: &str, status: &str, plan_sha: &str, ts: &str, files: &[&str]) -> Value {
+    let row = json!({"ts": ts, "step": step, "round": 1, "plan_sha256": plan_sha, "tier": L, "route": "deepseek", "model": "deepseek-v4.1-flash", "effort": "high", "status": status, "reason": "", "session_id": next_session(), "files": files, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0});
+    aj(&evid.join("impl.log"), &row);
     row
 }
 
 fn low_brief(evid: &Path, facts_sha: &str, ts: &str, files: &[&str]) -> String {
-    let brief = json!({
-        "structured_output": {
-            "gate": "plan",
-            "tier": "low",
-            "acceptance_criteria": ["a"],
-            "design": "d",
-            "files": files,
-            "tests": ["t"],
-            "risks": [],
-            "rollback": "r"
-        },
-        "facts_sha256": facts_sha,
-        "ts": ts
-    });
-    write_json(&evid.join("brief-low.json"), &brief)
-}
-
-fn premerge_evidence(
-    repo: &Path,
-    evid: &Path,
-    key: &str,
-    tier: &str,
-    base: &str,
-    mode: &str,
-) -> (i32, String) {
-    let skill = skill_dir();
-    let args = [
-        "premerge",
-        "--skill-dir",
-        skill.to_str().unwrap(),
-        "evidence",
-        evid.to_str().unwrap(),
-        key,
-        tier,
-        base,
-        mode,
-    ];
-    let (code, stdout, stderr) = run_command(binary(), &args, repo, &[]);
-    (code, format!("{stdout}{stderr}"))
+    let brief = json!({"structured_output": {"gate": "plan", "tier": L, "acceptance_criteria": ["a"], "design": "d", "files": files, "tests": ["t"], "risks": [], "rollback": "r"}, "facts_sha256": facts_sha, "ts": ts});
+    wj(&evid.join("brief-low.json"), &brief)
 }
 
 fn passes(code: i32, output: &str) -> bool {
     code == 0 && !output.contains("FAIL ")
 }
 
-fn setup_evid(temp: &Temp, name: &str) -> PathBuf {
-    let evid = temp.join(name);
-    fs::create_dir_all(&evid).expect("evid dir");
-    fs::write(evid.join("facts.md"), "facts\n").expect("facts");
-    evid
-}
-
-fn standard_plan_review(
-    repo: &Repo,
-    evid: &Path,
-    routes: &Routes,
-    tier: &str,
-    g: &str,
-    review_findings: &Value,
-) -> String {
-    let facts_sha = sha_file(&evid.join("facts.md"));
-    let plan = gate_row(
-        Some(repo),
-        evid,
-        routes,
-        "plan",
-        tier,
-        &facts_sha,
-        "ok",
-        "pass",
-        &json!([]),
-        "2026-11-02T00:00:00Z",
-        Some(&facts_sha),
-    );
-    let plan_sha = plan["file_sha256"].as_str().unwrap().to_string();
-    impl_row(
-        evid,
-        "main",
-        "done",
-        &plan_sha,
-        "2026-11-02T12:00:00Z",
-        &["src/a.txt"],
-    );
-    gate_row(
-        Some(repo),
-        evid,
-        routes,
-        "review",
-        tier,
-        g,
-        "ok",
-        "pass",
-        review_findings,
-        "2026-11-04T00:00:00Z",
-        None,
-    );
-    if tier == "high" {
-        gate_row(
-            Some(repo),
-            evid,
-            routes,
-            "security",
-            "high",
-            g,
-            "ok",
-            "pass",
-            &json!([]),
-            "2026-11-04T01:00:00Z",
-            None,
-        );
-    }
-    plan_sha
-}
-
-fn write_polish_file(evid: &Path, h: &str, g: &str) {
+fn wpf(evid: &Path, h: &str, g: &str) {
     fs::write(
         evid.join(format!("polish-nits-{h}.md")),
         format!("Base-Gate-Head: {g}\nHead: {h}\nChecks: cargo test\nNits-Verified: all fixed\n"),
     )
-    .expect("polish file");
+    .unwrap();
 }
 
-fn nit_finding(location: &str) -> Value {
-    json!([{
-        "severity": "nit",
-        "location": location,
-        "failure_scenario": "s",
-        "evidence": "e"
-    }])
+fn nf(location: &str) -> Value {
+    json!([{"severity": "nit", "location": location, "failure_scenario": "s", "evidence": "e"}])
+}
+
+fn gated(
+    temp: &Temp,
+    name: &str,
+    g_files: &[(&str, &str)],
+    h_files: &[(&str, &str)],
+) -> (Repo, String, String) {
+    let repo = Repo::new(temp, name);
+    let g = commit(&repo.repo, g_files, D3, "g");
+    let h = commit(&repo.repo, h_files, D7, "h");
+    (repo, g, h)
+}
+
+#[derive(Clone, Copy)]
+struct Env<'a> {
+    temp: &'a Temp,
+    repo: &'a Repo,
+}
+
+impl<'a> Env<'a> {
+    fn new(temp: &'a Temp, repo: &'a Repo) -> Self {
+        Self { temp, repo }
+    }
+    fn evid(&self, name: &str) -> PathBuf {
+        let evid = self.temp.join(name);
+        fs::create_dir_all(&evid).unwrap();
+        fs::write(evid.join("facts.md"), "facts\n").unwrap();
+        evid
+    }
+    fn facts(&self, evid: &Path) -> String {
+        sha_file(&evid.join("facts.md"))
+    }
+    fn pre(&self, evid: &Path, key: &str, tier: &str) -> (i32, String) {
+        let skill = skill_dir();
+        let (code, stdout, stderr) = run_command(
+            binary(),
+            &[
+                "premerge",
+                "--skill-dir",
+                skill.to_str().unwrap(),
+                "evidence",
+                evid.to_str().unwrap(),
+                key,
+                tier,
+                "main",
+                "repo",
+            ],
+            &self.repo.repo,
+            &[],
+        );
+        (code, format!("{stdout}{stderr}"))
+    }
 }
 
 #[test]
@@ -557,7 +474,7 @@ fn contract_is_seven_and_reference_documents_it() {
     let (code, stdout, _) = run_command(binary(), &["--contract"], &repo_root(), &[]);
     assert_eq!(code, 0);
     assert_eq!(stdout.trim(), "7");
-    let reference = fs::read_to_string(skill_dir().join("reference.md")).expect("reference");
+    let reference = fs::read_to_string(skill_dir().join("reference.md")).unwrap();
     for needle in [
         "over 15 files, 400 changed lines, or 1 package",
         "round 3+",
@@ -570,17 +487,16 @@ fn contract_is_seven_and_reference_documents_it() {
             "reference.md missing {needle:?}"
         );
     }
-    let script =
-        fs::read_to_string(skill_dir().join("scripts/ds-skills.sh")).expect("ds-skills.sh");
+    let script = fs::read_to_string(skill_dir().join("scripts/ds-skills.sh")).unwrap();
     assert!(script.contains("-lt 7"));
     assert!(script.contains("older than contract 7"));
     let temp = Temp::new("contract");
     let old = temp.join("old");
-    fs::write(&old, "#!/bin/sh\necho 6\n").expect("old");
+    fs::write(&old, "#!/bin/sh\necho 6\n").unwrap();
     let output = Command::new("chmod")
         .args(["+x", old.to_str().unwrap()])
         .status()
-        .expect("chmod");
+        .unwrap();
     assert!(output.success());
     let command = format!(
         ". {}/scripts/ds-skills.sh; ds_skills --contract",
@@ -598,7 +514,7 @@ fn contract_is_seven_and_reference_documents_it() {
 
 #[test]
 fn docs_document_context_discipline_and_repeat_nit_promotion() {
-    let skill = fs::read_to_string(skill_dir().join("SKILL.md")).expect("SKILL.md");
+    let skill = fs::read_to_string(skill_dir().join("SKILL.md")).unwrap();
     assert!(skill.len() <= 25600, "SKILL.md is {} bytes", skill.len());
     for needle in [
         "fresh thread",
@@ -616,26 +532,27 @@ fn docs_document_context_discipline_and_repeat_nit_promotion() {
 #[test]
 fn reactive_round_two_stays_medium_and_round_three_is_reactive() {
     let temp = Temp::new("reactive");
-    let evid = setup_evid(&temp, "evid");
-    let routes = Routes::load();
-    append_json(
-        &evid.join("gates.log"),
-        &json!({"gate": "plan", "status": "ok", "verdict": "pass"}),
+    let repo = Repo::new(&temp, "repo");
+    let e = Env::new(&temp, &repo);
+    let ev = e.evid("evid");
+    aj!(
+        &ev.join(G),
+        &json!({"gate": "plan", "status": "ok", "verdict": "pass"})
     );
-    append_json(
-        &evid.join("gates.log"),
-        &json!({"gate": "review", "status": "ok", "verdict": "fail"}),
+    aj!(
+        &ev.join(G),
+        &json!({"gate": "review", "status": "ok", "verdict": "fail"})
     );
     let skill = skill_dir();
-    let packet_effort = |evid: &Path, high: &str| -> String {
+    let pe = |ev: &Path, high: &str| -> String {
         let args = [
             "gate",
             "--skill-dir",
             skill.to_str().unwrap(),
             "packet-effort",
-            evid.to_str().unwrap(),
+            ev.to_str().unwrap(),
             "review",
-            "medium",
+            M,
             "false",
             high,
         ];
@@ -643,297 +560,114 @@ fn reactive_round_two_stays_medium_and_round_three_is_reactive() {
         assert_eq!(code, 0, "{stderr}");
         stdout.trim().to_string()
     };
-    assert_eq!(packet_effort(&evid, ""), "medium");
-    assert_eq!(packet_effort(&evid, "diff-large"), "high (diff-large)");
-    append_json(
-        &evid.join("gates.log"),
-        &json!({"gate": "review", "status": "ok", "verdict": "pass"}),
+    assert_eq!(pe(&ev, ""), M);
+    assert_eq!(pe(&ev, "diff-large"), "high (diff-large)");
+    aj!(
+        &ev.join(G),
+        &json!({"gate": "review", "status": "ok", "verdict": "pass"})
     );
-    assert_eq!(packet_effort(&evid, ""), "high (reactive-round)");
-
-    // Premerge parity: a medium round 2 after one fail passes; round 3 at
-    // medium is refused and high passes.
-    let repo = Repo::new(&temp, "repo");
-    let head = repo.feature_commit(
-        &[("src/a.txt", "change\n")],
-        "2026-11-04T00:00:00Z",
-        "feature",
-    );
+    assert_eq!(pe(&ev, ""), "high (reactive-round)");
+    let head = fc!(repo, &[(S, "change\n")], TR, "feature");
     let make = |name: &str| -> (PathBuf, String) {
-        let evid = setup_evid(&temp, name);
-        let facts_sha = sha_file(&evid.join("facts.md"));
-        let plan = gate_row(
-            Some(&repo),
-            &evid,
-            &routes,
-            "plan",
-            "medium",
-            &facts_sha,
-            "ok",
-            "pass",
-            &json!([]),
-            "2026-11-02T00:00:00Z",
-            Some(&facts_sha),
-        );
-        gate_row(
-            Some(&repo),
-            &evid,
-            &routes,
-            "review",
-            "medium",
-            &head,
-            "ok",
-            "fail",
-            &json!([]),
-            "2026-11-05T00:00:00Z",
-            None,
-        );
-        impl_row(
-            &evid,
-            "main",
-            "done",
-            plan["file_sha256"].as_str().unwrap(),
-            "2026-11-03T00:00:00Z",
-            &["src/a.txt"],
-        );
-        (evid, head.clone())
+        let v = e.evid(name);
+        let f = e.facts(&v);
+        let sha = psha(&gp(e, &v, M, &f, TP));
+        grf(e, &v, M, &head, D5);
+        ir(&v, "main", "done", &sha, D3, &[S]);
+        (v, head.clone())
     };
-    let (round2, head) = make("r2");
-    gate_row(
-        Some(&repo),
-        &round2,
-        &routes,
-        "review",
-        "medium",
-        &head,
-        "ok",
-        "pass",
-        &json!([]),
-        "2026-11-06T00:00:00Z",
-        None,
-    );
-    let (code, output) = premerge_evidence(&repo.repo, &round2, &head, "medium", "main", "repo");
-    assert!(passes(code, &output), "round 2 medium: {output}");
-
-    let (round3, head) = make("r3");
-    gate_row(
-        Some(&repo),
-        &round3,
-        &routes,
-        "review",
-        "medium",
-        &head,
-        "ok",
-        "pass",
-        &json!([]),
-        "2026-11-06T00:00:00Z",
-        None,
-    );
-    gate_row(
-        Some(&repo),
-        &round3,
-        &routes,
-        "review",
-        "medium",
-        &head,
-        "ok",
-        "pass",
-        &json!([]),
-        "2026-11-07T00:00:00Z",
-        None,
-    );
-    let (code, output) = premerge_evidence(&repo.repo, &round3, &head, "medium", "main", "repo");
-    assert!(!passes(code, &output), "round 3 medium: {output}");
-    assert!(output.contains("reactive effort"), "{output}");
-
-    let (round3_high, head) = make("r3h");
-    gate_row(
-        Some(&repo),
-        &round3_high,
-        &routes,
-        "review",
-        "medium",
-        &head,
-        "ok",
-        "pass",
-        &json!([]),
-        "2026-11-06T00:00:00Z",
-        None,
-    );
-    let route = routes.route("review");
-    let row = json!({
-        "ts": "2026-11-07T00:00:00Z", "engine": "t3-delegate", "provenance_mode": "t3-verified",
-        "gate": "review", "tier": "medium", "round": 3, "key": head,
-        "base_ref": "origin/main", "base_sha": repo.merge_base(&head),
-        "diff_sha256": repo.diff_sha(&repo.merge_base(&head), &head), "head_sha": head,
-        "facts_sha256": "", "route": route.route, "model": route.model,
-        "effort": "high", "session_id": next_session(), "parent_thread_id": "parent-1",
-        "account": "acct-1", "driver_kind": route.driver_kind,
-        "input_tokens": 0, "output_tokens": 0, "cost_usd": 0,
-        "verdict": "pass", "status": "ok", "reason": "",
-        "file": format!("review-{head}.json"),
-        "file_sha256": sha_file(&round3_high.join(format!("review-{head}.json"))),
-        "effort_triggers": ["reactive-round"]
-    });
-    append_json(&round3_high.join("gates.log"), &row);
-    let (code, output) =
-        premerge_evidence(&repo.repo, &round3_high, &head, "medium", "main", "repo");
-    assert!(passes(code, &output), "round 3 high: {output}");
+    let (r2, head) = make("r2");
+    grv(e, &r2, M, &head, &json!([]), D6);
+    ps!(e, &r2, &head, M);
+    let (r3, head) = make("r3");
+    grv(e, &r3, M, &head, &json!([]), D6);
+    grv(e, &r3, M, &head, &json!([]), D7);
+    let o = rj!(e, &r3, &head, M);
+    has!(o, "reactive effort");
+    let (r3h, head) = make("r3h");
+    grv(e, &r3h, M, &head, &json!([]), D6);
+    high_row(&e, &r3h, M, &head, &json!([]), D7);
+    ps!(e, &r3h, &head, M);
 }
 
 #[test]
 fn low_brief_plan_lookup_and_premerge_happy_path() {
     let temp = Temp::new("low-brief");
     let repo = Repo::new(&temp, "repo");
-    let head = repo.feature_commit(&[("src/a.txt", "low\n")], "2026-11-04T00:00:00Z", "feature");
-    let evid = setup_evid(&temp, "evid");
-    let facts_sha = sha_file(&evid.join("facts.md"));
-    let brief_sha = low_brief(&evid, &facts_sha, "2026-11-02T00:00:00Z", &["src/a.txt"]);
-    impl_row(
-        &evid,
-        "step-1",
-        "done",
-        &brief_sha,
-        "2026-11-03T00:00:00Z",
-        &["src/a.txt"],
-    );
-    let routes = Routes::load();
-    gate_row(
-        Some(&repo),
-        &evid,
-        &routes,
-        "review",
-        "low",
-        &head,
-        "ok",
-        "pass",
-        &json!([]),
-        "2026-11-05T00:00:00Z",
-        None,
-    );
-
-    let skill = skill_dir();
-    let plan_args = [
-        "implement",
-        "--skill-dir",
-        skill.to_str().unwrap(),
-        "plan",
-        evid.to_str().unwrap(),
-        "step-1",
-        "low",
-    ];
-    let (code, stdout, stderr) = run_command(binary(), &plan_args, &repo.repo, &[]);
+    let head = fc!(repo, &[(S, "low\n")], TR, "feature");
+    let e = Env::new(&temp, &repo);
+    let v = e.evid("evid");
+    let f = e.facts(&v);
+    let bs = low_brief(&v, &f, TP, &[S]);
+    ir(&v, "step-1", "done", &bs, D3, &[S]);
+    grv(e, &v, L, &head, &json!([]), D5);
+    let plan = |tier: &str| {
+        let s = skill_dir();
+        let args = [
+            "implement",
+            "--skill-dir",
+            s.to_str().unwrap(),
+            "plan",
+            v.to_str().unwrap(),
+            "step-1",
+            tier,
+        ];
+        run_command(binary(), &args, &repo.repo, &[])
+    };
+    let (code, stdout, stderr) = plan(L);
     assert_eq!(code, 0, "{stderr}");
     let columns: Vec<&str> = stdout.trim().split('\t').collect();
     assert_eq!(columns.len(), 4, "{stdout}");
-    assert_eq!(columns[1], brief_sha);
+    assert_eq!(columns[1], bs);
     assert_eq!(columns[2], "2");
     assert_eq!(columns[3], "1");
-    let (code, _, _) = run_command(
-        binary(),
-        &[
-            "implement",
-            "--skill-dir",
-            skill.to_str().unwrap(),
-            "plan",
-            evid.to_str().unwrap(),
-            "step-1",
-            "medium",
-        ],
-        &repo.repo,
-        &[],
-    );
+    let (code, _, _) = plan(M);
     assert_eq!(code, 1, "medium must never use brief-low.json");
-
-    let (code, output) = premerge_evidence(&repo.repo, &evid, &head, "low", "main", "repo");
-    assert!(passes(code, &output), "{output}");
-    assert!(
-        output.contains("PASS low-tier conductor brief ok (brief-low.json)"),
-        "{output}"
+    let out = ps!(e, &v, &head, L);
+    has!(out, "PASS low-tier conductor brief ok (brief-low.json)");
+    has!(out, "PASS facts.md matches brief-low.json facts_sha256");
+    nhas!(out, "not written by gate.sh");
+    let o = rj!(e, &v, &head, M);
+    has!(o, "FAIL no logged plan row");
+    let tampered = e.evid("tampered");
+    let tf = e.facts(&tampered);
+    low_brief(&tampered, &tf, TP, &[S]);
+    aj!(
+        &tampered.join(G),
+        &json!({"gate": "plan", "status": "ok", "verdict": "pass", "key": "k", "file": "plan-k.json", "file_sha256": "00"})
     );
-    assert!(
-        output.contains("PASS facts.md matches brief-low.json facts_sha256"),
-        "{output}"
-    );
-    assert!(!output.contains("not written by gate.sh"), "{output}");
-
-    let run = |evid: &Path| premerge_evidence(&repo.repo, evid, &head, "low", "main", "repo");
-    // Missing plan row on a non-low tier always fails closed.
-    let (code, output) = premerge_evidence(&repo.repo, &evid, &head, "medium", "main", "repo");
-    assert!(!passes(code, &output), "{output}");
-    assert!(output.contains("FAIL no logged plan row"), "{output}");
-
-    // A tampered ok plan row never falls back to brief-low.json.
-    let tampered = setup_evid(&temp, "tampered");
-    let t_facts = sha_file(&tampered.join("facts.md"));
-    low_brief(&tampered, &t_facts, "2026-11-02T00:00:00Z", &["src/a.txt"]);
-    append_json(
-        &tampered.join("gates.log"),
-        &json!({"gate": "plan", "status": "ok", "verdict": "pass", "key": "k", "file": "plan-k.json", "file_sha256": "00"}),
-    );
-    let (code, output) = run(&tampered);
-    assert!(!passes(code, &output), "{output}");
-    assert!(output.contains("plan provenance"), "{output}");
-
-    // Latest done row must match the brief sha256.
-    let mismatch = setup_evid(&temp, "mismatch");
-    let m_facts = sha_file(&mismatch.join("facts.md"));
-    low_brief(&mismatch, &m_facts, "2026-11-02T00:00:00Z", &["src/a.txt"]);
-    impl_row(
-        &mismatch,
-        "main",
-        "done",
-        &"b".repeat(64),
-        "2026-11-03T00:00:00Z",
-        &["src/a.txt"],
-    );
-    gate_row(
-        Some(&repo),
-        &mismatch,
-        &routes,
-        "review",
-        "low",
-        &head,
-        "ok",
-        "pass",
-        &json!([]),
-        "2026-11-05T00:00:00Z",
-        None,
-    );
-    let (code, output) = run(&mismatch);
-    assert!(!passes(code, &output), "{output}");
-    assert!(output.contains("does not match brief-low.json"), "{output}");
-
-    // Invalid brief fields fail closed.
+    let o = rj!(e, &tampered, &head, L);
+    has!(o, "plan provenance");
+    let mismatch = e.evid("mismatch");
+    let mf = e.facts(&mismatch);
+    low_brief(&mismatch, &mf, TP, &[S]);
+    ir(&mismatch, "main", "done", &"b".repeat(64), D3, &[S]);
+    grv(e, &mismatch, L, &head, &json!([]), D5);
+    let o = rj!(e, &mismatch, &head, L);
+    has!(o, "does not match brief-low.json");
     for (tag, mutate) in [
         ("open-questions", 0u8),
         ("agent-config", 1),
         ("lockfile", 2),
         ("facts", 3),
     ] {
-        let evid_bad = setup_evid(&temp, tag);
-        let f_sha = sha_file(&evid_bad.join("facts.md"));
-        let mut plan = json!({
-            "gate": "plan", "tier": "low", "acceptance_criteria": ["a"], "design": "d",
-            "files": ["src/a.txt"], "tests": ["t"], "risks": [], "rollback": "r"
-        });
+        let bad = e.evid(tag);
+        let f_sha = e.facts(&bad);
+        let mut plan = json!({"gate": "plan", "tier": L, "acceptance_criteria": ["a"], "design": "d", "files": [S], "tests": ["t"], "risks": [], "rollback": "r"});
         match mutate {
             0 => plan["open_questions"] = json!(["q"]),
             1 => plan["files"] = json!(["AGENTS.md"]),
             2 => plan["files"] = json!(["package-lock.json"]),
             _ => {
-                fs::write(evid_bad.join("facts.md"), "changed\n").expect("facts");
+                fs::write(bad.join("facts.md"), "changed\n").unwrap();
             }
         }
-        let brief = json!({
-            "structured_output": plan,
-            "facts_sha256": f_sha,
-            "ts": "2026-11-02T00:00:00Z"
-        });
-        write_json(&evid_bad.join("brief-low.json"), &brief);
-        let (code, output) = premerge_evidence(&repo.repo, &evid_bad, &head, "low", "main", "repo");
-        assert!(!passes(code, &output), "{tag}: {output}");
-        assert!(output.contains("FAIL"), "{tag}: {output}");
+        wj(
+            &bad.join("brief-low.json"),
+            &json!({"structured_output": plan, "facts_sha256": f_sha, "ts": TP}),
+        );
+        let o = rj!(e, &bad, &head, L);
+        has!(o, "FAIL");
     }
 }
 
@@ -941,678 +675,255 @@ fn low_brief_plan_lookup_and_premerge_happy_path() {
 fn raised_from_low_accepts_brief_low_and_low_review_or_refusal() {
     let temp = Temp::new("raised");
     let repo = Repo::new(&temp, "repo");
-    let head = repo.feature_commit(
-        &[("src/a.txt", "raised\n")],
-        "2026-11-01T00:00:00Z",
-        "feature",
-    );
-    let routes = Routes::load();
-    let build = |evid: &Path, low_review: &str| {
-        fs::write(evid.join("facts.md"), "facts\n").expect("facts");
-        let facts_sha = sha_file(&evid.join("facts.md"));
-        let brief_sha = low_brief(evid, &facts_sha, "2026-10-30T00:00:00Z", &["src/a.txt"]);
-        impl_row(
-            evid,
-            "main",
-            "done",
-            &brief_sha,
-            "2026-11-02T00:00:00Z",
-            &["src/a.txt"],
-        );
+    let head = fc!(repo, &[(S, "raised\n")], R1, "feature");
+    let e = Env::new(&temp, &repo);
+    let build = |v: &Path, low_review: &str| {
+        fs::write(v.join("facts.md"), "facts\n").unwrap();
+        let f = e.facts(v);
+        let bs = low_brief(v, &f, R0, &[S]);
+        ir(v, "main", "done", &bs, TP, &[S]);
         match low_review {
             "review" => {
-                gate_row(
-                    Some(&repo),
-                    evid,
-                    &routes,
-                    "review",
-                    "low",
-                    &head,
-                    "ok",
-                    "pass",
-                    &json!([]),
-                    "2026-11-03T00:00:00Z",
-                    None,
-                );
+                grv(e, v, L, &head, &json!([]), D3);
             }
             "refusal" => {
-                let row = json!({
-                    "ts": "2026-11-03T00:00:00Z", "engine": "t3-delegate", "provenance_mode": "",
-                    "gate": "review", "tier": "low", "round": 1, "key": head,
-                    "base_ref": "", "base_sha": "", "diff_sha256": "", "head_sha": head,
-                    "facts_sha256": "", "route": "", "model": "", "effort": "",
-                    "session_id": next_session(), "parent_thread_id": "parent-1", "account": "",
-                    "driver_kind": "", "input_tokens": 0, "output_tokens": 0, "cost_usd": 0,
-                    "verdict": "", "status": "invalid",
-                    "reason": "agent config changed: tier must be at least medium",
-                    "file": "", "file_sha256": ""
-                });
-                append_json(&evid.join("gates.log"), &row);
+                let row = json!({"ts": D3, "engine": "t3-delegate", "provenance_mode": "", "gate": "review", "tier": L, "round": 1, "key": head, "base_ref": "", "base_sha": "", "diff_sha256": "", "head_sha": head, "facts_sha256": "", "route": "", "model": "", "effort": "", "session_id": next_session(), "parent_thread_id": "parent-1", "account": "", "driver_kind": "", "input_tokens": 0, "output_tokens": 0, "cost_usd": 0, "verdict": "", "status": "invalid", "reason": "agent config changed: tier must be at least medium", "file": "", "file_sha256": ""});
+                aj!(&v.join(G), &row);
             }
             _ => {}
         }
-        gate_row(
-            Some(&repo),
-            evid,
-            &routes,
-            "plan",
-            "medium",
-            &facts_sha,
-            "ok",
-            "pass",
-            &json!([]),
-            "2026-11-05T00:00:00Z",
-            Some(&facts_sha),
-        );
-        gate_row(
-            Some(&repo),
-            evid,
-            &routes,
-            "review",
-            "medium",
-            &head,
-            "ok",
-            "pass",
-            &json!([]),
-            "2026-11-10T00:00:00Z",
-            None,
-        );
-        facts_sha
+        gp(e, v, M, &f, D5);
+        grv(e, v, M, &head, &json!([]), D10);
+        f
     };
-    let evid = setup_evid(&temp, "low-review");
-    build(&evid, "review");
-    let (code, output) = premerge_evidence(&repo.repo, &evid, &head, "medium", "main", "repo");
-    assert!(passes(code, &output), "{output}");
-    assert!(output.contains("raised from Low"), "{output}");
-
-    let refusal = setup_evid(&temp, "refusal");
-    build(&refusal, "refusal");
-    let (code, output) = premerge_evidence(&repo.repo, &refusal, &head, "medium", "main", "repo");
-    assert!(passes(code, &output), "{output}");
-    assert!(output.contains("raised from Low"), "{output}");
-
-    let no_review = setup_evid(&temp, "no-review");
-    build(&no_review, "none");
-    let (code, output) = premerge_evidence(&repo.repo, &no_review, &head, "medium", "main", "repo");
-    assert!(!passes(code, &output), "{output}");
-    assert!(output.contains("code before plan"), "{output}");
-
-    // A low plan row alongside brief-low.json disqualifies the brief path.
-    let with_low_plan = setup_evid(&temp, "with-low-plan");
-    let facts_sha = build(&with_low_plan, "review");
-    let mut log = fs::read_to_string(with_low_plan.join("gates.log")).expect("gates log");
-    let bare_low = json!({
-        "ts": "2026-10-30T00:00:00Z", "gate": "plan", "status": "ok", "verdict": "pass",
-        "tier": "low", "key": facts_sha, "file": "", "file_sha256": "",
-        "engine": "", "provenance_mode": "", "route": "", "model": "", "account": ""
-    });
-    log.push_str(&format!(
-        "{}\n",
-        serde_json::to_string(&bare_low).expect("json")
-    ));
-    fs::write(with_low_plan.join("gates.log"), log).expect("rewrite log");
-    let (code, output) =
-        premerge_evidence(&repo.repo, &with_low_plan, &head, "medium", "main", "repo");
-    assert!(!passes(code, &output), "{output}");
+    let v = e.evid("low-review");
+    build(&v, "review");
+    has!(ps!(e, &v, &head, M), "raised from Low");
+    let v = e.evid("refusal");
+    build(&v, "refusal");
+    has!(ps!(e, &v, &head, M), "raised from Low");
+    let v = e.evid("no-review");
+    build(&v, "none");
+    has!(rj!(e, &v, &head, M), "code before plan");
+    let v = e.evid("with-low-plan");
+    let f = build(&v, "review");
+    let mut log = fs::read_to_string(v.join(G)).unwrap();
+    let bare = json!({"ts": R0, "gate": "plan", "status": "ok", "verdict": "pass", "tier": L, "key": f, "file": "", "file_sha256": "", "engine": "", "provenance_mode": "", "route": "", "model": "", "account": ""});
+    log.push_str(&format!("{}\n", serde_json::to_string(&bare).unwrap()));
+    fs::write(v.join(G), log).unwrap();
+    rj!(e, &v, &head, M);
 }
 
 #[test]
 fn polish_nits_carry_happy_path_and_fail_closed_boundaries() {
     let temp = Temp::new("polish");
-    let repo = Repo::new(&temp, "repo");
-    let g = repo.feature_commit(&[("src/a.txt", "v1\n")], "2026-11-03T00:00:00Z", "gated");
-    let h = repo.feature_commit(&[("src/a.txt", "v2\n")], "2026-11-07T00:00:00Z", "polish");
-    let routes = Routes::load();
-    let nit = json!([{
-        "severity": "nit",
-        "location": "src/a.txt:1",
-        "failure_scenario": "s",
-        "evidence": "e"
-    }]);
-    let setup =
-        |name: &str, review_findings: &Value, tier: &str, polish_files: &[&str]| -> PathBuf {
-            let evid = setup_evid(&temp, name);
-            let facts_sha = sha_file(&evid.join("facts.md"));
-            let plan = gate_row(
-                Some(&repo),
-                &evid,
-                &routes,
-                "plan",
-                tier,
-                &facts_sha,
-                "ok",
-                "pass",
-                &json!([]),
-                "2026-11-02T00:00:00Z",
-                Some(&facts_sha),
-            );
-            let plan_sha = plan["file_sha256"].as_str().unwrap().to_string();
-            impl_row(
-                &evid,
-                "main",
-                "done",
-                &plan_sha,
-                "2026-11-02T12:00:00Z",
-                &["src/a.txt"],
-            );
-            gate_row(
-                Some(&repo),
-                &evid,
-                &routes,
-                "review",
-                tier,
-                &g,
-                "ok",
-                "pass",
-                review_findings,
-                "2026-11-04T00:00:00Z",
-                None,
-            );
-            if tier == "high" {
-                gate_row(
-                    Some(&repo),
-                    &evid,
-                    &routes,
-                    "security",
-                    "high",
-                    &g,
-                    "ok",
-                    "pass",
-                    &json!([]),
-                    "2026-11-04T01:00:00Z",
-                    None,
-                );
-            }
-            impl_row(
-                &evid,
-                "polish-nits",
-                "done",
-                &plan_sha,
-                "2026-11-08T00:00:00Z",
-                polish_files,
-            );
-            let file = evid.join(format!("polish-nits-{h}.md"));
-            fs::write(
-                &file,
-                format!(
-                    "Base-Gate-Head: {g}\nHead: {h}\nChecks: cargo test\nNits-Verified: all fixed\n"
-                ),
-            )
-            .expect("polish file");
-            evid
-        };
-    let evid = setup("happy", &nit, "medium", &["src/a.txt"]);
-    let (code, output) = premerge_evidence(&repo.repo, &evid, &h, "medium", "main", "repo");
-    assert!(passes(code, &output), "{output}");
-    assert!(
-        output.contains(&format!("CARRY review {g} -> {h} (polish-nits)")),
-        "{output}"
-    );
-    let log = fs::read_to_string(evid.join("gates.log")).expect("log");
-    assert!(log.contains("\"status\": \"carry\""), "{log}");
-    assert!(
-        log.contains(&format!("\"reason\": \"carried from {g} (polish-nits)\"")),
-        "{log}"
-    );
-    let carries = log
-        .lines()
-        .filter(|line| line.contains("\"status\": \"carry\""))
-        .count();
-    assert_eq!(carries, 1);
-    let (code, output) = premerge_evidence(&repo.repo, &evid, &h, "medium", "main", "repo");
-    assert!(passes(code, &output), "retry: {output}");
-    let log = fs::read_to_string(evid.join("gates.log")).expect("log");
+    let (repo, g, h) = gd!(&temp, "repo", &[(S, "v1\n")], &[(S, "v2\n")]);
+    let e = Env::new(&temp, &repo);
+    let nit = nf("src/a.txt:1");
+    let v = po!(e, "happy", M, &g, &h, &nit, &[S]);
+    let out = ps!(e, &v, &h, M);
+    has!(out, &format!("CARRY review {g} -> {h} (polish-nits)"));
+    let log = fs::read_to_string(v.join(G)).unwrap();
+    has!(log, "\"status\": \"carry\"");
+    let reason = format!("\"reason\": \"carried from {g} (polish-nits)\"");
+    has!(log, &reason);
     assert_eq!(
         log.lines()
-            .filter(|line| line.contains("\"status\": \"carry\""))
+            .filter(|l| l.contains("\"status\": \"carry\""))
             .count(),
-        1,
-        "carry is idempotent on retry"
+        1
     );
-
-    // High tier with zero security nits carries too.
-    let high_ok = setup("high-ok", &nit, "high", &["src/a.txt"]);
-    let (code, output) = premerge_evidence(&repo.repo, &high_ok, &h, "high", "main", "repo");
-    assert!(passes(code, &output), "{output}");
-    assert!(output.contains("(polish-nits)"), "{output}");
-
-    let assert_refused = |name: &str, evid: &Path, tier: &str, needle: &str| {
-        let (code, output) = premerge_evidence(&repo.repo, evid, &h, tier, "main", "repo");
-        assert!(!passes(code, &output), "{name}: {output}");
-        assert!(
-            output.contains("polish-nits carry refused"),
-            "{name}: {output}"
-        );
-        assert!(output.contains(needle), "{name}: {output}");
-    };
-
-    // Review with zero nits cannot justify a polish carry.
-    let no_nit = setup("no-nit", &json!([]), "medium", &["src/a.txt"]);
-    assert_refused("no nit", &no_nit, "medium", "no nit finding");
-
-    // High security nits always force a re-gate.
-    let high_nits = setup_evid(&temp, "high-security-nit");
-    let facts_sha = sha_file(&high_nits.join("facts.md"));
-    let plan = gate_row(
-        Some(&repo),
-        &high_nits,
-        &routes,
-        "plan",
-        "high",
-        &facts_sha,
-        "ok",
-        "pass",
-        &json!([]),
-        "2026-11-02T00:00:00Z",
-        Some(&facts_sha),
-    );
-    let plan_sha = plan["file_sha256"].as_str().unwrap().to_string();
-    impl_row(
-        &high_nits,
-        "main",
-        "done",
-        &plan_sha,
-        "2026-11-02T12:00:00Z",
-        &["src/a.txt"],
-    );
-    gate_row(
-        Some(&repo),
-        &high_nits,
-        &routes,
-        "review",
-        "high",
-        &g,
-        "ok",
-        "pass",
-        &nit,
-        "2026-11-04T00:00:00Z",
-        None,
-    );
-    gate_row(
-        Some(&repo),
-        &high_nits,
-        &routes,
-        "security",
-        "high",
-        &g,
-        "ok",
-        "pass",
-        &nit,
-        "2026-11-04T01:00:00Z",
-        None,
-    );
-    impl_row(
-        &high_nits,
-        "polish-nits",
-        "done",
-        &plan_sha,
-        "2026-11-08T00:00:00Z",
-        &["src/a.txt"],
-    );
+    ps!(e, &v, &h, M);
+    let log = fs::read_to_string(v.join(G)).unwrap();
+    let carries = log
+        .lines()
+        .filter(|l| l.contains("\"status\": \"carry\""))
+        .count();
+    assert_eq!(carries, 1, "carry is idempotent on retry");
+    let v = po!(e, "high-ok", H, &g, &h, &nit, &[S]);
+    has!(ps!(e, &v, &h, H), "(polish-nits)");
+    px!(e, "no-nit", M, &g, &h, &json!([]), &[S], "no nit finding");
+    let v = e.evid("high-security-nit");
+    let f = e.facts(&v);
+    let sha = psha(&gp(e, &v, H, &f, TP));
+    ir(&v, "main", "done", &sha, TI, &[S]);
+    grv(e, &v, H, &g, &nit, TR);
+    gsc(e, &v, &g, &nit, TS);
+    ir(&v, "polish-nits", "done", &sha, TL, &[S]);
+    wpf(&v, &h, &g);
+    xr!(e, &v, &h, H, "security at");
+    let v = po!(e, "bad-file", M, &g, &h, &nit, &[S]);
     fs::write(
-        high_nits.join(format!("polish-nits-{h}.md")),
-        format!("Base-Gate-Head: {g}\nHead: {h}\nChecks: test\nNits-Verified: fixed\n"),
-    )
-    .expect("polish file");
-    assert_refused("security nit", &high_nits, "high", "security at");
-
-    // A polish file missing Nits-Verified or with a wrong base is refused.
-    let bad_file = setup("bad-file", &nit, "medium", &["src/a.txt"]);
-    fs::write(
-        bad_file.join(format!("polish-nits-{h}.md")),
+        v.join(format!("polish-nits-{h}.md")),
         format!("Base-Gate-Head: {g}\nHead: {h}\nChecks: test\n"),
     )
-    .expect("polish file");
-    assert_refused("missing nits", &bad_file, "medium", "Nits-Verified");
-    let bad_base = setup("bad-base", &nit, "medium", &["src/a.txt"]);
+    .unwrap();
+    xr!(e, &v, &h, M, "Nits-Verified");
+    let v = po!(e, "bad-base", M, &g, &h, &nit, &[S]);
     fs::write(
-        bad_base.join(format!("polish-nits-{h}.md")),
+        v.join(format!("polish-nits-{h}.md")),
         format!("Base-Gate-Head: {h}\nHead: {h}\nChecks: test\nNits-Verified: fixed\n"),
     )
-    .expect("polish file");
-    assert_refused("same head", &bad_base, "medium", "equals Head");
-
-    // A symlink polish file is refused.
-    let link = setup("symlink", &nit, "medium", &["src/a.txt"]);
-    let real = link.join("real-polish.md");
-    fs::rename(link.join(format!("polish-nits-{h}.md")), &real).expect("rename");
-    std::os::unix::fs::symlink(&real, link.join(format!("polish-nits-{h}.md"))).expect("symlink");
-    assert_refused("symlink", &link, "medium", "regular file");
-
-    // Missing polish row, non-polish row after the gate, and a diff file
-    // outside impl_polish_files are each refused.
-    let no_row = setup("no-row", &nit, "medium", &["src/a.txt"]);
-    let log_path = no_row.join("impl.log");
+    .unwrap();
+    xr!(e, &v, &h, M, "equals Head");
+    let v = po!(e, "symlink", M, &g, &h, &nit, &[S]);
+    let real = v.join("real-polish.md");
+    fs::rename(v.join(format!("polish-nits-{h}.md")), &real).unwrap();
+    std::os::unix::fs::symlink(&real, v.join(format!("polish-nits-{h}.md"))).unwrap();
+    xr!(e, &v, &h, M, "regular file");
+    let v = po!(e, "no-row", M, &g, &h, &nit, &[S]);
+    let log_path = v.join("impl.log");
     let filtered: String = fs::read_to_string(&log_path)
-        .expect("impl log")
+        .unwrap()
         .lines()
         .filter(|line| !line.contains("\"step\":\"polish-nits\""))
         .map(|line| format!("{line}\n"))
         .collect();
-    fs::write(&log_path, filtered).expect("impl log");
-    assert_refused(
-        "no polish row",
-        &no_row,
-        "medium",
-        "no polish-nits done row",
-    );
-
-    let late = setup("late", &nit, "medium", &["src/a.txt"]);
-    let plan_sha = late_plan_sha(&late);
-    impl_row(
-        &late,
-        "fix",
-        "done",
-        &plan_sha,
-        "2026-11-09T00:00:00Z",
-        &["src/a.txt"],
-    );
-    assert_refused(
-        "non-polish after gate",
-        &late,
-        "medium",
-        "non-polish-nits done row",
-    );
-
-    let missing_file = setup("missing-file", &nit, "medium", &[]);
-    assert_refused(
-        "not in impl polish files",
-        &missing_file,
-        "medium",
-        "was not changed by a polish-nits row",
-    );
-
-    // A file outside the gated diff and nit locations is refused.
-    let outside_repo = Repo::new(&temp, "outside");
-    let g2 = outside_repo.feature_commit(&[("src/a.txt", "v1\n")], "2026-11-03T00:00:00Z", "g");
-    let h2 = outside_repo.feature_commit(
-        &[("src/a.txt", "v2\n"), ("src/new.txt", "new\n")],
-        "2026-11-07T00:00:00Z",
-        "h",
-    );
-    let evid2 = setup_evid(&temp, "outside");
-    let f2 = sha_file(&evid2.join("facts.md"));
-    let plan2 = gate_row(
-        Some(&outside_repo),
-        &evid2,
-        &routes,
-        "plan",
-        "medium",
-        &f2,
-        "ok",
-        "pass",
-        &json!([]),
-        "2026-11-02T00:00:00Z",
-        Some(&f2),
-    );
-    let p2 = plan2["file_sha256"].as_str().unwrap().to_string();
-    impl_row(
-        &evid2,
-        "main",
-        "done",
-        &p2,
-        "2026-11-02T12:00:00Z",
-        &["src/a.txt"],
-    );
-    gate_row(
-        Some(&outside_repo),
-        &evid2,
-        &routes,
-        "review",
-        "medium",
-        &g2,
-        "ok",
-        "pass",
+    fs::write(&log_path, filtered).unwrap();
+    xr!(e, &v, &h, M, "no polish-nits done row");
+    let v = po!(e, "late", M, &g, &h, &nit, &[S]);
+    let log = fs::read_to_string(v.join(G)).unwrap();
+    let ls: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    let ls = ls["file_sha256"].as_str().unwrap().to_string();
+    ir(&v, "fix", "done", &ls, "2026-11-09T00:00:00Z", &[S]);
+    xr!(e, &v, &h, M, "non-polish-nits done row");
+    px!(
+        e,
+        "missing-file",
+        M,
+        &g,
+        &h,
         &nit,
-        "2026-11-04T00:00:00Z",
-        None,
+        &[],
+        "was not changed by a polish-nits row"
     );
-    impl_row(
-        &evid2,
-        "polish-nits",
-        "done",
-        &p2,
-        "2026-11-08T00:00:00Z",
-        &["src/a.txt", "src/new.txt"],
+    let (outside_repo, g2, h2) = gd!(
+        &temp,
+        "outside",
+        &[(S, "v1\n")],
+        &[(S, "v2\n"), ("src/new.txt", "new\n")]
     );
-    fs::write(
-        evid2.join(format!("polish-nits-{h2}.md")),
-        format!("Base-Gate-Head: {g2}\nHead: {h2}\nChecks: test\nNits-Verified: fixed\n"),
-    )
-    .expect("polish file");
-    let (code, output) =
-        premerge_evidence(&outside_repo.repo, &evid2, &h2, "medium", "main", "repo");
-    assert!(!passes(code, &output), "{output}");
-    assert!(output.contains("polish-nits carry refused"), "{output}");
-    assert!(output.contains("outside the gated diff"), "{output}");
-
-    // Lockfiles are always refused.
+    let eo = Env::new(&temp, &outside_repo);
+    px!(
+        eo,
+        "outside",
+        M,
+        &g2,
+        &h2,
+        &nit,
+        &[S, "src/new.txt"],
+        "outside the gated diff"
+    );
     let lock_repo = Repo::new(&temp, "lock");
-    let lock_g = lock_repo.feature_commit(
-        &[("bun.lock", "lock-v1\n"), ("src/a.txt", "v1\n")],
-        "2026-11-03T00:00:00Z",
-        "g",
+    let lock_g = fc!(
+        lock_repo,
+        &[("bun.lock", "lock-v1\n"), (S, "v1\n")],
+        D3,
+        "g"
     );
-    let lock_h =
-        lock_repo.feature_commit(&[("bun.lock", "lock-v2\n")], "2026-11-07T00:00:00Z", "h");
-    let evid = setup_evid(&temp, "lock-medium");
-    let plan_sha = standard_plan_review(
-        &lock_repo,
-        &evid,
-        &routes,
-        "medium",
+    let lock_h = fc!(lock_repo, &[("bun.lock", "lock-v2\n")], D7, "h");
+    let el = Env::new(&temp, &lock_repo);
+    px!(
+        el,
+        "lock-medium",
+        M,
         &lock_g,
-        &nit_finding("src/a.txt:1"),
-    );
-    impl_row(
-        &evid,
-        "polish-nits",
-        "done",
-        &plan_sha,
-        "2026-11-08T00:00:00Z",
+        &lock_h,
+        &nf("src/a.txt:1"),
         &["bun.lock"],
+        "bun.lock is a lockfile"
     );
-    write_polish_file(&evid, &lock_h, &lock_g);
-    let (code, output) =
-        premerge_evidence(&lock_repo.repo, &evid, &lock_h, "medium", "main", "repo");
-    assert!(!passes(code, &output), "{output}");
-    assert!(output.contains("polish-nits carry refused"), "{output}");
-    assert!(output.contains("bun.lock is a lockfile"), "{output}");
 }
 
 #[test]
 fn polish_nits_carry_blocks_renames_package_manifests_and_bad_keys() {
     let temp = Temp::new("polish-rename");
-    let routes = Routes::load();
-
-    // A lockfile renamed onto a nit-location path is refused: `--no-renames`
-    // exposes the deleted lockfile path.
     let repo = Repo::new(&temp, "rename-lock");
-    let g = repo.feature_commit(
-        &[("bun.lock", "lock-content\n"), ("src/a.txt", "v1\n")],
-        "2026-11-03T00:00:00Z",
-        "g",
+    let g = fc!(
+        repo,
+        &[("bun.lock", "lock-content\n"), (S, "v1\n")],
+        D3,
+        "g"
     );
-    fs::remove_file(repo.repo.join("bun.lock")).expect("remove lock");
-    fs::create_dir_all(repo.repo.join("src")).expect("src");
-    let h = repo.feature_commit(
-        &[("src/new.txt", "lock-content\n")],
-        "2026-11-07T00:00:00Z",
-        "h",
-    );
-    let evid = setup_evid(&temp, "rename-lock-evid");
-    let plan_sha = standard_plan_review(
-        &repo,
-        &evid,
-        &routes,
-        "medium",
+    fs::remove_file(repo.repo.join("bun.lock")).unwrap();
+    fs::create_dir_all(repo.repo.join("src")).unwrap();
+    let h = fc!(repo, &[("src/new.txt", "lock-content\n")], D7, "h");
+    let e = Env::new(&temp, &repo);
+    px!(
+        e,
+        "rename-lock-evid",
+        M,
         &g,
-        &nit_finding("src/new.txt:1"),
-    );
-    impl_row(
-        &evid,
-        "polish-nits",
-        "done",
-        &plan_sha,
-        "2026-11-08T00:00:00Z",
+        &h,
+        &nf("src/new.txt:1"),
         &["src/new.txt", "bun.lock"],
+        "bun.lock is a lockfile"
     );
-    write_polish_file(&evid, &h, &g);
-    let (code, output) = premerge_evidence(&repo.repo, &evid, &h, "medium", "main", "repo");
-    assert!(!passes(code, &output), "{output}");
-    assert!(output.contains("polish-nits carry refused"), "{output}");
-    assert!(output.contains("bun.lock is a lockfile"), "{output}");
-
-    // An out-of-scope base file renamed onto a nit-location path is refused.
     let repo = Repo::new(&temp, "rename-outside");
-    let g = repo.feature_commit(&[("src/a.txt", "v1\n")], "2026-11-03T00:00:00Z", "g");
-    fs::remove_file(repo.repo.join("src/base.txt")).expect("remove base file");
-    let h = repo.feature_commit(&[("src/out.txt", "base\n")], "2026-11-07T00:00:00Z", "h");
-    let evid = setup_evid(&temp, "rename-outside-evid");
-    let plan_sha = standard_plan_review(
-        &repo,
-        &evid,
-        &routes,
-        "medium",
+    let g = fc!(repo, &[(S, "v1\n")], D3, "g");
+    fs::remove_file(repo.repo.join("src/base.txt")).unwrap();
+    let h = fc!(repo, &[("src/out.txt", "base\n")], D7, "h");
+    let e = Env::new(&temp, &repo);
+    px!(
+        e,
+        "rename-outside-evid",
+        M,
         &g,
-        &nit_finding("src/out.txt:1"),
-    );
-    impl_row(
-        &evid,
-        "polish-nits",
-        "done",
-        &plan_sha,
-        "2026-11-08T00:00:00Z",
+        &h,
+        &nf("src/out.txt:1"),
         &["src/out.txt", "src/base.txt"],
+        "src/base.txt is outside the gated diff"
     );
-    write_polish_file(&evid, &h, &g);
-    let (code, output) = premerge_evidence(&repo.repo, &evid, &h, "medium", "main", "repo");
-    assert!(!passes(code, &output), "{output}");
-    assert!(output.contains("polish-nits carry refused"), "{output}");
-    assert!(
-        output.contains("src/base.txt is outside the gated diff"),
-        "{output}"
-    );
-
-    // A package manifest change is refused even without a lockfile change.
     let repo = Repo::new(&temp, "manifest");
-    let g = repo.feature_commit(
-        &[
-            ("package.json", "{\"name\":\"a\"}\n"),
-            ("src/a.txt", "v1\n"),
-        ],
-        "2026-11-03T00:00:00Z",
-        "g",
+    let g = fc!(
+        repo,
+        &[("package.json", "{\"name\":\"a\"}\n"), (S, "v1\n")],
+        D3,
+        "g"
     );
-    let h = repo.feature_commit(
-        &[("package.json", "{\"name\":\"b\"}\n")],
-        "2026-11-07T00:00:00Z",
-        "h",
-    );
-    let evid = setup_evid(&temp, "manifest-evid");
-    let plan_sha = standard_plan_review(
-        &repo,
-        &evid,
-        &routes,
-        "medium",
+    let h = fc!(repo, &[("package.json", "{\"name\":\"b\"}\n")], D7, "h");
+    let e = Env::new(&temp, &repo);
+    px!(
+        e,
+        "manifest-evid",
+        M,
         &g,
-        &nit_finding("package.json:1"),
-    );
-    impl_row(
-        &evid,
-        "polish-nits",
-        "done",
-        &plan_sha,
-        "2026-11-08T00:00:00Z",
+        &h,
+        &nf("package.json:1"),
         &["package.json"],
+        "package.json is a package manifest"
     );
-    write_polish_file(&evid, &h, &g);
-    let (code, output) = premerge_evidence(&repo.repo, &evid, &h, "medium", "main", "repo");
-    assert!(!passes(code, &output), "{output}");
-    assert!(output.contains("polish-nits carry refused"), "{output}");
-    assert!(
-        output.contains("package.json is a package manifest"),
-        "{output}"
-    );
-
-    // A non-hex or flag-like HEAD key is refused before touching the polish path.
     let repo = Repo::new(&temp, "badkey");
-    let g = repo.feature_commit(&[("src/a.txt", "v1\n")], "2026-11-03T00:00:00Z", "g");
-    let _h = repo.feature_commit(&[("src/a.txt", "v2\n")], "2026-11-07T00:00:00Z", "h");
-    let evid = setup_evid(&temp, "badkey-evid");
-    let _ = standard_plan_review(
-        &repo,
-        &evid,
-        &routes,
-        "medium",
-        &g,
-        &nit_finding("src/a.txt:1"),
-    );
+    let g = fc!(repo, &[(S, "v1\n")], D3, "g");
+    let _h = fc!(repo, &[(S, "v2\n")], D7, "h");
+    let e = Env::new(&temp, &repo);
+    let v = e.evid("badkey-evid");
+    std!(e, &v, M, &g, &nf("src/a.txt:1"));
     let upper = "A".repeat(40);
     for bad_key in ["--no-renames", upper.as_str()] {
-        write_polish_file(&evid, bad_key, &g);
-        let (code, output) =
-            premerge_evidence(&repo.repo, &evid, bad_key, "medium", "main", "repo");
-        assert!(!passes(code, &output), "{bad_key}: {output}");
-        assert!(
-            output.contains("polish-nits carry refused"),
-            "{bad_key}: {output}"
-        );
-        assert!(
-            output.contains("40-character lowercase hex commit"),
-            "{bad_key}: {output}"
-        );
+        wpf(&v, bad_key, &g);
+        xr!(e, &v, bad_key, M, "40-character lowercase hex commit");
     }
 }
 
 #[test]
 fn polish_nits_carry_requires_every_post_g_row_and_all_gates_clean() {
     let temp = Temp::new("polish-strict");
-    let routes = Routes::load();
-
-    // One matching and one mismatched post-G polish row: refused.
-    let repo = Repo::new(&temp, "rows");
-    let g = repo.feature_commit(&[("src/a.txt", "v1\n")], "2026-11-03T00:00:00Z", "g");
-    let h = repo.feature_commit(&[("src/a.txt", "v2\n")], "2026-11-07T00:00:00Z", "h");
-    let evid = setup_evid(&temp, "rows-evid");
-    let plan_sha = standard_plan_review(
-        &repo,
-        &evid,
-        &routes,
-        "medium",
-        &g,
-        &nit_finding("src/a.txt:1"),
-    );
-    impl_row(
-        &evid,
-        "polish-nits",
-        "done",
-        &plan_sha,
-        "2026-11-08T00:00:00Z",
-        &["src/a.txt"],
-    );
-    impl_row(
-        &evid,
+    let (repo, g, h) = gd!(&temp, "rows", &[(S, "v1\n")], &[(S, "v2\n")]);
+    let e = Env::new(&temp, &repo);
+    let v = po!(e, "rows-evid", M, &g, &h, &nf("src/a.txt:1"), &[S]);
+    ir(
+        &v,
         "polish-nits",
         "done",
         &"b".repeat(64),
         "2026-11-08T01:00:00Z",
-        &["src/a.txt"],
+        &[S],
     );
-    write_polish_file(&evid, &h, &g);
-    let (code, output) = premerge_evidence(&repo.repo, &evid, &h, "medium", "main", "repo");
-    assert!(!passes(code, &output), "{output}");
-    assert!(output.contains("polish-nits carry refused"), "{output}");
-    assert!(
-        output.contains("does not match the active plan"),
-        "{output}"
-    );
-
-    // High tier: a prior review fail on gdiff(H) refuses the carry for both
-    // review and security and appends zero carry rows.
+    xr!(e, &v, &h, M, "does not match the active plan");
     let repo = Repo::new(&temp, "high-partial");
-    let g = repo.feature_commit(&[("src/a.txt", "v1\n")], "2026-11-03T00:00:00Z", "g");
-    let h = repo.feature_commit(&[("src/a.txt", "v2\n")], "2026-11-07T00:00:00Z", "h");
+    let g = fc!(repo, &[(S, "v1\n")], D3, "g");
+    let h = fc!(repo, &[(S, "v2\n")], D7, "h");
     let empty = git_raw(
         &repo.repo,
         &[
@@ -1632,96 +943,46 @@ fn polish_nits_carry_requires_every_post_g_row_and_all_gates_clean() {
     );
     assert!(empty.status.success(), "empty commit");
     let x = git(&repo.repo, &["rev-parse", "HEAD"]);
-    let evid = setup_evid(&temp, "high-evid");
-    let plan_sha = standard_plan_review(
-        &repo,
-        &evid,
-        &routes,
-        "high",
-        &g,
-        &nit_finding("src/a.txt:1"),
-    );
-    impl_row(
-        &evid,
-        "polish-nits",
-        "done",
-        &plan_sha,
-        "2026-11-08T00:00:00Z",
-        &["src/a.txt"],
-    );
-    write_polish_file(&evid, &h, &g);
-    gate_row(
-        Some(&repo),
-        &evid,
-        &routes,
-        "review",
-        "high",
-        &x,
-        "ok",
-        "fail",
-        &json!([]),
-        "2026-11-06T00:00:00Z",
-        None,
-    );
-    let carries_before = fs::read_to_string(evid.join("gates.log"))
-        .expect("gates log")
-        .lines()
-        .filter(|line| line.contains("\"status\": \"carry\""))
-        .count();
-    let (code, output) = premerge_evidence(&repo.repo, &evid, &h, "high", "main", "repo");
-    assert!(!passes(code, &output), "{output}");
-    assert!(!output.contains("CARRY review"), "{output}");
-    assert!(!output.contains("CARRY security"), "{output}");
-    let carries_after = fs::read_to_string(evid.join("gates.log"))
-        .expect("gates log")
-        .lines()
-        .filter(|line| line.contains("\"status\": \"carry\""))
-        .count();
-    assert_eq!(carries_before, carries_after, "zero carry rows appended");
+    let e = Env::new(&temp, &repo);
+    let v = po!(e, "high-evid", H, &g, &h, &nf("src/a.txt:1"), &[S]);
+    grf(e, &v, H, &x, D6);
+    let carries = |v: &Path| {
+        fs::read_to_string(v.join(G))
+            .unwrap()
+            .lines()
+            .filter(|l| l.contains("\"status\": \"carry\""))
+            .count()
+    };
+    let before = carries(&v);
+    let o = rj!(e, &v, &h, H);
+    nhas!(o, "CARRY review");
+    nhas!(o, "CARRY security");
+    assert_eq!(before, carries(&v), "zero carry rows appended");
 }
 
 #[test]
 fn polish_nits_carry_blocks_github_on_medium_case_insensitively() {
     let temp = Temp::new("github-medium");
-    let routes = Routes::load();
     for (name, path) in [
         ("lower", ".github/workflows/ci.yml"),
         ("mixed", ".GitHub/workflows/ci.yml"),
     ] {
-        let repo = Repo::new(&temp, name);
-        let g = repo.feature_commit(
-            &[(path, "on: push\n"), ("src/a.txt", "v1\n")],
-            "2026-11-03T00:00:00Z",
-            "g",
+        let (repo, g, h) = gd!(
+            &temp,
+            name,
+            &[(path, "on: push\n"), (S, "v1\n")],
+            &[(path, "on: pull_request\n")]
         );
-        let h = repo.feature_commit(&[(path, "on: pull_request\n")], "2026-11-07T00:00:00Z", "h");
-        let evid = setup_evid(&temp, &format!("{name}-evid"));
-        let plan_sha = standard_plan_review(
-            &repo,
-            &evid,
-            &routes,
-            "medium",
+        let e = Env::new(&temp, &repo);
+        px!(
+            e,
+            &format!("{name}-evid"),
+            M,
             &g,
-            &nit_finding(&format!("{path}:1")),
-        );
-        impl_row(
-            &evid,
-            "polish-nits",
-            "done",
-            &plan_sha,
-            "2026-11-08T00:00:00Z",
+            &h,
+            &nf(&format!("{path}:1")),
             &[path],
-        );
-        write_polish_file(&evid, &h, &g);
-        let (code, output) = premerge_evidence(&repo.repo, &evid, &h, "medium", "main", "repo");
-        assert!(!passes(code, &output), "{name}: {output}");
-        assert!(
-            output.contains("polish-nits carry refused"),
-            "{name}: {output}"
-        );
-        assert!(
-            output.contains("is agent config or .github/ on the medium tier"),
-            "{name}: {output}"
+            "is agent config or .github/ on the medium tier"
         );
     }
 }
@@ -1730,55 +991,13 @@ fn polish_nits_carry_blocks_github_on_medium_case_insensitively() {
 fn raised_from_low_requires_a_pre_raise_done_row_bound_to_brief() {
     let temp = Temp::new("raised-no-done");
     let repo = Repo::new(&temp, "repo");
-    let head = repo.feature_commit(
-        &[("src/a.txt", "raised\n")],
-        "2026-11-01T00:00:00Z",
-        "feature",
-    );
-    let routes = Routes::load();
-    let evid = setup_evid(&temp, "evid");
-    let facts_sha = sha_file(&evid.join("facts.md"));
-    low_brief(&evid, &facts_sha, "2026-10-30T00:00:00Z", &["src/a.txt"]);
-    gate_row(
-        Some(&repo),
-        &evid,
-        &routes,
-        "review",
-        "low",
-        &head,
-        "ok",
-        "pass",
-        &json!([]),
-        "2026-11-02T00:00:00Z",
-        None,
-    );
-    gate_row(
-        Some(&repo),
-        &evid,
-        &routes,
-        "plan",
-        "medium",
-        &facts_sha,
-        "ok",
-        "pass",
-        &json!([]),
-        "2026-11-05T00:00:00Z",
-        Some(&facts_sha),
-    );
-    gate_row(
-        Some(&repo),
-        &evid,
-        &routes,
-        "review",
-        "medium",
-        &head,
-        "ok",
-        "pass",
-        &json!([]),
-        "2026-11-10T00:00:00Z",
-        None,
-    );
-    let (code, output) = premerge_evidence(&repo.repo, &evid, &head, "medium", "main", "repo");
-    assert!(!passes(code, &output), "{output}");
-    assert!(output.contains("code before plan"), "{output}");
+    let head = fc!(repo, &[(S, "raised\n")], R1, "feature");
+    let e = Env::new(&temp, &repo);
+    let v = e.evid("evid");
+    let f = e.facts(&v);
+    low_brief(&v, &f, R0, &[S]);
+    grv(e, &v, L, &head, &json!([]), TP);
+    gp(e, &v, M, &f, D5);
+    grv(e, &v, M, &head, &json!([]), D10);
+    has!(rj!(e, &v, &head, M), "code before plan");
 }
