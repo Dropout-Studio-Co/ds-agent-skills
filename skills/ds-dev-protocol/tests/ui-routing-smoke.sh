@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# tests/ui-routing-smoke.sh - fakes-only UI gate, implementer and premerge routing tests; temp HOME, no model, no network.
 set -uo pipefail; ROOT=$(cd "$(dirname "$0")/.." && pwd -P); GATE=$ROOT/scripts/gate.sh
 . "$(dirname "$0")/ds-skills-env.sh"; rt() { ds_skills routing --skill-dir "$ROOT" "$@"; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/ui-smoke.XXXXXX"); T=$(cd "$T" && pwd -P); FAILED=0; command -v jq >/dev/null || { printf 'ui-routing-smoke.sh: jq not on PATH\n' >&2; exit 1; }
@@ -8,7 +7,7 @@ ok() { printf 'ok   ui: %s\n' "$1"; }; bad() { printf 'FAIL ui: %s\n' "$1"; FAIL
 chk() { local d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
 IFS=$'\t' read -r P1PROV P1ROUTE P1MODEL P1OPT P1DK <<< "$(rt ui-gate-tsv plan | sed -n 1p)"
 IFS=$'\t' read -r R1PROV R1ROUTE R1MODEL R1OPT R1DK <<< "$(rt ui-gate-tsv review | sed -n 1p)"
-P1_ALL=(neon-a neon-b); R1_ALL=("${P1_ALL[@]}"); chk "exactly one active plan UI tier" test "$(rt ui-gate-tsv plan | wc -l | tr -d ' ')" = 1
+P1_ALL=(neon-a neon-b); R1_ALL=("${P1_ALL[@]}"); IFS=$'\t' read -r P2PROV P2ROUTE P2MODEL P2OPT P2DK <<< "$(rt ui-gate-tsv plan | sed -n 2p)"; chk "exactly two active plan UI tiers" test "$(rt ui-gate-tsv plan | wc -l | tr -d ' ')" = 2
 IFS=$'\t' read -r IPROV IROUTE IMODEL IMODELID IEFF IPIN IACCT IMAX <<< "$(rt impl-tsv)"
 caps() { local out='[]' spec model dk inst can
   for spec in "$@"; do IFS='|' read -r model dk inst can <<< "$spec"
@@ -18,7 +17,6 @@ caps() { local out='[]' spec model dk inst can
 export CAPS=$(caps "$P1MODEL|$P1DK|${P1_ALL[0]}" "$P1MODEL|$P1DK|${P1_ALL[1]}" "$R1MODEL|$R1DK|${R1_ALL[0]}" "$R1MODEL|$R1DK|${R1_ALL[1]}")
 cat > "$T/bin/acp" <<'FAKE'
 #!/usr/bin/env bash
-# Fake T3 ACP node for the UI gate, implementer and premerge routing tests.
 set -uo pipefail
 a=("$@"); [ "${a[0]:-}" = acp-mcp-call ] && a=("${a[@]:1}")
 tool=${a[0]:-}; req='{}'; [ ${#a[@]} -gt 1 ] && req=${a[1]}
@@ -59,7 +57,6 @@ gcase() { local n=$1 want=$2 g=$3 tier=$4 model=$5 inst=$6 opt=$7 eff=$8 trig=${
   if [ "$want" = 0 ]; then chk "$n" bash -c "[ $RC = 0 ] && tail -1 '$E/gates.log' | grep -q '\"ui\": true'"; else chk "$n" bash -c "[ $RC = $want ] && tail -1 '$E/gates.log' | grep -qE 'child (model|effort|account)|observed|expected'"; fi; }
 factev() { mk_ev "$1"; printf 'facts\n' > "$E/facts.md"; K=$(shasum -a 256 "$E/facts.md" | awk '{print $1}'); pkt plan "$K"; }
 rvev() { mk_ev "$1"; pkt review "$H" "$B"; }
-# --- plan: the single UI tier (Neon) runs base medium, raised to high by --high-effort ---
 factev u-plan-low; rec_plan low; gcase "ui plan low accepts Neon medium" 0 plan low "$P1MODEL" "${P1_ALL[0]}" "$P1OPT" "$(rt ui-effort plan low '' "$P1ROUTE")"
 fresh; rec_plan low; gcase "ui plan low rejects Neon low" 2 plan low "$P1MODEL" "${P1_ALL[0]}" "$P1OPT" low
 factev u-plan-med; rec_plan medium; gcase "ui plan medium accepts Neon medium" 0 plan medium "$P1MODEL" "${P1_ALL[0]}" "$P1OPT" "$(rt ui-effort plan medium '' "$P1ROUTE")"
@@ -67,7 +64,6 @@ fresh; rec_plan medium; gcase "ui plan medium --high-effort accepts Neon high" 0
 fresh; rec_plan medium; gcase "ui plan medium --high-effort rejects Neon medium" 2 plan medium "$P1MODEL" "${P1_ALL[0]}" "$P1OPT" "$(rt ui-effort plan medium '' "$P1ROUTE")" scope-multi
 factev u-plan-high; rec_plan high; gcase "ui plan high accepts Neon medium" 0 plan high "$P1MODEL" "${P1_ALL[0]}" "$P1OPT" "$(rt ui-effort plan high '' "$P1ROUTE")"
 fresh; rec_plan high; gcase "ui plan high rejects Neon high without --high-effort" 2 plan high "$P1MODEL" "${P1_ALL[0]}" "$P1OPT" high
-# --- review: the single UI tier (Neon) runs base medium on every tier ---
 for t in low medium high; do rvev "u-rv-$t"; rec_review review "$H"; gcase "ui review $t accepts Neon $(rt ui-effort review "$t" '' "$R1ROUTE")" 0 review "$t" "$R1MODEL" "${R1_ALL[0]}" "$R1OPT" "$(rt ui-effort review "$t" '' "$R1ROUTE")"; done
 for spec in low:high medium:high high:high; do rvev "u-rvx-${spec%%:*}"; rec_review review "$H"; gcase "ui review ${spec%%:*} rejects Neon ${spec##*:}" 2 review "${spec%%:*}" "$R1MODEL" "${R1_ALL[0]}" "$R1OPT" "${spec##*:}"; done
 seedrow() { local p=$E/gates.log spec gate verdict i=0
@@ -77,23 +73,19 @@ seedrow() { local p=$E/gates.log spec gate verdict i=0
     i=$((i+1)); done; }
 rvev u-rv-react; rec_review review "$H"; seedrow plan:pass review:fail; setc "$R1MODEL" "${R1_ALL[0]}" "$R1OPT" high; run review medium --ui --record "$E/rec.json" --child-thread rr --parent-thread p1
 chk "ui review round 2 after a fail auto-enforces high + reactive-round" bash -c "[ $RC = 0 ] && tail -1 '$E/gates.log' | grep -q '\"effort\": \"high\"' && tail -1 '$E/gates.log' | grep -q 'reactive-round'"
-# --- --ui is plan/review only; Scope: ui is required ---
 fresh; run security high --ui; chk "security rejects --ui with zero T3 calls" bash -c "[ $RC = 2 ] && [ ! -s '$T/t3.calls' ]"
 fresh; run epoch high --ui; chk "epoch rejects --ui with zero T3 calls" bash -c "[ $RC = 2 ] && [ ! -s '$T/t3.calls' ]"
 mk_ev u-noscope; printf 'facts\n' > "$E/facts.md"; K=$(shasum -a 256 "$E/facts.md" | awk '{print $1}')
 { printf 'Gate: plan\nkey: %s\nhead: %s\nTier: medium\n' "$K" "$H"; cat "$E/facts.md"; } > "$E/packet-plan.md"; rec_plan medium
 setc "$P1MODEL" "${P1_ALL[0]}" "$P1OPT" "$(rt ui-effort plan medium '' "$P1ROUTE")"; run plan medium --ui --record "$E/rec.json" --child-thread ns --parent-thread p1; chk "packet without Scope: ui exits 2 with zero T3 calls" bash -c "[ $RC = 2 ] && [ ! -s '$T/t3.calls' ]"
-# --- downgrade, recentRuns and refusal fail closed under --ui ---
 factev u-down; rec_plan medium; setc gemini-4-pro "${P1_ALL[0]}" "$P1OPT" "$(rt ui-effort plan medium '' "$P1ROUTE")"; run plan medium --ui --record "$E/rec.json" --child-thread d1 --parent-thread p1; chk "ui silent model downgrade exits 2" test "$RC" = 2
 fresh; setc "$P1MODEL" "${P1_ALL[0]}" "$P1OPT" "$(rt ui-effort plan medium '' "$P1ROUTE")"; export EXECUTED=gemini-4-pro; run plan medium --ui --record "$E/rec.json" --child-thread d2 --parent-thread p1; chk "ui recentRuns downgrade exits 2" test "$RC" = 2
 rvev u-cyber; rec_review review "$H"; setc "$R1MODEL" "${R1_ALL[0]}" "$R1OPT" high; export ERR='{"stop_reason": "refusal"}'; run review medium --ui --record "$E/rec.json" --child-thread cy --parent-thread p1
 chk "ui safety refusal exit3 blocked" bash -c "[ $RC = 3 ] && tail -1 '$E/gates.log' | grep -q '\"reason\": \"safety refusal\"' && ! ls '$E'/review-*.json 2>/dev/null"
 factev u-cyber-plan; rec_plan medium; setc "$P1MODEL" "${P1_ALL[0]}" "$P1OPT" "$(rt ui-effort plan medium '' "$P1ROUTE")"; export ERR='{"stop_reason": "refusal"}'; run plan medium --ui --record "$E/rec.json" --child-thread cyp --parent-thread p1
 chk "ui plan safety refusal exit3 blocked" bash -c "[ $RC = 3 ] && tail -1 '$E/gates.log' | grep -q '\"reason\": \"safety refusal\"' && ! ls '$E'/plan-*.json 2>/dev/null"
-# --- live capabilities: wrong driver_kind and a disabled instance are rejected ---
 factev u-anti; rec_plan low; export FAKE_CAPS=$(caps "$P1MODEL|other-driver|ui-other-a"); setc "$P1MODEL" ui-other-a "$P1OPT" "$(rt ui-effort plan low '' "$P1ROUTE")"; run plan low --ui --record "$E/rec.json" --child-thread ant --parent-thread p1; chk "ui plan rejects Neon on another driver_kind" bash -c "[ $RC = 2 ] && grep -q 'not a live' '$E/gates.log'"
 fresh; rec_plan low; setc "$P1MODEL" "${P1_ALL[0]}" "$P1OPT" "$(rt ui-effort plan low '' "$P1ROUTE")"; export FAKE_CAPS=$(caps "$P1MODEL|$P1DK|${P1_ALL[0]}|0"); run plan low --ui --record "$E/rec.json" --child-thread dis --parent-thread p1; chk "ui plan rejects a disabled instance" bash -c "[ $RC = 2 ] && grep -q 'not a live' '$E/gates.log'"
-# --- single-tier failover: Neon instances -> blocked, never another model ---
 factev u-fo; rec_plan medium; export ERR='{"error":"usage_limit"}'
 setc "$P1MODEL" "${P1_ALL[0]}" "$P1OPT" "$(rt ui-effort plan medium '' "$P1ROUTE")"; run plan medium --ui --record "$E/rec.json" --child-thread f1 --parent-thread p1; f1=$RC; cp "$T/out" "$T/f1"
 setc "$P1MODEL" "${P1_ALL[1]}" "$P1OPT" "$(rt ui-effort plan medium '' "$P1ROUTE")"; run plan medium --ui --record "$E/rec.json" --child-thread f2 --parent-thread p1; f2=$RC
@@ -101,7 +93,17 @@ chk "single-tier failover Neon instance -> blocked" bash -c "[ $f1 = 2 ] && [ $f
 factev u-zero; rec_plan medium; export ERR='{"error":"usage_limit"}'; export FAKE_CAPS=$(caps "other-model|other-driver|other-a")
 setc "$P1MODEL" "${P1_ALL[0]}" "$P1OPT" "$(rt ui-effort plan medium '' "$P1ROUTE")"; run plan medium --ui --record "$E/rec.json" --child-thread z0 --parent-thread p1
 chk "zero live instances for the single UI tier block exit 3" bash -c "[ $RC = 3 ] && tail -1 '$E/gates.log' | grep -q '\"status\": \"blocked\"' && ! grep -q 'other-a' '$T/out'"
-# --- 3-tier failover across a shared driver_kind, with synthetic UI-only routes in an isolated copy ---
+factev u-2pre; rec_plan medium; export FAKE_CAPS=$(caps "$P1MODEL|$P1DK|${P1_ALL[0]}" "$P1MODEL|$P1DK|${P1_ALL[1]}" "$P2MODEL|$P2DK|oc-a"); setc "$P2MODEL" oc-a "$P2OPT" "$(rt ui-effort plan medium '' "$P2ROUTE")"; run plan medium --ui --record "$E/rec.json" --child-thread p2pre --parent-thread p1
+chk "premature neon_opencode UI fallback rejected last-resort only exit 2" bash -c "[ $RC = 2 ] && tail -1 '$E/gates.log' | grep -q 'last-resort only' && ! ls '$E'/plan-*.json 2>/dev/null"
+factev u-2fo; rec_plan medium; export FAKE_CAPS=$(caps "$P1MODEL|$P1DK|${P1_ALL[0]}" "$P1MODEL|$P1DK|${P1_ALL[1]}" "$P2MODEL|$P2DK|oc-a"); export ERR='{"error":"usage_limit"}'
+setc "$P1MODEL" "${P1_ALL[0]}" "$P1OPT" "$(rt ui-effort plan medium '' "$P1ROUTE")"; run plan medium --ui --record "$E/rec.json" --child-thread f20 --parent-thread p1; r1=$RC; cp "$T/out" "$T/f2o1"
+setc "$P1MODEL" "${P1_ALL[1]}" "$P1OPT" "$(rt ui-effort plan medium '' "$P1ROUTE")"; run plan medium --ui --record "$E/rec.json" --child-thread f21 --parent-thread p1; r2=$RC; cp "$T/out" "$T/f2o2"
+chk "2-tier UI failover neon -> neon_opencode" bash -c "[ $r1 = 2 ] && [ $r2 = 2 ] && grep -q '${P1_ALL[1]}' '$T/f2o1' && grep -q 'oc-a' '$T/f2o2' && grep -q '$P2MODEL' '$T/f2o2'"
+unset ERR; setc "$P2MODEL" oc-a "$P2OPT" "$(rt ui-effort plan medium '' "$P2ROUTE")"; run plan medium --ui --record "$E/rec.json" --child-thread f22 --parent-thread p1; chk "2-tier UI fallback accepted after primary exhaustion exit 0" bash -c "[ $RC = 0 ] && ls '$E'/plan-*.json >/dev/null 2>&1 && tail -1 '$E/gates.log' | grep -q '\"route\": \"$P2ROUTE\"'"
+factev u-2bl; rec_plan medium; export FAKE_CAPS=$(caps "$P1MODEL|$P1DK|${P1_ALL[0]}" "$P1MODEL|$P1DK|${P1_ALL[1]}" "$P2MODEL|$P2DK|oc-a"); export ERR='{"error":"usage_limit"}'
+for spec in "${P1_ALL[0]}|$P1MODEL|$P1OPT|$P1ROUTE|u2a" "${P1_ALL[1]}|$P1MODEL|$P1OPT|$P1ROUTE|u2b" "oc-a|$P2MODEL|$P2OPT|$P2ROUTE|u2c"; do IFS='|' read -r inst model opt route tag <<< "$spec"; setc "$model" "$inst" "$opt" "$(rt ui-effort plan medium '' "$route")"; run plan medium --ui --record "$E/rec.json" --child-thread "$tag" --parent-thread p1; done
+chk "2-tier UI failover neon -> neon_opencode -> blocked exit 3" bash -c "[ $RC = 3 ] && tail -1 '$E/gates.log' | grep -q '\"status\": \"blocked\"' && tail -1 '$E/gates.log' | grep -q '$P2MODEL quota exhausted on every live instance' && ! ls '$E'/plan-*.json 2>/dev/null"
+
 ALT=$T/alt; cp -R "$ROOT" "$ALT"
 jq '.routes.alt_primary = {label:"Alt Primary",provider:"alt-primary-provider",model:"alt-primary-1",option_key:"effort",driver_kind:"alt-primary"}
   | .routes.alt_mid = {label:"Alt Mid",provider:"alt-mid-provider",model:"alt-mid-1",option_key:"effort",driver_kind:"alt-shared"}
@@ -129,7 +131,6 @@ setc "$A3M" "${A3L[1]}" "$A3O" "$AE3"; runalt plan medium --ui --record "$E/rec.
 mk_ev u-nonui; printf 'facts\n' > "$E/facts.md"; K=$(shasum -a 256 "$E/facts.md" | awk '{print $1}'); pkt plan "$K"; rec_plan medium; setc "$A1M" "${A1L[0]}" "$A1O" "$AE1"; runalt plan medium --record "$E/rec.json" --child-thread nu --parent-thread p1; chk "non-UI plan rejects a UI-only route" test "$RC" = 2
 mk_ev u-suffix; printf 'facts\n' > "$E/facts.md"; K=$(shasum -a 256 "$E/facts.md" | awk '{print $1}'); pkt plan "$K"; rec_plan medium; setc "$A2M" "${A2L[0]}" "$A2O" "$AE2"; export EXECUTED="$A2M-$AE2"; runalt plan medium --ui --record "$E/rec.json" --child-thread sf --parent-thread p1
 chk "a suffixed executedModel on a non-suffix route exits 2" bash -c "[ $RC = 2 ] && tail -1 '$E/gates.log' | grep -q 'executed model is'"
-# --- implement.sh accepts T3-verified ui=true plans, rejects bad ones, stays pinned to the implementer ---
 IR=$T/irepo; git init -q "$IR"; mkdir -p "$IR/src"; printf 'a\n' > "$IR/src/a.txt"; git -C "$IR" add -A; git -C "$IR" -c user.name=t -c user.email=t@e commit -qm base
 IW=$T/iwt; git -C "$IR" worktree add -q --detach "$IW"; IE=$T/iev; mkdir -p "$IE" "$T/ocbin" "$T/calls"; : > "$T/calls/calls.log"
 printf '#!/bin/bash\nprintf "%%s\\n" "$*" >> "$CALLS/calls.log"\nprintf "%%s\\n" "$OPENCODE_CONFIG_CONTENT" >> "$CALLS/config.log"\nexit 1\n' > "$T/ocbin/opencode"; chmod +x "$T/ocbin/opencode"
@@ -148,7 +149,6 @@ implcase "implement rejects ui=true Neon low plan" reject true "$P1ROUTE" "$P1MO
 implcase "implement rejects ui=true unknown route" reject true ghost ghost-model ghost-account high
 implcase "implement rejects non-boolean ui" reject '"yes"' "$P1ROUTE" "$P1MODEL" "${P1_ALL[0]}" "$(rt ui-effort plan medium '' "$P1ROUTE")"
 implcase "implement rejects a non-UI deepseek plan" reject - deepseek deepseek-model deepseek-account high
-# --- premerge-and-merge.sh --diff validates ui=true only on plan/review against the UI contract ---
 printf 'outside diff\n' > "$T/pdiff"; PK=$(shasum -a 256 "$T/pdiff" | awk '{print $1}')
 pm_write() { local ev=$1 cfg=$2 gate=$3 k=$4 route=$5 ui=$6 eff=$7 tier2=$8 body=$9; shift 9
   local name="$gate-$k.json" model dk acct fs row extra
@@ -169,8 +169,8 @@ pm_ev() { local ev=$T/$1 tier=$2 cfg=$3 pr=$4 pu=$5 pe=$6 ptier=$7 rr=$8 ru=$9 r
   printf 'Tier: %s\n' "$tier" > "$ev/PLAN.md"; printf 'Tier: %s\n' "$tier" > "$ev/tier-recheck-$key.md"
   : > "$ev/gates.log"
   if [[ $extra == *epoch* ]]; then
-    eroute=$(jq -r '.gates.epoch.route' "$cfg")
-    if jq -e --arg t "$tier" '.gates.epoch.efforts | has($t)' "$cfg" >/dev/null; then eeff=$(jq -r --arg t "$tier" '.gates.epoch.efforts[$t]' "$cfg"); else eeff=$(jq -r '.gates.epoch.efforts.high' "$cfg"); fi
+    eroute=$(jq -r '(.gates.epoch | if type=="array" then .[0] else . end).route' "$cfg")
+    if jq -e --arg t "$tier" '(.gates.epoch | if type=="array" then .[0] else . end).efforts | has($t)' "$cfg" >/dev/null; then eeff=$(jq -r --arg t "$tier" '(.gates.epoch | if type=="array" then .[0] else . end).efforts[$t]' "$cfg"); else eeff=$(jq -r '(.gates.epoch | if type=="array" then .[0] else . end).efforts.high' "$cfg"); fi
     eui=false; [[ $extra == *ui-epoch* ]] && eui=true
     pm_write "$ev" "$cfg" epoch e "$eroute" "$eui" "$eeff" "$tier" "$(jq -cn --arg key "$key" '{gate:"epoch",head_sha:$key,verdict:"pass",summary:"ok",findings:[]}')"
   fi
@@ -178,7 +178,7 @@ pm_ev() { local ev=$T/$1 tier=$2 cfg=$3 pr=$4 pu=$5 pe=$6 ptier=$7 rr=$8 ru=$9 r
   pm_write "$ev" "$cfg" review "$key" "$rr" "$ru" "$re" "$tier" "$(jq -cn --arg key "$key" '{gate:"review",head_sha:$key,verdict:"pass",summary:"ok",findings:[]}')"
   if [[ $extra == *security* ]]; then
     local sroute seff sui=false
-    sroute=$(jq -r '.gates.security.route' "$cfg"); seff=$(jq -r '.gates.security.efforts.high' "$cfg")
+    sroute=$(jq -r '(.gates.security | if type=="array" then .[0] else . end).route' "$cfg"); seff=$(jq -r '(.gates.security | if type=="array" then .[0] else . end).efforts.high' "$cfg")
     [[ $extra == *ui-sec* ]] && sui=true
     pm_write "$ev" "$cfg" security "$key" "$sroute" "$sui" "$seff" "$tier" "$(jq -cn --arg key "$key" '{gate:"security",head_sha:$key,verdict:"pass",summary:"ok",findings:[]}')"
   fi

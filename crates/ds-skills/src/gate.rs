@@ -1239,6 +1239,57 @@ fn load_gate_state(evid: &Path, gate: &str) -> GateState {
     }
 }
 
+/// Every `(model, account)` pair already logged `usage_limit` for `(gate, key)`
+/// after the last `ok` row of that gate.
+fn usage_limit_tried(
+    rows: &[Value],
+    last_ok: i64,
+    gate: &str,
+    key: &str,
+) -> Vec<(Option<String>, Option<String>)> {
+    rows.get((last_ok + 1).max(0) as usize..)
+        .unwrap_or_default()
+        .iter()
+        .filter(|row| {
+            row.get("gate").and_then(Value::as_str) == Some(gate)
+                && row.get("key").and_then(Value::as_str) == Some(key)
+                && row.get("status").and_then(Value::as_str) == Some("invalid")
+                && row.get("reason").and_then(Value::as_str) == Some("usage_limit")
+        })
+        .map(|row| {
+            (
+                row.get("model").and_then(Value::as_str).map(str::to_string),
+                row.get("account")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            )
+        })
+        .collect()
+}
+
+/// The live instances of every tier before `hit_idx` that have not logged
+/// `usage_limit` for this `(gate, key)` since the last `ok` row.
+fn untried_earlier_tiers(
+    contracts: &[routing::Contract],
+    hit_idx: usize,
+    live_for: impl Fn(&str) -> Vec<String>,
+    tried: &[(Option<String>, Option<String>)],
+) -> Vec<String> {
+    let mut untried: Vec<String> = Vec::new();
+    for earlier in contracts.iter().take(hit_idx) {
+        for account in live_for(&earlier.route) {
+            let pair = (Some(earlier.model.clone()), Some(account.clone()));
+            if !tried.iter().any(|known| known == &pair) {
+                let label = format!("{} {account}", earlier.model);
+                if !untried.contains(&label) {
+                    untried.push(label);
+                }
+            }
+        }
+    }
+    untried
+}
+
 /// Every effort an active route of `gate` may verify for `tier` (in contract
 /// order, without duplicates), failing closed on an inactive gate.
 fn expected_efforts(
@@ -1993,24 +2044,7 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
             .iter()
             .any(|pattern| meta_lower.contains(pattern) || notice_lower.contains(pattern))
     {
-        let mut tried: Vec<(Option<String>, Option<String>)> = Vec::new();
-        for row in rows
-            .get((state.last_ok + 1).max(0) as usize..)
-            .unwrap_or_default()
-        {
-            if row.get("gate").and_then(Value::as_str) == Some(gate.as_str())
-                && row.get("key").and_then(Value::as_str) == Some(log.args.key.as_str())
-                && row.get("status").and_then(Value::as_str) == Some("invalid")
-                && row.get("reason").and_then(Value::as_str) == Some("usage_limit")
-            {
-                tried.push((
-                    row.get("model").and_then(Value::as_str).map(str::to_string),
-                    row.get("account")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                ));
-            }
-        }
+        let mut tried = usage_limit_tried(rows, state.last_ok, &gate, &log.args.key);
         tried.push((
             Some(info.model.as_str().unwrap_or("").to_string()),
             Some(instance_text.to_string()),
@@ -2193,6 +2227,30 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
                         "observed account {} disagrees with the modelSelection instance {}",
                         pytext::py_repr_str(&seen.instance),
                         pytext::py_repr(&info.instance)
+                    ),
+                )])
+            );
+        }
+    }
+
+    // Last-resort order: a fallback tier is accepted only after every live
+    // instance of every earlier tier logged `usage_limit` for this gate key
+    // since the last ok row (or an earlier tier has zero live instances).
+    let hit_idx = contracts
+        .iter()
+        .position(|contract| contract.route == route)
+        .unwrap_or(0);
+    if hit_idx > 0 {
+        let tried = usage_limit_tried(rows, state.last_ok, &gate, &log.args.key);
+        let untried = untried_earlier_tiers(&contracts, hit_idx, live_for, &tried);
+        if !untried.is_empty() {
+            stop!(
+                2,
+                with_obs(vec![(
+                    "reason",
+                    format!(
+                        "fallback route {route} is last-resort only; live earlier-tier instance(s) not yet exhausted: {}",
+                        untried.join(", ")
                     ),
                 )])
             );
@@ -3249,5 +3307,321 @@ mod tests {
             &[],
         );
         assert!(notice.notice.contains("rate limit"));
+    }
+    fn usage_row(
+        gate: &str,
+        key: &str,
+        status: &str,
+        reason: &str,
+        model: &str,
+        account: &str,
+    ) -> Value {
+        json!({
+            "gate": gate,
+            "key": key,
+            "status": status,
+            "reason": reason,
+            "model": model,
+            "account": account
+        })
+    }
+
+    #[test]
+    fn usage_limit_tried_filters_gate_key_window_status_and_reason() {
+        let rows = vec![
+            usage_row(
+                "plan",
+                "k",
+                "invalid",
+                "usage_limit",
+                "neon-model",
+                "neon-a0",
+            ),
+            json!({"gate": "plan", "key": "k", "status": "ok", "verdict": "pass"}),
+            usage_row(
+                "plan",
+                "k",
+                "invalid",
+                "usage_limit",
+                "neon-model",
+                "neon-a1",
+            ),
+            usage_row(
+                "plan",
+                "k",
+                "invalid",
+                "invalid output: bad",
+                "neon-model",
+                "neon-a2",
+            ),
+            usage_row("plan", "k", "ok", "usage_limit", "neon-model", "neon-a3"),
+            usage_row(
+                "plan",
+                "other-key",
+                "invalid",
+                "usage_limit",
+                "neon-model",
+                "neon-a4",
+            ),
+            usage_row(
+                "review",
+                "k",
+                "invalid",
+                "usage_limit",
+                "neon-model",
+                "neon-a5",
+            ),
+            usage_row(
+                "plan",
+                "k",
+                "invalid",
+                "usage_limit",
+                "neon-model",
+                "neon-a2",
+            ),
+        ];
+        assert_eq!(
+            usage_limit_tried(&rows, 1, "plan", "k"),
+            vec![
+                (Some("neon-model".to_string()), Some("neon-a1".to_string())),
+                (Some("neon-model".to_string()), Some("neon-a2".to_string())),
+            ]
+        );
+        assert_eq!(
+            usage_limit_tried(&rows, 2, "plan", "k"),
+            vec![(Some("neon-model".to_string()), Some("neon-a2".to_string()))]
+        );
+        assert!(usage_limit_tried(&rows, 2, "plan", "nope").is_empty());
+        assert_eq!(
+            usage_limit_tried(&rows, -1, "plan", "k")
+                .into_iter()
+                .map(|(model, account)| (model.expect("model"), account.expect("account")))
+                .collect::<Vec<_>>(),
+            vec![
+                ("neon-model".to_string(), "neon-a0".to_string()),
+                ("neon-model".to_string(), "neon-a1".to_string()),
+                ("neon-model".to_string(), "neon-a2".to_string()),
+            ]
+        );
+    }
+
+    fn contracts() -> Vec<routing::Contract> {
+        vec![
+            routing::Contract {
+                provider: "prov-neon".into(),
+                route: "neon".into(),
+                model: "neon-model".into(),
+                option_key: "thought_level".into(),
+                driver_kind: "antigravity".into(),
+            },
+            routing::Contract {
+                provider: "prov-open".into(),
+                route: "neon_opencode".into(),
+                model: "opencode-model".into(),
+                option_key: "variant".into(),
+                driver_kind: "opencode".into(),
+            },
+        ]
+    }
+
+    fn live(route: &str) -> Vec<String> {
+        match route {
+            "neon" => strings(&["neon-a", "neon-b", "neon-c"]),
+            _ => strings(&["opencode-a"]),
+        }
+    }
+
+    #[test]
+    fn untried_earlier_tiers_enforces_last_resort_order() {
+        let contracts = contracts();
+        let tried: Vec<(Option<String>, Option<String>)> = Vec::new();
+        assert_eq!(
+            untried_earlier_tiers(&contracts, 1, live, &tried),
+            strings(&[
+                "neon-model neon-a",
+                "neon-model neon-b",
+                "neon-model neon-c"
+            ])
+        );
+        let partial = vec![
+            (Some("neon-model".to_string()), Some("neon-a".to_string())),
+            (Some("neon-model".to_string()), Some("neon-b".to_string())),
+        ];
+        assert_eq!(
+            untried_earlier_tiers(&contracts, 1, live, &partial),
+            strings(&["neon-model neon-c"])
+        );
+
+        let exhausted = vec![
+            (Some("neon-model".to_string()), Some("neon-a".to_string())),
+            (Some("neon-model".to_string()), Some("neon-b".to_string())),
+            (Some("neon-model".to_string()), Some("neon-c".to_string())),
+        ];
+        assert!(untried_earlier_tiers(&contracts, 1, live, &exhausted).is_empty());
+
+        // A retry after an invalid-output row on the fallback stays unlocked:
+        // the earlier usage_limit rows remain inside the exhaustion window.
+        let mut rows = vec![
+            usage_row(
+                "plan",
+                "k",
+                "invalid",
+                "usage_limit",
+                "neon-model",
+                "neon-a",
+            ),
+            usage_row(
+                "plan",
+                "k",
+                "invalid",
+                "usage_limit",
+                "neon-model",
+                "neon-b",
+            ),
+            usage_row(
+                "plan",
+                "k",
+                "invalid",
+                "usage_limit",
+                "neon-model",
+                "neon-c",
+            ),
+            usage_row(
+                "plan",
+                "k",
+                "invalid",
+                "invalid output: bad json",
+                "opencode-model",
+                "opencode-a",
+            ),
+        ];
+        let tried = usage_limit_tried(&rows, -1, "plan", "k");
+        assert!(untried_earlier_tiers(&contracts, 1, live, &tried).is_empty());
+
+        // A safety refusal never logs usage_limit, so it never unlocks the fallback.
+        rows.push(usage_row(
+            "plan",
+            "k",
+            "blocked",
+            "safety refusal",
+            "neon-model",
+            "neon-a",
+        ));
+        let tried = usage_limit_tried(&rows, -1, "plan", "k");
+        assert_eq!(tried.len(), 3);
+        assert!(untried_earlier_tiers(&contracts, 1, live, &tried).is_empty());
+        let refused_rows = vec![usage_row(
+            "plan",
+            "k",
+            "blocked",
+            "safety refusal",
+            "neon-model",
+            "neon-a",
+        )];
+        let tried = usage_limit_tried(&refused_rows, -1, "plan", "k");
+        assert!(tried.is_empty());
+        assert_eq!(
+            untried_earlier_tiers(&contracts, 1, live, &tried),
+            strings(&[
+                "neon-model neon-a",
+                "neon-model neon-b",
+                "neon-model neon-c"
+            ])
+        );
+
+        // Zero live instances in every earlier tier unlocks the fallback at once.
+        let none = |_route: &str| -> Vec<String> { Vec::new() };
+        assert!(untried_earlier_tiers(&contracts, 1, none, &tried).is_empty());
+        // A primary run (index 0) has no earlier tier.
+        assert!(untried_earlier_tiers(&contracts, 0, live, &tried).is_empty());
+    }
+
+    #[test]
+    fn expected_efforts_and_packet_effort_value_cover_multi_tier_chains() {
+        let rcfg = routing::load(&skill()).expect("production routing");
+        assert_eq!(
+            expected_efforts(&rcfg, "plan", "medium", false, &[]),
+            Ok(strings(&["medium"]))
+        );
+        assert_eq!(
+            expected_efforts(
+                &rcfg,
+                "plan",
+                "medium",
+                false,
+                &strings(&["arch-trust-state"])
+            ),
+            Ok(strings(&["high"]))
+        );
+        assert_eq!(
+            expected_efforts(&rcfg, "security", "high", false, &[]),
+            Ok(strings(&["medium"]))
+        );
+        assert_eq!(
+            expected_efforts(&rcfg, "epoch", "high", false, &[]),
+            Ok(strings(&["high"]))
+        );
+        assert_eq!(
+            expected_efforts(&rcfg, "plan", "medium", true, &[]),
+            Ok(strings(&["medium"]))
+        );
+        assert_eq!(
+            expected_efforts(&rcfg, "review", "medium", true, &strings(&["diff-large"])),
+            Ok(strings(&["high"]))
+        );
+
+        // Distinct per-tier efforts stay in contract order without duplicates.
+        let mut alt = rcfg.clone();
+        alt["gates"]["plan"][1]["efforts"]["low"] = json!("high");
+        assert_eq!(
+            expected_efforts(&alt, "plan", "low", false, &[]),
+            Ok(strings(&["medium", "high"]))
+        );
+        alt["ui_gates"]["plan"][1]["efforts"]["low"] = json!("high");
+        assert_eq!(
+            expected_efforts(&alt, "plan", "low", true, &[]),
+            Ok(strings(&["medium", "high"]))
+        );
+
+        let temp = Temp::new("packet-effort-chains");
+        assert_eq!(
+            packet_effort_value(&skill(), &temp.path, "plan", "medium", false, ""),
+            Ok("medium".to_string())
+        );
+        assert_eq!(
+            packet_effort_value(
+                &skill(),
+                &temp.path,
+                "plan",
+                "medium",
+                false,
+                "arch-trust-state"
+            ),
+            Ok("high (arch-trust-state)".to_string())
+        );
+        assert_eq!(
+            packet_effort_value(&skill(), &temp.path, "review", "high", false, "diff-large"),
+            Ok("high (diff-large)".to_string())
+        );
+        assert_eq!(
+            packet_effort_value(&skill(), &temp.path, "security", "high", false, ""),
+            Ok("medium".to_string())
+        );
+        assert_eq!(
+            packet_effort_value(&skill(), &temp.path, "epoch", "high", false, ""),
+            Ok("high".to_string())
+        );
+        assert_eq!(
+            packet_effort_value(&skill(), &temp.path, "plan", "medium", true, ""),
+            Ok("medium".to_string())
+        );
+        assert_eq!(
+            packet_effort_value(&skill(), &temp.path, "review", "medium", true, "diff-large"),
+            Ok("high (diff-large)".to_string())
+        );
+        assert_eq!(
+            packet_effort_value(&skill(), &temp.path, "epoch", "high", true, ""),
+            Err("gate epoch has no ui route".to_string())
+        );
     }
 }

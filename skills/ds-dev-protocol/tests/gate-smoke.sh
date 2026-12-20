@@ -4,7 +4,7 @@
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P); GATE=$ROOT/scripts/gate.sh
 . "$(dirname "$0")/ds-skills-env.sh"; rt() { ds_skills routing --skill-dir "$ROOT" "$@"; }
-IFS=$'\t' read -r NP NR NM NO NDK <<< "$(rt gate-tsv plan)"; IFS=$'\t' read -r OP OR OM OO ODK <<< "$(rt gate-tsv review)"
+IFS=$'\t' read -r NP NR NM NO NDK <<< "$(rt gate-tsv plan | sed -n 1p)"; IFS=$'\t' read -r OP OR OM OO ODK <<< "$(rt gate-tsv review | sed -n 1p)"; IFS=$'\t' read -r FP FR FM FO FDK <<< "$(rt gate-tsv plan | sed -n 2p)"
 NEON_ALL=(neon-a neon-b neon-c); NEON_ACCT=${NEON_ALL[0]}; REV_ALL=("${NEON_ALL[@]}"); REV_ACCT=$NEON_ACCT
 export DEF_MODEL="$OM" DEF_INSTANCE="$REV_ACCT" DEF_OPTION="$OO" OR OM REV_ACCT
 caps() { local out='[]' spec model dk inst can
@@ -121,7 +121,6 @@ seed_epoch() { local key=$1 tier=$2 name="epoch-$1.json" target eff fs
   jq -cn --arg key "$key" --arg tier "$tier" --arg name "$name" --arg fs "$fs" --arg eff "$eff" --arg route "$OR" --arg model "$OM" --arg acct "$REV_ACCT" \
     '{ts:"2026-11-11T00:00:00Z",gate:"epoch",tier:$tier,round:1,key:$key,status:"ok",verdict:"pass",reason:"",file:$name,file_sha256:$fs,route:$route,model:$model,effort:$eff,engine:"t3-delegate",provenance_mode:"t3-verified",session_id:("seed-epoch-" + $key),parent_thread_id:"parent-1",account:$acct}' >> "$E/gates.log"
 }
-# --- plan: tier -> effort (low/medium medium, high high) ---
 for tier in low medium high; do want=$(rt effort plan "$tier")
   fresh; new_ev "pl-$tier"; printf 'facts body\n' > "$E/facts.md"; K=$(shasum -a 256 "$E/facts.md" | awk '{print $1}')
   pkt plan "$K"; rec_plan "$tier"; planenv "$want"; export FAKE_RECORD=$E/rec.json FAKE_EXECUTED="$NM-$want"; g "$E" plan "$tier" --record "$E/rec.json"
@@ -131,14 +130,12 @@ done; for spec in low:high high:high; do tier=${spec%%:*}; e=${spec##*:}
   chk "plan $tier rejects effort=$e exit2" bash -c "[ $GRC = 2 ] && tail -1 '$E/gates.log' | grep -q '\"status\": \"invalid\"' && ! ls '$E'/plan-*.json 2>/dev/null"; done
 fresh; new_ev plan-bad; printf 'facts body\n' > "$E/facts.md"; K=$(shasum -a 256 "$E/facts.md" | awk '{print $1}'); pkt plan "$K"; rec_plan medium; planenv "$(rt effort plan medium)"
 export FAKE_MODEL=gemini-4-pro FAKE_RECORD=$E/rec.json; g "$E" plan medium --record "$E/rec.json"; chk "plan model downgrade exit2" bash -c "[ $GRC = 2 ] && tail -1 '$E/gates.log' | grep -q '\"status\": \"invalid\"' && tail -1 '$E/gates.log' | grep -q 'child model' && ! ls '$E'/plan-*.json 2>/dev/null"
-# --- real T3 output shapes: t3_submit_output tool item and truncated assistant text with a continuation ---
 fresh; new_ev tool; printf 'facts body\n' > "$E/facts.md"; K=$(shasum -a 256 "$E/facts.md" | awk '{print $1}'); pkt plan "$K"; rec_plan medium; planenv "$(rt effort plan medium)"
 export FAKE_MODE=tool FAKE_RECORD=$E/rec.json; g "$E" plan medium --record "$E/rec.json"; chk "plan from t3_submit_output dynamic_tool completed exit0" bash -c "[ $GRC = 0 ] && test -s '$E/plan-$K.json'"
 fresh; new_ev trunc; printf 'facts body\n' > "$E/facts.md"; K=$(shasum -a 256 "$E/facts.md" | awk '{print $1}'); pkt plan "$K"; rec_plan medium; planenv "$(rt effort plan medium)"
 export FAKE_MODE=trunc FAKE_RECORD=$E/rec.json; g "$E" plan medium --record "$E/rec.json"; chk "plan from truncated assistant text + nextTextOffset continuation exit0" bash -c "[ $GRC = 0 ] && test -s '$E/plan-$K.json' && grep -q t3_thread_read '$T/t3.calls'"
 fresh; new_ev spoof; pkt review "$H" "$B"; rec_review review "$H" pass; revenv "$(rt effort review medium)"
 export FAKE_MODE=spoof FAKE_RECORD=$E/rec.json; g "$E" review medium --record "$E/rec.json"; chk "system_notice carrying the record is not accepted (spoof) exit2" bash -c "[ $GRC = 2 ] && tail -1 '$E/gates.log' | grep -q 'does not match the child thread output' && ! ls '$E'/review-*.json 2>/dev/null"
-# --- review: tier/trigger -> effort, security high, epoch tier effort ---
 fresh; new_ev rv; pkt review "$H" "$B"; rec_review review "$H" pass; revenv "$(rt effort review medium)"; export FAKE_RECORD=$E/rec.json; for tier in low medium high; do want=$(rt effort review "$tier"); fresh; revenv "$want"; export FAKE_RECORD=$E/rec.json
   g "$E" review "$tier" --record "$E/rec.json"
   chk "review $tier exit0 effort=$want" bash -c "[ $GRC = 0 ] && test -s '$E/review-$H.json' && tail -1 '$E/gates.log' | grep -q '\"effort\": \"$want\"' && tail -1 '$E/gates.log' | grep -q '\"route\": \"$OR\"' && tail -1 '$E/gates.log' | grep -q '\"engine\": \"t3-delegate\"'"
@@ -173,7 +170,6 @@ fresh; new_ev arp; pkt review "$H" "$B"; rec_review review "$H" pass; revenv "$(
 fresh; new_ev asf; pkt security "$H" "$B"; rec_review security "$H" pass; revenv high; export FAKE_RECORD=$E/rec.json; seed plan:medium:ok:pass: security:high:ok:fail:; g "$E" security high --record "$E/rec.json"; chk "security round 2 after a fail auto-enforces high + reactive-round" bash -c "[ $GRC = 0 ] && tail -1 '$E/gates.log' | grep -q '\"effort\": \"high\"' && tail -1 '$E/gates.log' | grep -q '\"effort_triggers\": \[\"reactive-round\"\]'"
 fresh; new_ev aer; seed_epoch e-a high; seed plan:medium:ok:pass:; pkt review "$H" "$B"; rec_review review "$H" pass; revenv high; export FAKE_RECORD=$E/rec.json; g "$E" review medium --record "$E/rec.json"; chk "review after an authorized epoch auto-enforces high + reactive-round" bash -c "[ $GRC = 0 ] && tail -1 '$E/gates.log' | grep -q '\"effort\": \"high\"' && tail -1 '$E/gates.log' | grep -q '\"effort_triggers\": \[\"reactive-round\"\]'"
 fresh; new_ev bo; pkt review "$H" "$B"; rec_review review "$H" pass; revenv "$(rt effort review medium)"; export FAKE_OPTION=other FAKE_RECORD=$E/rec.json; g "$E" review medium --record "$E/rec.json"; chk "blank/omitted target.options.<option_key> exit2 names target.options.<option>=medium" bash -c "[ $GRC = 2 ] && tail -1 '$E/gates.log' | grep -q 'target.options.$OO=medium'"
-# --- provenance / effort / tree refusals ---
 fresh; new_ev ef; pkt review "$H" "$B"; rec_review review "$H" pass; export FAKE_RECORD=$E/rec.json; for e in low xhigh max ultrathink; do fresh; revenv "$e"; export FAKE_RECORD=$E/rec.json
   g "$E" review medium --record "$E/rec.json"
   chk "child effort $e exit2" bash -c "[ $GRC = 2 ] && tail -1 '$E/gates.log' | grep -q '\"status\": \"invalid\"' && tail -1 '$E/gates.log' | grep -q 'child $OO'"
@@ -187,7 +183,6 @@ fresh; revenv "$(rt effort review medium)" "$OM" neon-a; export FAKE_RECORD=$E/r
 fresh; revenv "$(rt effort review medium)"; export FAKE_RECORD=$E/rec.json FAKE_CAPS=error; g "$E" review medium --record "$E/rec.json"; chk "capabilities unavailable exit2 no file" bash -c "[ $GRC = 2 ] && tail -1 '$E/gates.log' | grep -q 'orchestrator_capabilities' && ! ls '$E'/review-*.json 2>/dev/null"
 fresh; revenv "$(rt effort review medium)"; export FAKE_RECORD=$E/rec.json FAKE_CAPS=badjson; g "$E" review medium --record "$E/rec.json"; chk "malformed capabilities exit2 no traceback" bash -c "[ $GRC = 2 ] && ! grep -q Traceback '$T/out'"
 fresh; revenv "$(rt effort review medium)"; export FAKE_RECORD=$E/rec.json; export FAKE_EXECUTED=gemini-4-pro; g "$E" review medium --record "$E/rec.json"; chk "recentRuns executedModel downgrade exit2" bash -c "[ $GRC = 2 ] && tail -1 '$E/gates.log' | grep -q 'executed model'"
-# --- the Neon route's executedModel carries the exact model-{effort} pair; only a matching pair is accepted ---
 fresh; new_ev aex; printf 'facts body\n' > "$E/facts.md"; K=$(shasum -a 256 "$E/facts.md" | awk '{print $1}'); pkt plan "$K"; rec_plan medium; planenv "$(rt effort plan medium)"; export FAKE_RECORD=$E/rec.json
 for v in "$NM-low" "$NM-high" "gemini-4-pro-$(rt effort plan medium)"; do export FAKE_EXECUTED="$v"; g "$E" plan medium --record "$E/rec.json"; chk "Neon executedModel $v exit2" bash -c "[ $GRC = 2 ] && tail -1 '$E/gates.log' | grep -q 'executed model is' && ! ls '$E'/plan-*.json 2>/dev/null"; done
 fresh; new_ev mrun; pkt review "$H" "$B"; rec_review review "$H" pass; revenv "$(rt effort review medium)"; export FAKE_RECORD=$E/rec.json FAKE_RUNS='[{"runId": "run-2", "status": "completed", "executedModel": "gemini-4-pro"}, {"runId": "run-1", "status": "completed", "executedModel": "'"$OM"'"}]'
@@ -202,7 +197,6 @@ fresh; new_ev pc; pkt review "$H" "$B"; rec_review review "$H" pass; revenv "$(r
 g "$E" review medium --record "$E/rec.json"; chk "record differing from child output exit2" bash -c "[ $GRC = 2 ] && tail -1 '$E/gates.log' | grep -q 'does not match the child thread output'"
 fresh; new_ev base; pkt review "$H" "$B"; rec_review review "$H" pass; revenv "$(rt effort review medium)"; export FAKE_RECORD=$E/rec.json; for b in main HEAD~1; do fresh; revenv "$(rt effort review medium)"; export FAKE_RECORD=$E/rec.json; g "$E" review medium --record "$E/rec.json" --base "$b"
   chk "--base $b exit2 no t3" bash -c "[ $GRC = 2 ] && [ ! -s '$T/t3.calls' ] && grep -q 'origin/' '$T/out'"; done
-# --- safety refusal fail-closed on every gate, usage_limit and normal 'cyber' prose ---
 fresh; new_ev cy; pkt review "$H" "$B"; rec_review review "$H" pass; revenv "$(rt effort review medium)"; export FAKE_RECORD=$E/rec.json FAKE_ERR='{"stop_reason": "refusal"}'
 g "$E" review medium --record "$E/rec.json"; chk "reviewer stop_reason refusal exit3 blocked safety refusal" bash -c "[ $GRC = 3 ] && tail -1 '$E/gates.log' | grep -q '\"status\": \"blocked\"' && tail -1 '$E/gates.log' | grep -q '\"reason\": \"safety refusal\"' && tail -1 '$E/gates.log' | grep -q '\"driver_kind\": \"$NDK\"' && ! ls '$E'/review-*.json 2>/dev/null"
 fresh; new_ev rf2; pkt review "$H" "$B"; rec_review review "$H" pass; revenv "$(rt effort review medium)"
@@ -214,16 +208,13 @@ fresh; new_ev prose; pkt review "$H" "$B"; rec_review review "$H" pass; revenv "
 fresh; new_ev prosep; printf 'facts body\n' > "$E/facts.md"; K=$(shasum -a 256 "$E/facts.md" | awk '{print $1}'); pkt plan "$K"; rec_plan medium; planenv "$(rt effort plan medium)"; export FAKE_MODE=prose FAKE_RECORD=$E/rec.json
 g "$E" plan medium --record "$E/rec.json"; chk "normal text mentioning 'cyber' does not false-positive on plan" bash -c "[ $GRC = 0 ] && test -s '$E/plan-$K.json'"
 fresh; new_ev dn; pkt review "$H" "$B"; rec_review review "$H" pass; revenv "$(rt effort review medium)"; export FAKE_RECORD=$E/rec.json FAKE_NOTICE='tool permission declined'; g "$E" review medium --record "$E/rec.json"; chk "reviewer notice with 'declined' is not a cyber refusal" bash -c "[ $GRC = 0 ] && test -s '$E/review-$H.json'"
-# --- verdict integrity: pass with an Important finding ---
 fresh; new_ev vp; pkt review "$H" "$B"; rec_review review "$H" pass '[{"severity":"important","location":"g.txt:1","failure_scenario":"s","evidence":"e"}]'
 revenv "$(rt effort review medium)"; export FAKE_RECORD=$E/rec.json; g "$E" review medium --record "$E/rec.json"; chk "verdict pass with an Important finding exit2" bash -c "[ $GRC = 2 ] && tail -1 '$E/gates.log' | grep -q 'Important finding' && ! ls '$E'/review-*.json 2>/dev/null"
 fresh; new_ev vp2; pkt review "$H" "$B"; rec_review review "$H" pass '[{"severity":"important","location":"g.txt:1","failure_scenario":"s","evidence":"e"}]'; revenv "$(rt effort review medium)"; export FAKE_RECORD=$E/rec.json; g "$E" review medium --record "$E/rec.json"; rc1=$GRC
 g "$E" review medium --record "$E/rec.json"; chk "verdict pass with an Important finding twice escalates to blocked exit3" bash -c "[ $rc1 = 2 ] && [ $GRC = 3 ] && tail -1 '$E/gates.log' | grep -q '\"status\": \"blocked\"' && tail -1 '$E/gates.log' | grep -q 'invalid output after retry'"
-# --- log_metrics: review and security findings.jsonl ---
 fresh; new_ev met; pkt review "$H" "$B"; rec_review review "$H" pass '[{"severity":"nit","location":"g.txt:1","failure_scenario":"s","evidence":"e"}]'; revenv "$(rt effort review medium)"; export FAKE_RECORD=$E/rec.json
 g "$E" review medium --record "$E/rec.json"; rc1=$GRC; pkt security "$H" "$B"; rec_review security "$H" fail '[{"severity":"important","location":"g.txt:1","failure_scenario":"s","evidence":"e"}]'; fresh; revenv "$(rt effort security high)"; export FAKE_RECORD=$E/rec.json
 g "$E" security high --record "$E/rec.json"; chk "log_metrics findings.jsonl review+security" bash -c "[ $rc1 = 0 ] && [ $GRC = 1 ] && [ \$(grep -c '\"class\": \"review\"' '$XDG_STATE_HOME/review-metrics/findings.jsonl') = 1 ] && [ \$(grep -c '\"class\": \"security\"' '$XDG_STATE_HOME/review-metrics/findings.jsonl') = 1 ] && grep -q '\"severity\": \"Important\"' '$XDG_STATE_HOME/review-metrics/findings.jsonl'"
-# --- round caps ---
 fresh; new_ev cap; pkt review "$H" "$B"; rec_review review "$H" pass; revenv "$(rt effort review medium)"; export FAKE_RECORD=$E/rec.json
 seed review:medium:ok:pass: review:medium:ok:pass: review:medium:ok:pass:; g "$E" review medium --record "$E/rec.json"; chk "3-round cap exit4 no t3" bash -c "[ $GRC = 4 ] && tail -1 '$E/gates.log' | grep -q '\"status\": \"cap\"' && [ ! -s '$T/t3.calls' ]"
 seed plan:medium:ok:pass:; fresh; revenv "$(rt effort review medium)"; export FAKE_RECORD=$E/rec.json; g "$E" review medium --record "$E/rec.json"; chk "ok plan resets the round cap" test "$GRC" = 0
@@ -231,7 +222,6 @@ fresh; new_ev cap6; pkt review "$H" "$B"; rec_review review "$H" pass; revenv "$
 g "$E" review medium --record "$E/rec.json"; chk "6-round epoch cap exit3 blocked" bash -c "[ $GRC = 3 ] && tail -1 '$E/gates.log' | grep -q '\"status\": \"blocked\"' && tail -1 '$E/gates.log' | grep -q 'round cap after re-plan' && [ ! -s '$T/t3.calls' ]"
 fresh; new_ev cap6p; pkt review "$H" "$B"; rec_review review "$H" pass; revenv "$(rt effort review medium)"; export FAKE_RECORD=$E/rec.json; seed review:medium:ok:pass: review:medium:ok:pass: review:medium:ok:pass: review:medium:ok:pass: review:medium:ok:pass: review:medium:ok:pass: plan:medium:ok:pass:
 g "$E" review medium --record "$E/rec.json"; chk "6 ok rounds plus a later plan still exit3 blocked" bash -c "[ $GRC = 3 ] && tail -1 '$E/gates.log' | grep -q 'round cap after re-plan' && [ ! -s '$T/t3.calls' ]"
-# --- epoch: needs a block, tier, pass/fail/ceiling ---
 epk() { printf 'request %s\n' "$1" > "$E/epoch.md"; K=$(shasum -a 256 "$E/epoch.md" | awk '{print $1}'); { printf 'Gate: epoch\nkey: %s\nhead: %s\nTier: low\nTier: medium\nTier: high\n' "$K" "$H"; cat "$E/epoch.md"; } > "$E/packet-epoch.md"; }
 blk() { seed review:"$1":ok:pass: review:"$1":ok:pass: review:"$1":ok:pass: plan:"$1":ok:pass: review:"$1":ok:pass: review:"$1":ok:pass: review:"$1":ok:pass: "review:$1:blocked::round cap after re-plan"; }
 fresh; new_ev e0; epk a; rec_review epoch "$K" pass; revenv "$EH"; export FAKE_RECORD=$E/rec.json; g "$E" epoch high --record "$E/rec.json"; chk "epoch without round-cap block exit2" bash -c "[ $GRC = 2 ] && tail -1 '$E/gates.log' | grep -q '\"status\": \"invalid\"' && [ ! -s '$T/t3.calls' ]"
@@ -324,8 +314,35 @@ rec_review review "$H" pass; revenv "$(rt effort review medium)"; export FAKE_RE
 fresh; new_ev bpt; printf 'facts body\n' > "$E/facts.md"; K=$(shasum -a 256 "$E/facts.md" | awk '{print $1}'); bp plan medium --high-effort arch-trust-state; r1=$?; gaterun "$E" plan medium --preflight --high-effort arch-trust-state; r2=$GRC; rec_plan medium; planenv high; export FAKE_RECORD=$E/rec.json; g "$E" plan medium --record "$E/rec.json" --high-effort arch-trust-state; chk "build-packet --high-effort binds through gate.sh preflight and record" bash -c "[ $r1 = 0 ] && grep -q '^Effort: high (arch-trust-state)$' '$E/packet-plan.md' && [ $r2 = 0 ] && [ $GRC = 0 ] && test -s '$E/plan-$K.json'"
 fresh; new_ev bptn; printf 'facts body\n' > "$E/facts.md"; bp plan medium --trigger; r3=$?; chk "build-packet rejects removed --trigger exit2 with no packet" bash -c "[ $r3 = 2 ] && ! ls '$E'/packet-*.md 2>/dev/null"
 fresh; new_ev brt; seed plan:medium:ok:pass: review:medium:ok:fail:; bp review medium --base origin/main; r1=$?; gaterun "$E" review medium --preflight; r2=$GRC; rec_review review "$H" pass; revenv high; export FAKE_RECORD=$E/rec.json; g "$E" review medium --record "$E/rec.json"; chk "round-2 reactive build-packet binds through gate.sh preflight and record" bash -c "[ $r1 = 0 ] && grep -q '^Effort: high (reactive-round)$' '$E/packet-review.md' && [ $r2 = 0 ] && [ $GRC = 0 ] && tail -1 '$E/gates.log' | grep -q '\"effort_triggers\": \[\"reactive-round\"\]'"
-printf '#!/bin/sh\necho 4\n' > "$T/old-ds"; chmod +x "$T/old-ds"; fresh; new_ev bpds; ( DS_SKILLS_BIN="$T/old-ds" bp plan medium ); r1=$?; cp "$T/out" "$T/o1"; ( DS_SKILLS_BIN="$T/no-ds" bp plan medium ); r2=$?; cp "$T/out" "$T/o2"
-chk "build-packet contract-4/missing ds-skills exit2 forwards the message once, no packet, no blank line" bash -c "[ $r1 = 2 ] && [ $r2 = 2 ] && [ ! -e '$E/packet-plan.md' ] && [ \$(grep -cF 'build-packet: ds-skills missing or older than contract 5' '$T/o1') = 1 ] && [ \$(grep -cF 'build-packet: ds-skills missing or older than contract 5' '$T/o2') = 1 ] && ! grep -qE '^build-packet: *\$' '$T/o1' '$T/o2'"
+# --- ordered gate chains: neon_opencode is last-resort only ---
+uloc() { printf '{"gate":"%s","key":"%s","status":"invalid","reason":"usage_limit","model":"%s","account":"%s","route":"%s","tier":"medium","session_id":"seed-ul-%s-%s"}\n' "$1" "$2" "$NM" "$3" "$NR" "$1" "$3" >> "$E/gates.log"; }
+ocenv() { export FAKE_OPTION="$FO" FAKE_MODEL="$FM" FAKE_INSTANCE="${2:-oc-a}" FAKE_EFFORT="$1"; }
+plan_ev() { fresh; new_ev "$1"; printf 'facts body\n' > "$E/facts.md"; K=$(shasum -a 256 "$E/facts.md" | awk '{print $1}'); pkt plan "$K"; rec_plan medium; export FAKE_RECORD=$E/rec.json; }
+ALLCAPS=$(caps "$NM|$NDK|${NEON_ALL[0]}" "$NM|$NDK|${NEON_ALL[1]}" "$NM|$NDK|${NEON_ALL[2]}" "$FM|$FDK|oc-a" "$FM|$FDK|oc-b"); export ALLCAPS
+plan_ev oc-pre; export FAKE_CAPS="$ALLCAPS"; ocenv medium; g "$E" plan medium --record "$E/rec.json"
+chk "premature neon_opencode rejected last-resort only exit2 no gate file" bash -c "[ $GRC = 2 ] && tail -1 '$E/gates.log' | grep -q 'last-resort only' && tail -1 '$E/gates.log' | grep -q '\"status\": \"invalid\"' && ! ls '$E'/plan-*.json 2>/dev/null"
+plan_ev oc-part; export FAKE_CAPS="$ALLCAPS"; uloc plan "$K" "${NEON_ALL[0]}"; uloc plan "$K" "${NEON_ALL[1]}"; ocenv medium; g "$E" plan medium --record "$E/rec.json"
+chk "partial primary exhaustion rejects neon_opencode naming the untried primary" bash -c "[ $GRC = 2 ] && tail -1 '$E/gates.log' | jq -r .reason | grep -q 'last-resort only' && tail -1 '$E/gates.log' | jq -r .reason | grep -q '${NEON_ALL[2]}' && ! tail -1 '$E/gates.log' | jq -r .reason | grep -q '${NEON_ALL[0]}' && ! ls '$E'/plan-*.json 2>/dev/null"
+plan_ev oc-fo; export FAKE_CAPS="$ALLCAPS" FAKE_ERR='{"error":"usage_limit"}'; for i in 0 1 2; do planenv "$(rt effort plan medium)"; export FAKE_INSTANCE="${NEON_ALL[$i]}"; g "$E" plan medium --record "$E/rec.json"; done
+chk "full primary exhaustion prints opencode fallback model" bash -c "[ $GRC = 2 ] && grep -q 'oc-a' '$T/out' && grep -q '$FM' '$T/out'"
+unset FAKE_ERR; ocenv "$(rt effort plan medium)"; g "$E" plan medium --record "$E/rec.json"
+chk "neon_opencode plan accepted after primary exhaustion with variant=medium" bash -c "[ $GRC = 0 ] && test -s '$E/plan-$K.json' && tail -1 '$E/gates.log' | grep -q '\"route\": \"$FR\"' && tail -1 '$E/gates.log' | grep -q '\"model\": \"$FM\"' && tail -1 '$E/gates.log' | grep -q '\"effort\": \"medium\"' && tail -1 '$E/gates.log' | grep -q '\"driver_kind\": \"$FDK\"'"
+plan_ev oc-foh; export FAKE_CAPS="$ALLCAPS"; for a in "${NEON_ALL[@]}"; do uloc plan "$K" "$a"; done; ocenv "$(rt effort plan medium 1)"; g "$E" plan medium --high-effort arch-trust-state --record "$E/rec.json"
+chk "neon_opencode plan runs at high with --high-effort" bash -c "[ $GRC = 0 ] && tail -1 '$E/gates.log' | grep -q '\"effort\": \"high\"' && tail -1 '$E/gates.log' | grep -q '\"route\": \"$FR\"'"
+fresh; new_ev oc-ep; blk high; epk a; rec_review epoch "$K" pass; export FAKE_CAPS="$ALLCAPS" FAKE_RECORD=$E/rec.json; for a in "${NEON_ALL[@]}"; do uloc epoch "$K" "$a"; done; ocenv "$EH"; g "$E" epoch high --record "$E/rec.json"
+chk "neon_opencode epoch fallback runs at high effort" bash -c "[ $GRC = 0 ] && test -s '$E/epoch-$K.json' && tail -1 '$E/gates.log' | grep -q '\"effort\": \"$EH\"' && tail -1 '$E/gates.log' | grep -q '\"route\": \"$FR\"'"
+plan_ev oc-bad; export FAKE_CAPS="$ALLCAPS"; for a in "${NEON_ALL[@]}"; do uloc plan "$K" "$a"; done; ocenv t3:default; g "$E" plan medium --record "$E/rec.json"
+chk "neon_opencode rejects variant=t3:default exit2" bash -c "[ $GRC = 2 ] && tail -1 '$E/gates.log' | grep -q 'child $FO' && ! ls '$E'/plan-*.json 2>/dev/null"
+ocenv "$(rt effort plan medium)"; export FAKE_EXECUTED="$FM-$(rt effort plan medium)"; g "$E" plan medium --record "$E/rec.json"
+chk "neon_opencode rejects suffixed executedModel exit2" bash -c "[ $GRC = 2 ] && tail -1 '$E/gates.log' | grep -q 'executed model is' && ! ls '$E'/plan-*.json 2>/dev/null"
+plan_ev oc-zero; export FAKE_CAPS=$(caps "$FM|$FDK|oc-a" "$FM|$FDK|oc-b"); ocenv "$(rt effort plan medium)"; g "$E" plan medium --record "$E/rec.json"
+chk "zero live primary instances accept neon_opencode exit0" bash -c "[ $GRC = 0 ] && test -s '$E/plan-$K.json' && tail -1 '$E/gates.log' | grep -q '\"route\": \"$FR\"'"
+plan_ev oc-block; export FAKE_CAPS="$ALLCAPS" FAKE_ERR='{"error":"usage_limit"}'; for a in "${NEON_ALL[@]}"; do uloc plan "$K" "$a"; done; ocenv "$(rt effort plan medium)"; g "$E" plan medium --record "$E/rec.json"; r1=$GRC; cp "$T/out" "$T/oc1"; ocenv "$(rt effort plan medium)" oc-b; g "$E" plan medium --record "$E/rec.json"
+chk "primary + neon_opencode usage_limit blocks exit3" bash -c "[ $r1 = 2 ] && [ $GRC = 3 ] && tail -1 '$E/gates.log' | grep -q '$FM quota exhausted on every live instance' && tail -1 '$E/gates.log' | grep -q '\"status\": \"blocked\"' && grep -q 'oc-b' '$T/oc1' && ! ls '$E'/plan-*.json 2>/dev/null"
+plan_ev oc-sr; export FAKE_CAPS="$ALLCAPS"; planenv "$(rt effort plan medium)"; export FAKE_ERR='{"stop_reason":"refusal"}'; g "$E" plan medium --record "$E/rec.json"; r1=$GRC; unset FAKE_ERR; ocenv "$(rt effort plan medium)"; g "$E" plan medium --record "$E/rec.json"
+chk "safety refusal on primary exits3 and never unlocks neon_opencode" bash -c "[ $r1 = 3 ] && [ $GRC = 2 ] && grep -q '\"reason\": \"safety refusal\"' '$E/gates.log' && tail -1 '$E/gates.log' | grep -q 'last-resort only' && ! ls '$E'/plan-*.json 2>/dev/null"
+printf '#!/bin/sh\necho 5\n' > "$T/old-ds"; chmod +x "$T/old-ds"; fresh; new_ev bpds; ( DS_SKILLS_BIN="$T/old-ds" bp plan medium ); r1=$?; cp "$T/out" "$T/o1"; ( DS_SKILLS_BIN="$T/no-ds" bp plan medium ); r2=$?; cp "$T/out" "$T/o2"
+chk "build-packet contract-5/missing ds-skills exit2 forwards the message once, no packet, no blank line" bash -c "[ $r1 = 2 ] && [ $r2 = 2 ] && [ ! -e '$E/packet-plan.md' ] && [ \$(grep -cF 'build-packet: ds-skills missing or older than contract 6' '$T/o1') = 1 ] && [ \$(grep -cF 'build-packet: ds-skills missing or older than contract 6' '$T/o2') = 1 ] && ! grep -qE '^build-packet: *\$' '$T/o1' '$T/o2'"
 # --- local preflight: preconditions without T3, gates.log or a record ---
 fresh; new_ev pf; pkt review "$H" "$B"; rec_review review "$H" pass; revenv "$(rt effort review medium)"; export FAKE_RECORD=$E/rec.json; gaterun "$E" review medium --preflight; r1=$GRC; chk "preflight on a clean tree and valid packet exits 0, no t3 calls, no gates.log" bash -c "[ $r1 = 0 ] && [ ! -s '$T/t3.calls' ] && [ ! -e '$E/gates.log' ]"
 printf 'b\n' >> "$R/f.txt"; gaterun "$E" review medium --preflight; r2=$GRC; git -C "$R" checkout -q -- f.txt; chk "preflight on a dirty tree exits 2, no t3 calls, no gates.log" bash -c "[ $r2 = 2 ] && [ ! -s '$T/t3.calls' ] && [ ! -e '$E/gates.log' ]"

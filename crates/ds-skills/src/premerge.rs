@@ -634,7 +634,7 @@ impl Evidence {
             {
                 return Some("epoch tier is below the task tier".to_string());
             }
-            let wanted = self.routed_effort(gate, epoch_tier, false, false, None);
+            let wanted = self.routed_effort(gate, epoch_tier, false, false, Some(&hit.route));
             return if row.get("effort").and_then(Value::as_str) == wanted.as_deref() {
                 None
             } else {
@@ -1650,5 +1650,175 @@ mod tests {
     #[test]
     fn accepts_a_refusal_after_an_active_epoch_reset() {
         assert!(evidence(4, Some(4)).is_agent_config_low_review_refusal(5, &refusal()));
+    }
+    fn production_cfg() -> Value {
+        routing::load(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join("skills/ds-dev-protocol"),
+        )
+        .expect("production routing.json")
+    }
+
+    fn production_evidence() -> Evidence {
+        let mut ev = evidence(-1, None);
+        ev.cfg = production_cfg();
+        ev.tier = "high".to_string();
+        ev.task_rank = 2;
+        ev
+    }
+
+    fn opencode_row(gate: &str, tier: &str, effort: &str, ui: Option<bool>) -> Value {
+        let mut row = serde_json::json!({
+            "ts": "2026-11-11T00:00:00Z",
+            "engine": "t3-delegate",
+            "provenance_mode": "t3-verified",
+            "gate": gate,
+            "tier": tier,
+            "route": "neon_opencode",
+            "model": "google-ai-plan/gemini-4-neon",
+            "effort": effort,
+            "session_id": "child-1",
+            "parent_thread_id": "parent-1",
+            "account": "opencode-a",
+            "driver_kind": "opencode",
+            "status": "ok",
+            "verdict": "pass"
+        });
+        if let Some(ui) = ui {
+            row["ui"] = Value::Bool(ui);
+        }
+        row
+    }
+
+    #[test]
+    fn prov_accepts_t3_verified_neon_opencode_rows_on_every_gate() {
+        let ev = production_evidence();
+        assert_eq!(
+            ev.prov(
+                &opencode_row("plan", "medium", "medium", None),
+                "plan",
+                Some("medium"),
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            ev.prov(
+                &opencode_row("plan", "medium", "high", Some(true)),
+                "plan",
+                Some("medium"),
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            ev.prov(
+                &opencode_row("review", "high", "medium", None),
+                "review",
+                Some("high"),
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            ev.prov(
+                &opencode_row("review", "medium", "medium", Some(true)),
+                "review",
+                Some("medium"),
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            ev.prov(
+                &opencode_row("security", "high", "medium", None),
+                "security",
+                Some("high"),
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            ev.prov(
+                &opencode_row("epoch", "high", "high", None),
+                "epoch",
+                None,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            ev.prov(
+                &opencode_row("epoch", "medium", "high", None),
+                "epoch",
+                Some("medium"),
+                false
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn prov_rejects_neon_opencode_with_wrong_driver_model_or_effort() {
+        let ev = production_evidence();
+        for gate in ["plan", "review", "security", "epoch"] {
+            let tier = if gate == "plan" { "medium" } else { "high" };
+            let effort = if gate == "epoch" { "high" } else { "medium" };
+            let good = opencode_row(gate, tier, effort, None);
+            assert_eq!(ev.prov(&good, gate, Some(tier), false), None, "{gate} good");
+
+            let mut row = good.clone();
+            row["driver_kind"] = Value::from("antigravity");
+            assert!(
+                ev.prov(&row, gate, Some(tier), false)
+                    .is_some_and(|reason| reason.contains("driver_kind")),
+                "{gate} driver_kind"
+            );
+
+            let mut row = good.clone();
+            row["model"] = Value::from("gemini-4-neon");
+            assert!(
+                ev.prov(&row, gate, Some(tier), false)
+                    .is_some_and(|reason| reason.contains("not one of")),
+                "{gate} model"
+            );
+
+            for bad in ["low", "xhigh", "t3:default"] {
+                let mut row = good.clone();
+                row["effort"] = Value::from(bad);
+                assert!(
+                    ev.prov(&row, gate, Some(tier), false).is_some(),
+                    "{gate} effort {bad}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prov_epoch_resolves_the_hit_route_effort() {
+        let mut ev = production_evidence();
+        ev.cfg["gates"]["epoch"][0]["efforts"] =
+            serde_json::json!({"medium": "medium", "high": "medium"});
+        ev.cfg["gates"]["epoch"][1]["efforts"] =
+            serde_json::json!({"medium": "high", "high": "high"});
+        ev.tier = "medium".to_string();
+        ev.task_rank = 1;
+        let fallback = opencode_row("epoch", "medium", "high", None);
+        assert_eq!(
+            ev.prov(&fallback, "epoch", Some("medium"), false),
+            None,
+            "fallback route epoch must use its own effort"
+        );
+        let mut primary = fallback.clone();
+        primary["route"] = Value::from("neon");
+        primary["model"] = Value::from("gemini-4-neon");
+        primary["driver_kind"] = Value::from("antigravity");
+        primary["effort"] = Value::from("medium");
+        assert_eq!(
+            ev.prov(&primary, "epoch", Some("medium"), false),
+            None,
+            "primary route epoch uses the primary effort"
+        );
     }
 }
