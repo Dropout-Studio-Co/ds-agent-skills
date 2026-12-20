@@ -127,7 +127,7 @@ chk "routing.json contract" jq -e '
   (.routes.neon_opencode|has("model_id") or has("max_cost_usd") or has("executed_model_suffix")|not)
 ' "$ROOT/routing.json"
 chk "routing derives roles" bash -c '
-  S() { ds_skills routing --skill-dir "$1" "${@:2}"; }
+  S() { local d=$1; shift; ds_skills routing --skill-dir "$d" "$@"; }
   IFS=$'"'"'\t'"'"' read -r IR IP IM IMDL IE IPIN IDK ICM <<< "$(S "$1" impl-tsv)"
   IFS=$'"'"'\t'"'"' read -r CP CR CM CO CE CL CDK <<< "$(S "$1" conductor-tsv | sed -n 1p)"
   IFS=$'"'"'\t'"'"' read -r GP GR GM GO GDK <<< "$(S "$1" gate-tsv plan | sed -n 1p)"
