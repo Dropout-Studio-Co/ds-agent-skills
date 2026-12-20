@@ -473,6 +473,85 @@ fn setup_evid(temp: &Temp, name: &str) -> PathBuf {
     evid
 }
 
+fn standard_plan_review(
+    repo: &Repo,
+    evid: &Path,
+    routes: &Routes,
+    tier: &str,
+    g: &str,
+    review_findings: &Value,
+) -> String {
+    let facts_sha = sha_file(&evid.join("facts.md"));
+    let plan = gate_row(
+        Some(repo),
+        evid,
+        routes,
+        "plan",
+        tier,
+        &facts_sha,
+        "ok",
+        "pass",
+        &json!([]),
+        "2026-11-02T00:00:00Z",
+        Some(&facts_sha),
+    );
+    let plan_sha = plan["file_sha256"].as_str().unwrap().to_string();
+    impl_row(
+        evid,
+        "main",
+        "done",
+        &plan_sha,
+        "2026-11-02T12:00:00Z",
+        &["src/a.txt"],
+    );
+    gate_row(
+        Some(repo),
+        evid,
+        routes,
+        "review",
+        tier,
+        g,
+        "ok",
+        "pass",
+        review_findings,
+        "2026-11-04T00:00:00Z",
+        None,
+    );
+    if tier == "high" {
+        gate_row(
+            Some(repo),
+            evid,
+            routes,
+            "security",
+            "high",
+            g,
+            "ok",
+            "pass",
+            &json!([]),
+            "2026-11-04T01:00:00Z",
+            None,
+        );
+    }
+    plan_sha
+}
+
+fn write_polish_file(evid: &Path, h: &str, g: &str) {
+    fs::write(
+        evid.join(format!("polish-nits-{h}.md")),
+        format!("Base-Gate-Head: {g}\nHead: {h}\nChecks: cargo test\nNits-Verified: all fixed\n"),
+    )
+    .expect("polish file");
+}
+
+fn nit_finding(location: &str) -> Value {
+    json!([{
+        "severity": "nit",
+        "location": location,
+        "failure_scenario": "s",
+        "evidence": "e"
+    }])
+}
+
 #[test]
 fn contract_is_seven_and_reference_documents_it() {
     let (code, stdout, _) = run_command(binary(), &["--contract"], &repo_root(), &[]);
@@ -1176,7 +1255,6 @@ fn polish_nits_carry_happy_path_and_fail_closed_boundaries() {
     )
     .expect("polish file");
     assert_refused("security nit", &high_nits, "high", "security at");
-    let _ = high_nits;
 
     // A polish file missing Nits-Verified or with a wrong base is refused.
     let bad_file = setup("bad-file", &nit, "medium", &["src/a.txt"]);
@@ -1308,75 +1386,323 @@ fn polish_nits_carry_happy_path_and_fail_closed_boundaries() {
     assert!(output.contains("polish-nits carry refused"), "{output}");
     assert!(output.contains("outside the gated diff"), "{output}");
 
-    // Lockfiles are always refused and Low tier also refuses .github/ changes.
+    // Lockfiles are always refused.
     let lock_repo = Repo::new(&temp, "lock");
     let lock_g = lock_repo.feature_commit(
+        &[("bun.lock", "lock-v1\n"), ("src/a.txt", "v1\n")],
+        "2026-11-03T00:00:00Z",
+        "g",
+    );
+    let lock_h =
+        lock_repo.feature_commit(&[("bun.lock", "lock-v2\n")], "2026-11-07T00:00:00Z", "h");
+    let evid = setup_evid(&temp, "lock-medium");
+    let plan_sha = standard_plan_review(
+        &lock_repo,
+        &evid,
+        &routes,
+        "medium",
+        &lock_g,
+        &nit_finding("src/a.txt:1"),
+    );
+    impl_row(
+        &evid,
+        "polish-nits",
+        "done",
+        &plan_sha,
+        "2026-11-08T00:00:00Z",
+        &["bun.lock"],
+    );
+    write_polish_file(&evid, &lock_h, &lock_g);
+    let (code, output) =
+        premerge_evidence(&lock_repo.repo, &evid, &lock_h, "medium", "main", "repo");
+    assert!(!passes(code, &output), "{output}");
+    assert!(output.contains("polish-nits carry refused"), "{output}");
+    assert!(output.contains("bun.lock is a lockfile"), "{output}");
+}
+
+#[test]
+fn polish_nits_carry_blocks_renames_package_manifests_and_bad_keys() {
+    let temp = Temp::new("polish-rename");
+    let routes = Routes::load();
+
+    // A lockfile renamed onto a nit-location path is refused: `--no-renames`
+    // exposes the deleted lockfile path.
+    let repo = Repo::new(&temp, "rename-lock");
+    let g = repo.feature_commit(
+        &[("bun.lock", "lock-content\n"), ("src/a.txt", "v1\n")],
+        "2026-11-03T00:00:00Z",
+        "g",
+    );
+    fs::remove_file(repo.repo.join("bun.lock")).expect("remove lock");
+    fs::create_dir_all(repo.repo.join("src")).expect("src");
+    let h = repo.feature_commit(
+        &[("src/new.txt", "lock-content\n")],
+        "2026-11-07T00:00:00Z",
+        "h",
+    );
+    let evid = setup_evid(&temp, "rename-lock-evid");
+    let plan_sha = standard_plan_review(
+        &repo,
+        &evid,
+        &routes,
+        "medium",
+        &g,
+        &nit_finding("src/new.txt:1"),
+    );
+    impl_row(
+        &evid,
+        "polish-nits",
+        "done",
+        &plan_sha,
+        "2026-11-08T00:00:00Z",
+        &["src/new.txt", "bun.lock"],
+    );
+    write_polish_file(&evid, &h, &g);
+    let (code, output) = premerge_evidence(&repo.repo, &evid, &h, "medium", "main", "repo");
+    assert!(!passes(code, &output), "{output}");
+    assert!(output.contains("polish-nits carry refused"), "{output}");
+    assert!(output.contains("bun.lock is a lockfile"), "{output}");
+
+    // An out-of-scope base file renamed onto a nit-location path is refused.
+    let repo = Repo::new(&temp, "rename-outside");
+    let g = repo.feature_commit(&[("src/a.txt", "v1\n")], "2026-11-03T00:00:00Z", "g");
+    fs::remove_file(repo.repo.join("src/base.txt")).expect("remove base file");
+    let h = repo.feature_commit(&[("src/out.txt", "base\n")], "2026-11-07T00:00:00Z", "h");
+    let evid = setup_evid(&temp, "rename-outside-evid");
+    let plan_sha = standard_plan_review(
+        &repo,
+        &evid,
+        &routes,
+        "medium",
+        &g,
+        &nit_finding("src/out.txt:1"),
+    );
+    impl_row(
+        &evid,
+        "polish-nits",
+        "done",
+        &plan_sha,
+        "2026-11-08T00:00:00Z",
+        &["src/out.txt", "src/base.txt"],
+    );
+    write_polish_file(&evid, &h, &g);
+    let (code, output) = premerge_evidence(&repo.repo, &evid, &h, "medium", "main", "repo");
+    assert!(!passes(code, &output), "{output}");
+    assert!(output.contains("polish-nits carry refused"), "{output}");
+    assert!(
+        output.contains("src/base.txt is outside the gated diff"),
+        "{output}"
+    );
+
+    // A package manifest change is refused even without a lockfile change.
+    let repo = Repo::new(&temp, "manifest");
+    let g = repo.feature_commit(
         &[
-            (".github/ci.yml", "on: push\n"),
-            ("bun.lock", "lock-v1\n"),
+            ("package.json", "{\"name\":\"a\"}\n"),
             ("src/a.txt", "v1\n"),
         ],
         "2026-11-03T00:00:00Z",
         "g",
     );
-    let lock_h = lock_repo.feature_commit(
-        &[
-            (".github/ci.yml", "on: pull_request\n"),
-            ("bun.lock", "lock-v2\n"),
-        ],
+    let h = repo.feature_commit(
+        &[("package.json", "{\"name\":\"b\"}\n")],
         "2026-11-07T00:00:00Z",
         "h",
     );
-    let lock_nit = json!([{
-        "severity": "nit",
-        "location": ".github/ci.yml:1",
-        "failure_scenario": "s",
-        "evidence": "e"
-    }]);
-    for (name, tier, needle) in [
-        ("lock-medium", "medium", "bun.lock is a lockfile"),
-        (
-            "lock-low",
-            "low",
-            ".github/ci.yml is agent config or .github/",
-        ),
+    let evid = setup_evid(&temp, "manifest-evid");
+    let plan_sha = standard_plan_review(
+        &repo,
+        &evid,
+        &routes,
+        "medium",
+        &g,
+        &nit_finding("package.json:1"),
+    );
+    impl_row(
+        &evid,
+        "polish-nits",
+        "done",
+        &plan_sha,
+        "2026-11-08T00:00:00Z",
+        &["package.json"],
+    );
+    write_polish_file(&evid, &h, &g);
+    let (code, output) = premerge_evidence(&repo.repo, &evid, &h, "medium", "main", "repo");
+    assert!(!passes(code, &output), "{output}");
+    assert!(output.contains("polish-nits carry refused"), "{output}");
+    assert!(
+        output.contains("package.json is a package manifest"),
+        "{output}"
+    );
+
+    // A non-hex or flag-like HEAD key is refused before touching the polish path.
+    let repo = Repo::new(&temp, "badkey");
+    let g = repo.feature_commit(&[("src/a.txt", "v1\n")], "2026-11-03T00:00:00Z", "g");
+    let _h = repo.feature_commit(&[("src/a.txt", "v2\n")], "2026-11-07T00:00:00Z", "h");
+    let evid = setup_evid(&temp, "badkey-evid");
+    let _ = standard_plan_review(
+        &repo,
+        &evid,
+        &routes,
+        "medium",
+        &g,
+        &nit_finding("src/a.txt:1"),
+    );
+    let upper = "A".repeat(40);
+    for bad_key in ["--no-renames", upper.as_str()] {
+        write_polish_file(&evid, bad_key, &g);
+        let (code, output) =
+            premerge_evidence(&repo.repo, &evid, bad_key, "medium", "main", "repo");
+        assert!(!passes(code, &output), "{bad_key}: {output}");
+        assert!(
+            output.contains("polish-nits carry refused"),
+            "{bad_key}: {output}"
+        );
+        assert!(
+            output.contains("40-character lowercase hex commit"),
+            "{bad_key}: {output}"
+        );
+    }
+}
+
+#[test]
+fn polish_nits_carry_requires_every_post_g_row_and_all_gates_clean() {
+    let temp = Temp::new("polish-strict");
+    let routes = Routes::load();
+
+    // One matching and one mismatched post-G polish row: refused.
+    let repo = Repo::new(&temp, "rows");
+    let g = repo.feature_commit(&[("src/a.txt", "v1\n")], "2026-11-03T00:00:00Z", "g");
+    let h = repo.feature_commit(&[("src/a.txt", "v2\n")], "2026-11-07T00:00:00Z", "h");
+    let evid = setup_evid(&temp, "rows-evid");
+    let plan_sha = standard_plan_review(
+        &repo,
+        &evid,
+        &routes,
+        "medium",
+        &g,
+        &nit_finding("src/a.txt:1"),
+    );
+    impl_row(
+        &evid,
+        "polish-nits",
+        "done",
+        &plan_sha,
+        "2026-11-08T00:00:00Z",
+        &["src/a.txt"],
+    );
+    impl_row(
+        &evid,
+        "polish-nits",
+        "done",
+        &"b".repeat(64),
+        "2026-11-08T01:00:00Z",
+        &["src/a.txt"],
+    );
+    write_polish_file(&evid, &h, &g);
+    let (code, output) = premerge_evidence(&repo.repo, &evid, &h, "medium", "main", "repo");
+    assert!(!passes(code, &output), "{output}");
+    assert!(output.contains("polish-nits carry refused"), "{output}");
+    assert!(
+        output.contains("does not match the active plan"),
+        "{output}"
+    );
+
+    // High tier: a prior review fail on gdiff(H) refuses the carry for both
+    // review and security and appends zero carry rows.
+    let repo = Repo::new(&temp, "high-partial");
+    let g = repo.feature_commit(&[("src/a.txt", "v1\n")], "2026-11-03T00:00:00Z", "g");
+    let h = repo.feature_commit(&[("src/a.txt", "v2\n")], "2026-11-07T00:00:00Z", "h");
+    let empty = git_raw(
+        &repo.repo,
+        &[
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "same-diff",
+        ],
+        Some("2026-11-07T01:00:00Z"),
+    );
+    assert!(empty.status.success(), "empty commit");
+    let x = git(&repo.repo, &["rev-parse", "HEAD"]);
+    let evid = setup_evid(&temp, "high-evid");
+    let plan_sha = standard_plan_review(
+        &repo,
+        &evid,
+        &routes,
+        "high",
+        &g,
+        &nit_finding("src/a.txt:1"),
+    );
+    impl_row(
+        &evid,
+        "polish-nits",
+        "done",
+        &plan_sha,
+        "2026-11-08T00:00:00Z",
+        &["src/a.txt"],
+    );
+    write_polish_file(&evid, &h, &g);
+    gate_row(
+        Some(&repo),
+        &evid,
+        &routes,
+        "review",
+        "high",
+        &x,
+        "ok",
+        "fail",
+        &json!([]),
+        "2026-11-06T00:00:00Z",
+        None,
+    );
+    let carries_before = fs::read_to_string(evid.join("gates.log"))
+        .expect("gates log")
+        .lines()
+        .filter(|line| line.contains("\"status\": \"carry\""))
+        .count();
+    let (code, output) = premerge_evidence(&repo.repo, &evid, &h, "high", "main", "repo");
+    assert!(!passes(code, &output), "{output}");
+    assert!(!output.contains("CARRY review"), "{output}");
+    assert!(!output.contains("CARRY security"), "{output}");
+    let carries_after = fs::read_to_string(evid.join("gates.log"))
+        .expect("gates log")
+        .lines()
+        .filter(|line| line.contains("\"status\": \"carry\""))
+        .count();
+    assert_eq!(carries_before, carries_after, "zero carry rows appended");
+}
+
+#[test]
+fn polish_nits_carry_blocks_github_on_medium_case_insensitively() {
+    let temp = Temp::new("github-medium");
+    let routes = Routes::load();
+    for (name, path) in [
+        ("lower", ".github/workflows/ci.yml"),
+        ("mixed", ".GitHub/workflows/ci.yml"),
     ] {
-        let evid = setup_evid(&temp, name);
-        let facts_sha = sha_file(&evid.join("facts.md"));
-        let plan = gate_row(
-            Some(&lock_repo),
+        let repo = Repo::new(&temp, name);
+        let g = repo.feature_commit(
+            &[(path, "on: push\n"), ("src/a.txt", "v1\n")],
+            "2026-11-03T00:00:00Z",
+            "g",
+        );
+        let h = repo.feature_commit(&[(path, "on: pull_request\n")], "2026-11-07T00:00:00Z", "h");
+        let evid = setup_evid(&temp, &format!("{name}-evid"));
+        let plan_sha = standard_plan_review(
+            &repo,
             &evid,
             &routes,
-            "plan",
-            tier,
-            &facts_sha,
-            "ok",
-            "pass",
-            &json!([]),
-            "2026-11-02T00:00:00Z",
-            Some(&facts_sha),
-        );
-        let plan_sha = plan["file_sha256"].as_str().unwrap().to_string();
-        impl_row(
-            &evid,
-            "main",
-            "done",
-            &plan_sha,
-            "2026-11-02T12:00:00Z",
-            &["src/a.txt"],
-        );
-        gate_row(
-            Some(&lock_repo),
-            &evid,
-            &routes,
-            "review",
-            tier,
-            &lock_g,
-            "ok",
-            "pass",
-            &lock_nit,
-            "2026-11-04T00:00:00Z",
-            None,
+            "medium",
+            &g,
+            &nit_finding(&format!("{path}:1")),
         );
         impl_row(
             &evid,
@@ -1384,22 +1710,75 @@ fn polish_nits_carry_happy_path_and_fail_closed_boundaries() {
             "done",
             &plan_sha,
             "2026-11-08T00:00:00Z",
-            &[".github/ci.yml", "bun.lock"],
+            &[path],
         );
-        fs::write(
-            evid.join(format!("polish-nits-{lock_h}.md")),
-            format!(
-                "Base-Gate-Head: {lock_g}\nHead: {lock_h}\nChecks: test\nNits-Verified: fixed\n"
-            ),
-        )
-        .expect("polish file");
-        let (code, output) =
-            premerge_evidence(&lock_repo.repo, &evid, &lock_h, tier, "main", "repo");
+        write_polish_file(&evid, &h, &g);
+        let (code, output) = premerge_evidence(&repo.repo, &evid, &h, "medium", "main", "repo");
         assert!(!passes(code, &output), "{name}: {output}");
         assert!(
             output.contains("polish-nits carry refused"),
             "{name}: {output}"
         );
-        assert!(output.contains(needle), "{name}: {output}");
+        assert!(
+            output.contains("is agent config or .github/ on the medium tier"),
+            "{name}: {output}"
+        );
     }
+}
+
+#[test]
+fn raised_from_low_requires_a_pre_raise_done_row_bound_to_brief() {
+    let temp = Temp::new("raised-no-done");
+    let repo = Repo::new(&temp, "repo");
+    let head = repo.feature_commit(
+        &[("src/a.txt", "raised\n")],
+        "2026-11-01T00:00:00Z",
+        "feature",
+    );
+    let routes = Routes::load();
+    let evid = setup_evid(&temp, "evid");
+    let facts_sha = sha_file(&evid.join("facts.md"));
+    low_brief(&evid, &facts_sha, "2026-10-30T00:00:00Z", &["src/a.txt"]);
+    gate_row(
+        Some(&repo),
+        &evid,
+        &routes,
+        "review",
+        "low",
+        &head,
+        "ok",
+        "pass",
+        &json!([]),
+        "2026-11-02T00:00:00Z",
+        None,
+    );
+    gate_row(
+        Some(&repo),
+        &evid,
+        &routes,
+        "plan",
+        "medium",
+        &facts_sha,
+        "ok",
+        "pass",
+        &json!([]),
+        "2026-11-05T00:00:00Z",
+        Some(&facts_sha),
+    );
+    gate_row(
+        Some(&repo),
+        &evid,
+        &routes,
+        "review",
+        "medium",
+        &head,
+        "ok",
+        "pass",
+        &json!([]),
+        "2026-11-10T00:00:00Z",
+        None,
+    );
+    let (code, output) = premerge_evidence(&repo.repo, &evid, &head, "medium", "main", "repo");
+    assert!(!passes(code, &output), "{output}");
+    assert!(output.contains("code before plan"), "{output}");
 }

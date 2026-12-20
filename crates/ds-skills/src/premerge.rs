@@ -692,6 +692,13 @@ impl Evidence {
         implementation: &[Value],
         active_plan_sha: &str,
     ) -> Result<PolishCarry, String> {
+        if key.len() != 40
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err("Head is not a 40-character lowercase hex commit".to_string());
+        }
         let polish_file = self.evid.join(format!("polish-nits-{key}.md"));
         let g = parse_polish_nits(&polish_file, key)?;
         let ancestor = Command::new("git")
@@ -826,13 +833,16 @@ impl Evidence {
             })
             .map(|(index, row)| (*index, *row))
             .collect();
-        if !post_g_polish
-            .iter()
-            .any(|(_, row)| row.get("plan_sha256").and_then(Value::as_str) == Some(active_plan_sha))
-        {
+        if post_g_polish.is_empty() {
             return Err(
                 "no polish-nits done row at or after the gate matches the active plan".to_string(),
             );
+        }
+        if post_g_polish
+            .iter()
+            .any(|(_, row)| row.get("plan_sha256").and_then(Value::as_str) != Some(active_plan_sha))
+        {
+            return Err("a polish-nits done row does not match the active plan".to_string());
         }
         let first_polish = post_g_polish
             .iter()
@@ -864,9 +874,11 @@ impl Evidence {
             "core.quotePath=false",
             "diff",
             "--name-only",
+            "--no-renames",
             "-z",
             &g,
             key,
+            "--",
         ])?;
         if polish_diff_files.is_empty() {
             return Err(format!("git diff {g} {key} is empty"));
@@ -876,9 +888,11 @@ impl Evidence {
             "core.quotePath=false",
             "diff",
             "--name-only",
+            "--no-renames",
             "-z",
             &g_merge,
             &g,
+            "--",
         ])?
         .into_iter()
         .collect();
@@ -894,11 +908,21 @@ impl Evidence {
             if implement::is_lockfile(path) {
                 return Err(format!("{path} is a lockfile"));
             }
-            if self.tier == "low"
-                && (implement::is_agent_config(path) || path.starts_with(".github/"))
+            if implement::is_package_manifest(path) {
+                return Err(format!("{path} is a package manifest"));
+            }
+            if self.tier == "low" && implement::is_agent_config(path) {
+                return Err(format!(
+                    "{path} is agent config or .github/ on the {} tier",
+                    self.tier
+                ));
+            }
+            if (self.tier == "low" || self.tier == "medium")
+                && path.to_ascii_lowercase().starts_with(".github/")
             {
                 return Err(format!(
-                    "{path} is agent config or .github/ on the Low tier"
+                    "{path} is agent config or .github/ on the {} tier",
+                    self.tier
                 ));
             }
         }
@@ -1180,16 +1204,7 @@ impl Evidence {
                     match implement::validate_low_brief(&self.evid, true) {
                         Ok(brief) => {
                             pass(&mut out, "low-tier conductor brief ok (brief-low.json)");
-                            if pytext::sha256_file(&self.evid.join("facts.md"))
-                                == brief.facts_sha256
-                            {
-                                pass(&mut out, "facts.md matches brief-low.json facts_sha256");
-                            } else {
-                                fail(
-                                    &mut out,
-                                    "facts.md does not match brief-low.json facts_sha256",
-                                );
-                            }
+                            pass(&mut out, "facts.md matches brief-low.json facts_sha256");
                             self.plan_ts = Some(brief.ts);
                             let done_rows: Vec<&Value> = implementation
                                 .iter()
@@ -1283,6 +1298,52 @@ impl Evidence {
         };
         let mut res: BTreeMap<String, (Option<i64>, Value)> = BTreeMap::new();
         let mut polish_carried: BTreeSet<String> = BTreeSet::new();
+        let polish_exists = !key.contains('/')
+            && !key.contains('\\')
+            && match fs::symlink_metadata(self.evid.join(format!("polish-nits-{key}.md"))) {
+                Ok(_) => true,
+                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+            };
+        let prior_gdiff_fail = if self.mode == "repo"
+            && !base.is_empty()
+            && hd.as_deref().is_some_and(|diff| !diff.is_empty())
+        {
+            let hedge = hd.clone().unwrap_or_default();
+            let mut failed = false;
+            'fails: for gate in gates {
+                for (_, row) in &self.rows {
+                    let other = row.get("key").and_then(Value::as_str).unwrap_or("");
+                    if row.get("gate").and_then(Value::as_str) == Some(*gate)
+                        && row.get("status").and_then(Value::as_str) == Some("ok")
+                        && !other.is_empty()
+                        && other != key
+                        && row.get("verdict").and_then(Value::as_str) != Some("pass")
+                        && self.gdiff(other) == Some(hedge.clone())
+                    {
+                        failed = true;
+                        break 'fails;
+                    }
+                }
+            }
+            failed
+        } else {
+            false
+        };
+        let (polish, polish_problem) = if polish_exists {
+            let result = if prior_gdiff_fail {
+                Err("a prior fail on this exact diff blocks the carry".to_string())
+            } else if self.mode != "repo" || base.is_empty() {
+                Err("polish-nits carry requires repo mode and a base".to_string())
+            } else {
+                self.polish_carry(&key, gates, &implementation, &active_plan_sha)
+            };
+            match result {
+                Ok(carry) => (Some(carry), None),
+                Err(problem) => (None, Some(format!("polish-nits carry refused: {problem}"))),
+            }
+        } else {
+            (None, None)
+        };
         for gate in gates {
             let matching: Vec<(usize, Value)> = self
                 .rows
@@ -1397,29 +1458,15 @@ impl Evidence {
                     ));
                 }
             }
-            let mut polish: Option<PolishCarry> = None;
-            if source.is_none() {
-                let polish_file = self.evid.join(format!("polish-nits-{key}.md"));
-                let polish_exists = match fs::symlink_metadata(&polish_file) {
-                    Ok(_) => true,
-                    Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-                };
-                if polish_exists && candidates.is_empty() {
-                    let result = if !fails.is_empty() {
-                        Err("a prior fail on this exact diff blocks the carry".to_string())
-                    } else if self.mode != "repo" || base.is_empty() {
-                        Err("polish-nits carry requires repo mode and a base".to_string())
-                    } else {
-                        self.polish_carry(&key, gates, &implementation, &active_plan_sha)
-                    };
-                    match result {
-                        Ok(carry) => polish = Some(carry),
-                        Err(problem) => {
-                            reason = Some(format!("polish-nits carry refused: {problem}"));
-                        }
-                    }
+            if prior_gdiff_fail && source.is_some() {
+                source = None;
+                if reason.is_none() {
+                    reason = Some(format!(
+                        "{gate} failed on this exact diff at an earlier head; never carried"
+                    ));
                 }
             }
+            let no_candidates = candidates.is_empty();
             match source {
                 Some(source) => {
                     out.push(format!(
@@ -1442,7 +1489,8 @@ impl Evidence {
                     res.insert(gate.to_string(), (self.ep(&source), source));
                 }
                 None => {
-                    if let Some(carry) = polish
+                    if no_candidates
+                        && let Some(carry) = &polish
                         && let Some((stamp, row)) = carry.gates.get(*gate).cloned()
                     {
                         out.push(format!(
@@ -1473,10 +1521,12 @@ impl Evidence {
                         res.insert(gate.to_string(), (Some(stamp), row));
                         polish_carried.insert(gate.to_string());
                     } else {
-                        fail(
-                            &mut out,
-                            reason.unwrap_or_else(|| format!("missing passing {gate}-{key}.json")),
-                        );
+                        let text = if no_candidates && let Some(problem) = &polish_problem {
+                            problem.clone()
+                        } else {
+                            reason.unwrap_or_else(|| format!("missing passing {gate}-{key}.json"))
+                        };
+                        fail(&mut out, text);
                     }
                 }
             }
@@ -1565,11 +1615,15 @@ impl Evidence {
                             && row.get("tier").and_then(Value::as_str) == Some("low")
                     });
                     let pre_raise_ok = plan_ts.is_some_and(|raised| {
-                        done_rows.iter().all(|row| {
-                            self.ep(row).is_some_and(|stamp| stamp > raised)
-                                || row.get("plan_sha256").and_then(Value::as_str)
-                                    == Some(brief.sha256.as_str())
-                        })
+                        let has_pre_raise = done_rows
+                            .iter()
+                            .any(|row| self.ep(row).is_some_and(|stamp| stamp <= raised));
+                        has_pre_raise
+                            && done_rows.iter().all(|row| {
+                                self.ep(row).is_some_and(|stamp| stamp > raised)
+                                    || row.get("plan_sha256").and_then(Value::as_str)
+                                        == Some(brief.sha256.as_str())
+                            })
                     });
                     if brief.ts <= earliest && no_low_plan && pre_raise_ok {
                         Some(brief)

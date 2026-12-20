@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tests/implement-smoke.sh - fakes-only tests for the routing-driven scripts/implement.sh; temp HOME, no model call, no network.
-set -uo pipefail
+set -uo pipefail; unset SKILL
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P); IM=$ROOT/scripts/implement.sh
 command -v jq >/dev/null || { printf 'implement-smoke.sh: jq not on PATH\n' >&2; exit 1; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/impl-smoke.XXXXXX"); T=$(cd "$T" && pwd -P); FAILED=0 OUTSIDE=0; trap '[ "$OUTSIDE" = 0 ] || kill "$OUTSIDE" 2>/dev/null; rm -rf "$T"' EXIT

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/premerge-smoke.sh - fakes-only tests for scripts/premerge-and-merge.sh and the ds-skills premerge port.
 # Temp HOME/PATH, fake gh, local bare origin; no network.
-set -uo pipefail
+set -uo pipefail; unset SKILL
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P); PM=$ROOT/scripts/premerge-and-merge.sh
 . "$(dirname "$0")/ds-skills-env.sh"; rt() { ds_skills routing --skill-dir "$ROOT" "$@"; }
 IFS=$'\t' read -r NP NR NM NO NDK <<< "$(rt gate-tsv plan | sed -n 1p)"; IFS=$'\t' read -r OP OR OM OO ODK <<< "$(rt gate-tsv review | sed -n 1p)"

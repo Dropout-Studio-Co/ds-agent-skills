@@ -349,9 +349,11 @@ pub(crate) fn validate_low_brief(
                     item.as_str()
                 };
                 let Some(text) = text else {
-                    return Err(format!(
-                        "brief-low.json {field} must contain non-empty strings"
-                    ));
+                    return Err(if non_empty_items {
+                        format!("brief-low.json {field} must contain non-empty strings")
+                    } else {
+                        format!("brief-low.json {field} must contain strings")
+                    });
                 };
                 out.push(text.to_string());
             }
@@ -385,7 +387,7 @@ pub(crate) fn validate_low_brief(
         if is_lockfile(path) {
             return Err(format!("brief-low.json files entry {raw:?} is a lockfile"));
         }
-        if path.starts_with(".github/") {
+        if path.to_ascii_lowercase().starts_with(".github/") {
             return Err(format!(
                 "brief-low.json files entry {raw:?} is under .github/"
             ));
@@ -407,12 +409,16 @@ pub(crate) fn validate_low_brief(
             return Err("facts.md does not match brief-low.json facts_sha256".to_string());
         }
     }
-    Ok(LowBrief {
+    let brief = LowBrief {
         path,
         sha256: crate::task_protocol::sha256_hex(&bytes),
         facts_sha256,
         ts,
-    })
+    };
+    if brief.facts_sha256.len() != 64 {
+        return Err("brief-low.json facts_sha256 is not 64 lowercase hex characters".to_string());
+    }
+    Ok(brief)
 }
 
 // ---------------------------------------------------------------------------
@@ -620,6 +626,27 @@ fn laststart(evid: &Path) -> u8 {
     }
 }
 
+fn active_authorized_epoch(evid: &Path, log: &[Value]) -> bool {
+    log.iter().any(|row| {
+        row.get("gate").and_then(Value::as_str) == Some("epoch")
+            && row.get("status").and_then(Value::as_str) == Some("ok")
+            && row.get("verdict").and_then(Value::as_str) == Some("pass")
+            && row.get("file").and_then(Value::as_str).is_some_and(|raw| {
+                let name = pytext::basename(Path::new(raw));
+                name.strip_prefix("epoch-")
+                    .and_then(|rest| rest.strip_suffix(".json"))
+                    .is_some_and(|stem| !stem.is_empty() && !stem.contains('.'))
+            })
+            && row
+                .get("file_sha256")
+                .and_then(Value::as_str)
+                .is_some_and(|digest| {
+                    let path = evid.join(file_name_of(row));
+                    path.is_file() && sha(&path) == digest
+                })
+    })
+}
+
 fn plan_command(setup: &Setup, evid: &Path, step: &str, tier: Option<&str>) -> u8 {
     let log = match dict_rows(&evid.join("gates.log")) {
         Ok(rows) => rows,
@@ -636,7 +663,7 @@ fn plan_command(setup: &Setup, evid: &Path, step: &str, tier: Option<&str>) -> u
         })
         .collect();
     let Some(plan) = plans.last() else {
-        if plans.is_empty() && tier == Some("low") {
+        if plans.is_empty() && tier == Some("low") && !active_authorized_epoch(evid, &log) {
             let brief = match validate_low_brief(evid, true) {
                 Ok(brief) => brief,
                 Err(problem) => {
@@ -1895,7 +1922,7 @@ pub(crate) fn is_lockfile(path: &str) -> bool {
 /// `Package.json`, `pacKage.json` (U+212A) and `package.jſon` (U+017F) all fold
 /// onto `package.json`, so a case-insensitive filesystem cannot hide a manifest
 /// from the dependency guard.
-fn is_package_manifest(path: &str) -> bool {
+pub(crate) fn is_package_manifest(path: &str) -> bool {
     fold_name(&pytext::basename(Path::new(path))) == "package.json"
 }
 
@@ -4004,6 +4031,7 @@ mod tests {
         for bad in [
             "AGENTS.md",
             ".github/workflows/ci.yml",
+            ".GitHub/workflows/ci.yml",
             "bun.lock",
             "package-lock.json",
         ] {
@@ -4015,6 +4043,28 @@ mod tests {
                 "{bad} must be rejected"
             );
         }
+
+        let mut missing_item = low_plan();
+        missing_item["acceptance_criteria"] = serde_json::json!([""]);
+        write_low_brief(&dir, &missing_item, &facts_sha, "2026-11-01T00:00:00Z");
+        let problem = validate_low_brief(&dir, true)
+            .err()
+            .expect("empty acceptance criterion");
+        assert!(
+            problem.contains("must contain non-empty strings"),
+            "{problem}"
+        );
+
+        let mut non_string = low_plan();
+        non_string["tests"] = serde_json::json!([1]);
+        write_low_brief(&dir, &non_string, &facts_sha, "2026-11-01T00:00:00Z");
+        let problem = validate_low_brief(&dir, true)
+            .err()
+            .expect("non-string test entry");
+        assert!(
+            problem.contains("brief-low.json tests must contain strings"),
+            "{problem}"
+        );
 
         write_low_brief(&dir, &low_plan(), &facts_sha, "2026-11-01T00:00:00Z");
         fs::write(dir.join("facts.md"), "other\n").unwrap();
@@ -4075,6 +4125,41 @@ mod tests {
             plan_command(&setup, &dir, "step-1", Some("low")),
             1,
             "a tampered ok plan row must never fall back to brief-low.json"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_lookup_refuses_brief_low_when_authorized_epoch_exists() {
+        let dir = low_brief_dir("epoch");
+        fs::write(dir.join("facts.md"), "facts\n").unwrap();
+        let facts_sha = sha(&dir.join("facts.md"));
+        write_low_brief(&dir, &low_plan(), &facts_sha, "2026-11-01T00:00:00Z");
+        let epoch_file = dir.join("epoch-e1.json");
+        fs::write(
+            &epoch_file,
+            "{\"structured_output\":{\"gate\":\"epoch\",\"verdict\":\"pass\"}}\n",
+        )
+        .unwrap();
+        let epoch_sha = sha(&epoch_file);
+        let epoch_row = serde_json::json!({
+            "gate": "epoch",
+            "status": "ok",
+            "verdict": "pass",
+            "key": "e1",
+            "file": "epoch-e1.json",
+            "file_sha256": epoch_sha
+        });
+        fs::write(
+            dir.join("gates.log"),
+            format!("{}\n", serde_json::to_string(&epoch_row).unwrap()),
+        )
+        .unwrap();
+        let setup = plan_setup();
+        assert_eq!(
+            plan_command(&setup, &dir, "step-1", Some("low")),
+            1,
+            "an active authorized epoch refuses the brief-low.json fallback"
         );
         let _ = fs::remove_dir_all(&dir);
     }

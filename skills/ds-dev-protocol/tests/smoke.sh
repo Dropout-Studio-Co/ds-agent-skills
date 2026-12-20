@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/smoke.sh - doc, static, syntax and line-limit checks; then the gate, pre-merge and implementer suites.
 # Fakes only: temp HOME/PATH, local bare origin, no model call, no network. Every check runs outside the skill tree.
-set -uo pipefail
+set -uo pipefail; unset SKILL
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P); export ROOT
 export RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup} CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}; CRATE=$(cd "$ROOT/../.." && pwd -P)/crates/ds-skills; HOST=$(rustc -vV | sed -n 's/^host: //p'); cargo build -q --release --locked --target "$HOST" --target-dir "$CRATE/target" --manifest-path "$CRATE/Cargo.toml" || { printf 'FAIL ds-skills build\n'; exit 1; }
 export DS_SKILLS_BIN=$CRATE/target/$HOST/release/ds-skills; . "$ROOT/scripts/ds-skills.sh"; rt() { ds_skills routing --skill-dir "$ROOT" "$@"; }; export -f ds_skills
