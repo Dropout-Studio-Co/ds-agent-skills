@@ -1831,1522 +1831,6 @@ fn raw_os_str(bytes: &[u8]) -> Option<std::ffi::OsString> {
 }
 
 // ---------------------------------------------------------------------------
-// Packet verification and dispatch/build helpers
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-struct LocatedPacket {
-    text: String,
-    body_start: usize,
-}
-
-fn git_output_bytes(argv: &[&str]) -> Option<Vec<u8>> {
-    let output = Command::new("git").args(argv).output().ok()?;
-    if output.status.success() {
-        Some(output.stdout)
-    } else {
-        None
-    }
-}
-
-fn git_trim(argv: &[&str]) -> Option<String> {
-    let bytes = git_output_bytes(argv)?;
-    Some(pytext::py_strip(&String::from_utf8_lossy(&bytes)).to_string())
-}
-
-fn git_is_ancestor(ancestor: &str, descendant: &str) -> bool {
-    Command::new("git")
-        .args(["merge-base", "--is-ancestor", ancestor, descendant])
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
-fn is_hex(text: &str, len: usize) -> bool {
-    text.len() == len
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-fn is_hex40(text: &str) -> bool {
-    is_hex(text, 40)
-}
-
-fn valid_base_ref(text: &str) -> bool {
-    let Some(rest) = text.strip_prefix("origin/") else {
-        return false;
-    };
-    !rest.is_empty()
-        && !text.contains("..")
-        && rest
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'/' | b'-'))
-}
-
-fn file_regular_non_symlink(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
-}
-
-fn header_prefix_key(line: &str) -> Option<(&'static str, &str)> {
-    let trimmed = strip_header_prefix(line);
-    for prefix in HEADER_PREFIXES {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            return Some((prefix, rest));
-        }
-    }
-    None
-}
-
-fn leading_header_entries(text: &str) -> Vec<(&'static str, String)> {
-    let mut entries = Vec::new();
-    for line in text.split('\n') {
-        match header_prefix_key(line) {
-            Some((prefix, rest)) => entries.push((prefix, pytext::py_strip(rest).to_string())),
-            None => break,
-        }
-    }
-    entries
-}
-
-fn packet_is_new_format(text: &str) -> bool {
-    leading_header_entries(text)
-        .iter()
-        .any(|(prefix, _)| matches!(*prefix, "diff_context:" | "delta_from:"))
-}
-
-fn strict_header_binding(text: &str, gate: &str, tier: &str, ui: bool) -> bool {
-    let entries = leading_header_entries(text);
-    let values = |name: &str| -> Vec<&str> {
-        entries
-            .iter()
-            .filter(|(prefix, _)| *prefix == name)
-            .map(|(_, value)| value.as_str())
-            .collect()
-    };
-    let gate_values = values("Gate:");
-    let tier_values = values("Tier:");
-    if gate_values.len() != 1 || gate_values[0] != gate {
-        return false;
-    }
-    if tier_values.len() != 1 || tier_values[0] != tier {
-        return false;
-    }
-    if ui {
-        let scope = values("Scope:");
-        if scope.len() != 1 || scope[0] != "ui" {
-            return false;
-        }
-    }
-    true
-}
-
-/// The legacy all-tier packet layout written by older UI smoke fixtures:
-/// exactly one `Tier:` header for each of `low`, `medium`, and `high`.
-fn legacy_tier_list(header_area: &str) -> bool {
-    let tiers: Vec<String> = header_area
-        .split('\n')
-        .filter_map(|line| match header_prefix_key(line) {
-            Some(("Tier:", rest)) => Some(pytext::py_strip(rest).to_string()),
-            _ => None,
-        })
-        .collect();
-    tiers.len() == 3 && tiers == ["low", "medium", "high"]
-}
-
-fn reject_duplicate_metadata(header_area: &str, allow_duplicate_tier: bool) -> Result<(), String> {
-    let mut seen: Vec<(&'static str, usize)> = Vec::new();
-    for line in header_area.split('\n') {
-        let Some((prefix, _)) = header_prefix_key(line) else {
-            continue;
-        };
-        if prefix == "Effort:" || (allow_duplicate_tier && prefix == "Tier:") {
-            continue;
-        }
-        match seen.iter_mut().find(|(name, _)| *name == prefix) {
-            Some((_, count)) => *count += 1,
-            None => seen.push((prefix, 1)),
-        }
-    }
-    for (prefix, count) in seen {
-        if count > 1 {
-            return Err(format!(
-                "duplicate metadata header {} in packet",
-                prefix.trim_end_matches(':')
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn render_prior_findings_section(
-    gate: &str,
-    delta_from: &str,
-    document: &Value,
-) -> Result<String, String> {
-    let base = match document.get("structured_output") {
-        Some(inner) if inner.is_object() => inner,
-        _ => document,
-    };
-    if !base.is_object() {
-        return Err("prior gate output is not a JSON object".to_string());
-    }
-    let findings = match base.get("findings") {
-        Some(Value::Array(items)) => items.clone(),
-        None => Vec::new(),
-        Some(_) => return Err("prior gate output findings is not an array".to_string()),
-    };
-    let mut out = format!("## Prior findings ({gate} at {delta_from})\n");
-    if findings.is_empty() {
-        out.push_str("- none\n");
-    } else {
-        for finding in &findings {
-            out.push_str("- ");
-            out.push_str(&pyjson::dumps(
-                finding,
-                &DumpOpts {
-                    sort_keys: true,
-                    ..DumpOpts::default()
-                },
-            ));
-            out.push('\n');
-        }
-    }
-    Ok(out)
-}
-
-fn verified_delta_reference(
-    evid: &Path,
-    gate: &str,
-    delta_from: &str,
-    base_sha: &str,
-    tier: &str,
-    ui: bool,
-) -> Result<String, String> {
-    if !is_hex40(delta_from) {
-        return Err(format!(
-            "delta_from must be a 40-character lowercase hex commit: {delta_from}"
-        ));
-    }
-    let state = load_gate_state(evid, gate);
-    let Some(tier_rank) = rank(tier) else {
-        return Err(format!("unrecognized tier for delta reference: {tier}"));
-    };
-    let matched = state
-        .rows
-        .get(state.plan_start..)
-        .unwrap_or_default()
-        .iter()
-        .rev()
-        .find(|row| {
-            row.get("gate").and_then(Value::as_str) == Some(gate)
-                && row.get("status").and_then(Value::as_str) == Some("ok")
-                && row.get("key").and_then(Value::as_str) == Some(delta_from)
-                && row.get("head_sha").and_then(Value::as_str) == Some(delta_from)
-                && row.get("base_sha").and_then(Value::as_str) == Some(base_sha)
-                && row
-                    .get("tier")
-                    .and_then(Value::as_str)
-                    .and_then(rank)
-                    .is_some_and(|prior| prior >= tier_rank)
-                && (!ui || row.get("ui").and_then(Value::as_bool).unwrap_or(false))
-                && row.get("provenance_mode").and_then(Value::as_str) == Some("t3-verified")
-        });
-    let Some(row) = matched else {
-        return Err(format!(
-            "no verified ok {gate} row for delta_from {delta_from}"
-        ));
-    };
-    let expected = row.get("file_sha256").and_then(Value::as_str).unwrap_or("");
-    if expected.is_empty() {
-        return Err(format!("delta row {gate} {delta_from} has no file_sha256"));
-    }
-    let path = evid.join(format!("{gate}-{delta_from}.json"));
-    if !file_regular_non_symlink(&path) {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
-    let bytes =
-        fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    let actual = crate::task_protocol::sha256_hex(&bytes);
-    if actual != expected {
-        return Err(format!("{} does not match file_sha256", path.display()));
-    }
-    let text = String::from_utf8_lossy(&bytes);
-    let document = pytext::loads_message(&text)
-        .map_err(|problem| format!("invalid prior gate output {}: {problem}", path.display()))?;
-    render_prior_findings_section(gate, delta_from, &document)
-}
-
-const SECURITY_OMITTED_HEADER: &str = "## Omitted non-security files";
-const ALL_OMITTED_BODY: &str = "(all changed files omitted by the security filter)\n";
-
-#[derive(Debug, Clone)]
-struct RawEntry {
-    old_mode: String,
-    new_mode: String,
-    new_oid: String,
-    path: String,
-}
-
-fn parse_raw_entries(bytes: &[u8]) -> Result<Vec<RawEntry>, String> {
-    let mut parts = bytes.split(|byte| *byte == 0);
-    let mut entries = Vec::new();
-    loop {
-        let header = match parts.next() {
-            Some(header) if !header.is_empty() => header,
-            Some(_) => continue,
-            None => break,
-        };
-        let path = parts
-            .next()
-            .ok_or_else(|| "malformed git raw diff".to_string())?;
-        let path = std::str::from_utf8(path)
-            .map_err(|_| "security diff contains a non-UTF-8 path".to_string())?;
-        let header_text = std::str::from_utf8(header)
-            .map_err(|_| "security diff contains a malformed raw header".to_string())?;
-        let rest = header_text
-            .strip_prefix(':')
-            .ok_or_else(|| "malformed git raw diff".to_string())?;
-        let fields: Vec<&str> = rest.split_whitespace().collect();
-        if fields.len() < 5 {
-            return Err("malformed git raw diff".to_string());
-        }
-        entries.push(RawEntry {
-            old_mode: fields[0].to_string(),
-            new_mode: fields[1].to_string(),
-            new_oid: fields[3].to_string(),
-            path: path.to_string(),
-        });
-    }
-    Ok(entries)
-}
-
-fn is_security_omittable(path: &str, old_mode: &str, new_mode: &str) -> bool {
-    if crate::implement::is_agent_config(path) {
-        return false;
-    }
-    let lower: String = path.chars().map(pytext::ignore_case).collect();
-    if lower.starts_with(".github/") || lower.contains("/.github/") {
-        return false;
-    }
-    if !matches!(old_mode, "000000" | "100644") || !matches!(new_mode, "000000" | "100644") {
-        return false;
-    }
-    if path.contains('\n') || path.contains('\r') {
-        return false;
-    }
-    let name: String = pytext::basename(Path::new(path))
-        .chars()
-        .map(pytext::ignore_case)
-        .collect();
-    const LOCKS: [&str; 6] = [
-        "package-lock.json",
-        "bun.lock",
-        "bun.lockb",
-        "pnpm-lock.yaml",
-        "yarn.lock",
-        "cargo.lock",
-    ];
-    name.ends_with(".snap")
-        || LOCKS.contains(&name.as_str())
-        || name.ends_with(".css")
-        || name.ends_with(".md")
-}
-
-fn per_file_diff_sha(top: &str, from: &str, path: &str) -> Result<String, String> {
-    let output = Command::new("git")
-        .args([
-            "-C",
-            top,
-            "--literal-pathspecs",
-            "diff",
-            "--no-color",
-            "--full-index",
-            "--no-renames",
-            from,
-            "HEAD",
-            "--",
-        ])
-        .arg(path)
-        .output()
-        .map_err(|error| format!("cannot diff {path}: {error}"))?;
-    if !output.status.success() {
-        return Err(format!("cannot diff {path}"));
-    }
-    Ok(crate::task_protocol::sha256_hex(&output.stdout))
-}
-
-struct SecurityParts {
-    body: String,
-    omitted: Option<String>,
-}
-
-fn security_packet_parts(from: &str, ctx: &str) -> Result<SecurityParts, String> {
-    let top = git_trim(&["rev-parse", "--show-toplevel"])
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "cannot resolve the repository toplevel".to_string())?;
-    let raw = git_output_bytes(&[
-        "-C",
-        &top,
-        "-c",
-        "core.quotePath=false",
-        "diff",
-        "--no-renames",
-        "--raw",
-        "--abbrev=40",
-        "-z",
-        from,
-        "HEAD",
-        "--",
-    ])
-    .ok_or_else(|| "cannot enumerate the security diff".to_string())?;
-    let entries = parse_raw_entries(&raw)?;
-    if entries.is_empty() {
-        return Err("empty diff against the base ref".to_string());
-    }
-    let mut included: Vec<String> = Vec::new();
-    let mut omitted_lines: Vec<String> = Vec::new();
-    for entry in &entries {
-        if is_security_omittable(&entry.path, &entry.old_mode, &entry.new_mode) {
-            let sha = per_file_diff_sha(&top, from, &entry.path)?;
-            omitted_lines.push(format!(
-                "- {} blob={} diff_sha256={}",
-                entry.path, entry.new_oid, sha
-            ));
-        } else {
-            included.push(entry.path.clone());
-        }
-    }
-    let body = if included.is_empty() {
-        ALL_OMITTED_BODY.to_string()
-    } else {
-        let mut combined = String::new();
-        for chunk in included.chunks(200) {
-            let mut command = Command::new("git");
-            command.args([
-                "-C",
-                &top,
-                "--literal-pathspecs",
-                "diff",
-                &format!("-U{ctx}"),
-                "--no-color",
-                "--no-renames",
-                from,
-                "HEAD",
-                "--",
-            ]);
-            for path in chunk {
-                command.arg(path);
-            }
-            let output = command
-                .output()
-                .map_err(|error| format!("cannot diff included security files: {error}"))?;
-            if !output.status.success() {
-                return Err("cannot diff included security files".to_string());
-            }
-            combined.push_str(&String::from_utf8_lossy(&output.stdout));
-        }
-        if combined.is_empty() {
-            return Err("empty included security diff".to_string());
-        }
-        combined
-    };
-    let omitted = if omitted_lines.is_empty() {
-        None
-    } else {
-        Some(format!(
-            "{SECURITY_OMITTED_HEADER}\n{}\n",
-            omitted_lines.join("\n")
-        ))
-    };
-    Ok(SecurityParts { body, omitted })
-}
-
-fn review_packet_body(from: &str, ctx: &str) -> Result<String, String> {
-    let bytes = git_output_bytes(&[
-        "diff",
-        &format!("-U{ctx}"),
-        "--no-color",
-        from,
-        "HEAD",
-        "--",
-    ])
-    .ok_or_else(|| "cannot diff the repository".to_string())?;
-    let text = String::from_utf8_lossy(&bytes).into_owned();
-    if pytext::py_strip(&text).is_empty() {
-        return Err("empty diff against the base ref".to_string());
-    }
-    Ok(text)
-}
-
-fn expect_section_after(tail: &str, expected_trimmed: &str, what: &str) -> Result<usize, String> {
-    if expected_trimmed.is_empty() {
-        return Err(format!("missing {what}"));
-    }
-    let mut skipped = 0usize;
-    while skipped < tail.len() {
-        let line_end = tail[skipped..]
-            .find('\n')
-            .map_or(tail.len(), |index| skipped + index);
-        if !pytext::py_strip(&tail[skipped..line_end]).is_empty() {
-            break;
-        }
-        skipped = if line_end < tail.len() {
-            line_end + 1
-        } else {
-            tail.len()
-        };
-    }
-    let rest = &tail[skipped..];
-    if !rest.starts_with(expected_trimmed) {
-        return Err(format!("packet {what} does not match the verified section"));
-    }
-    let after = &rest[expected_trimmed.len()..];
-    if !(after.is_empty() || after.starts_with('\n')) {
-        return Err(format!("packet {what} does not match the verified section"));
-    }
-    let after = after.trim_start_matches('\n');
-    if !(after.is_empty() || after.starts_with("## ")) {
-        return Err(format!("packet has unexpected content after {what}"));
-    }
-    Ok(skipped + expected_trimmed.len())
-}
-
-struct PacketVerify<'a> {
-    raw: &'a str,
-    source: &'a Path,
-    packet: &'a Path,
-    gate: &'a str,
-    tier: &'a str,
-    ui: bool,
-    key: &'a str,
-    base_hint: &'a str,
-    head_hint: &'a str,
-    evid: Option<&'a Path>,
-    diff_sha: Option<&'a str>,
-}
-
-fn verify_and_locate_packet_body(verify: PacketVerify<'_>) -> Result<LocatedPacket, String> {
-    let PacketVerify {
-        raw: packet_raw,
-        source,
-        packet,
-        gate,
-        tier,
-        ui,
-        key,
-        base_hint,
-        head_hint,
-        evid: evid_arg,
-        diff_sha: diff_sha_hint,
-    } = verify;
-    let text = packet_raw.replace("\r\n", "\n").replace('\r', "\n");
-    let entries = leading_header_entries(&text);
-    let header = |name: &str| -> Option<&str> {
-        entries
-            .iter()
-            .find(|(prefix, _)| *prefix == name)
-            .map(|(_, value)| value.as_str())
-    };
-    let has_git_header = entries
-        .iter()
-        .any(|(prefix, _)| matches!(*prefix, "diff_sha256:" | "diff_context:" | "delta_from:"));
-    let header_base = header("base:").unwrap_or("").to_string();
-    let header_head = header("head:").unwrap_or("").to_string();
-    let header_base_ref = header("base_ref:").unwrap_or("").to_string();
-    let is_git_gate = (gate == "review" || gate == "security")
-        && (!header_base.is_empty() || !base_hint.is_empty());
-    if !is_git_gate && has_git_header {
-        return Err("git diff metadata headers are not valid for this packet".to_string());
-    }
-    let has_context = header("diff_context:").is_some();
-    let has_delta = header("delta_from:").is_some();
-    if is_git_gate && (has_context || has_delta) {
-        if !strict_header_binding(&text, gate, tier, ui) {
-            return Err("packet metadata headers do not bind the gate".to_string());
-        }
-        let ctx = header("diff_context:")
-            .ok_or_else(|| "new-format packet is missing diff_context".to_string())?;
-        if !matches!(ctx, "8" | "3") {
-            return Err(format!("invalid diff_context in packet: {ctx}"));
-        }
-        let diff_sha_header = header("diff_sha256:")
-            .ok_or_else(|| "new-format packet is missing diff_sha256".to_string())?;
-        if !is_hex40(&header_base) || !is_hex40(&header_head) {
-            return Err("packet base or head is not a 40-character hex commit".to_string());
-        }
-        if (!base_hint.is_empty() && !is_hex40(base_hint))
-            || (!head_hint.is_empty() && !is_hex40(head_hint))
-        {
-            return Err("packet base or head hint is not a 40-character hex commit".to_string());
-        }
-        if !valid_base_ref(&header_base_ref) {
-            return Err(format!("invalid base_ref in packet: {header_base_ref}"));
-        }
-        let live_head = git_trim(&["rev-parse", "HEAD"])
-            .filter(|value| is_hex40(value))
-            .ok_or_else(|| "cannot resolve the live HEAD".to_string())?;
-        if header_head != live_head {
-            return Err("packet head does not match the live HEAD".to_string());
-        }
-        if header("key:").unwrap_or("") != live_head || (!key.is_empty() && key != live_head) {
-            return Err("packet key does not match the live HEAD".to_string());
-        }
-        if !head_hint.is_empty() && head_hint != live_head {
-            return Err("packet head does not match the live HEAD".to_string());
-        }
-        let live_mb = git_trim(&["merge-base", &header_base_ref, "HEAD"])
-            .filter(|value| is_hex40(value))
-            .ok_or_else(|| "cannot resolve the merge-base".to_string())?;
-        if header_base != live_mb || (!base_hint.is_empty() && base_hint != live_mb) {
-            return Err("packet base does not match the live merge-base".to_string());
-        }
-        let full_bytes = git_output_bytes(&[
-            "diff",
-            "--no-color",
-            "--full-index",
-            live_mb.as_str(),
-            "HEAD",
-            "--",
-        ])
-        .ok_or_else(|| "cannot hash the live diff".to_string())?;
-        if pytext::py_strip(&String::from_utf8_lossy(&full_bytes)).is_empty() {
-            return Err("empty diff against the base ref".to_string());
-        }
-        let live_sha = crate::task_protocol::sha256_hex(&full_bytes);
-        if diff_sha_header != live_sha
-            || diff_sha_hint
-                .filter(|value| !value.is_empty())
-                .is_some_and(|hint| hint != live_sha)
-        {
-            return Err("packet diff_sha256 does not match the live diff".to_string());
-        }
-        let delta_opt = header("delta_from:").map(str::to_string);
-        let from = match &delta_opt {
-            Some(delta) => {
-                if !is_hex40(delta) {
-                    return Err(format!("invalid delta_from in packet: {delta}"));
-                }
-                if delta == &live_head {
-                    return Err("delta_from must precede HEAD".to_string());
-                }
-                if !git_is_ancestor(&live_mb, delta) || !git_is_ancestor(delta, &live_head) {
-                    return Err(
-                        "delta_from is not an ancestor of HEAD after the merge-base".to_string()
-                    );
-                }
-                let delta_bytes =
-                    git_output_bytes(&["diff", "--no-color", delta.as_str(), "HEAD", "--"])
-                        .ok_or_else(|| "cannot diff from delta_from".to_string())?;
-                if pytext::py_strip(&String::from_utf8_lossy(&delta_bytes)).is_empty() {
-                    return Err("empty delta diff".to_string());
-                }
-                delta.clone()
-            }
-            None => live_mb.clone(),
-        };
-        let evid = evid_arg
-            .map(Path::to_path_buf)
-            .or_else(|| packet.parent().map(Path::to_path_buf))
-            .unwrap_or_else(|| PathBuf::from("."));
-        let prior_section = match &delta_opt {
-            Some(delta) => Some(verified_delta_reference(
-                &evid, gate, delta, &live_mb, tier, ui,
-            )?),
-            None => None,
-        };
-        let (expected_body, omitted_section) = if gate == "security" {
-            let parts = security_packet_parts(&from, ctx)?;
-            (parts.body, parts.omitted)
-        } else {
-            (review_packet_body(&from, ctx)?, None)
-        };
-        let expected_body = expected_body.replace("\r\n", "\n").replace('\r', "\n");
-        let body_trim = pytext::py_strip(&expected_body);
-        let Some(body_start) = locate_body(&text, body_trim) else {
-            return Err(SOURCE_NOT_LOCATED.to_string());
-        };
-        reject_duplicate_metadata(&text[..body_start], false)?;
-        let header_end = header_block_end(&text);
-        if header_end > body_start || !pytext::py_strip(&text[header_end..body_start]).is_empty() {
-            return Err("packet has unexpected content before the source body".to_string());
-        }
-        let tail = &text[body_start + body_trim.len()..];
-        let mut rest = tail;
-        if let Some(section) = &prior_section {
-            let expected = pytext::py_strip(section);
-            let consumed = expect_section_after(rest, expected, "prior findings section")?;
-            rest = &rest[consumed..];
-            let count = tail
-                .split('\n')
-                .filter(|line| pytext::py_rstrip(line).starts_with("## Prior findings ("))
-                .count();
-            if count != 1 {
-                return Err("packet must hold exactly one prior findings section".to_string());
-            }
-        } else if tail
-            .split('\n')
-            .any(|line| pytext::py_rstrip(line).starts_with("## Prior findings ("))
-        {
-            return Err("packet has an unexpected prior findings section".to_string());
-        }
-        if gate == "security" {
-            let header_count = tail
-                .split('\n')
-                .filter(|line| pytext::py_strip(line) == SECURITY_OMITTED_HEADER)
-                .count();
-            match &omitted_section {
-                Some(section) => {
-                    if header_count != 1 {
-                        return Err(
-                            "packet must hold exactly one omitted non-security files section"
-                                .to_string(),
-                        );
-                    }
-                    expect_section_after(
-                        rest,
-                        pytext::py_strip(section),
-                        "omitted non-security files section",
-                    )?;
-                }
-                None => {
-                    if header_count != 0 {
-                        return Err(
-                            "packet has an unexpected omitted non-security files section"
-                                .to_string(),
-                        );
-                    }
-                }
-            }
-        } else if tail
-            .split('\n')
-            .any(|line| pytext::py_strip(line) == SECURITY_OMITTED_HEADER)
-        {
-            return Err("security omission section is allowed on security only".to_string());
-        }
-        return Ok(LocatedPacket { text, body_start });
-    }
-    let source_present = !source.as_os_str().is_empty();
-    let body = if source_present {
-        let Some(raw) = pytext::read_text(source) else {
-            return Err("cannot read packet or source for Effort header check".to_string());
-        };
-        Some(pytext::py_strip(&raw.replace("\r\n", "\n").replace('\r', "\n")).to_string())
-    } else {
-        None
-    };
-    let position = match &body {
-        Some(body) if !body.is_empty() => locate_body(&text, body),
-        _ => None,
-    };
-    if source_present && position.is_none() {
-        return Err(SOURCE_NOT_LOCATED.to_string());
-    }
-    let body_start = position.unwrap_or(text.len());
-    let header_area = if position.is_some() {
-        &text[..body_start]
-    } else {
-        &text[..header_block_end(&text)]
-    };
-    reject_duplicate_metadata(header_area, legacy_tier_list(header_area))?;
-    let omitted_outside_body = match (position, &body) {
-        (Some(pos), Some(body)) => {
-            let after = pos + body.len();
-            [&text[..pos], &text[after..]].iter().any(|area| {
-                area.split('\n')
-                    .any(|line| pytext::py_strip(line) == SECURITY_OMITTED_HEADER)
-            })
-        }
-        _ => text
-            .split('\n')
-            .any(|line| pytext::py_strip(line) == SECURITY_OMITTED_HEADER),
-    };
-    if omitted_outside_body {
-        return Err(if is_git_gate {
-            "security omission section requires a new-format git packet".to_string()
-        } else {
-            "security omission section is not valid for this packet".to_string()
-        });
-    }
-    if let Some(diff_header) = header("diff_sha256:") {
-        if !is_git_gate {
-            return Err("git diff metadata headers are not valid for this packet".to_string());
-        }
-        let base = if !base_hint.is_empty() {
-            base_hint.to_string()
-        } else {
-            header_base.clone()
-        };
-        let head = if !head_hint.is_empty() {
-            head_hint.to_string()
-        } else if !header_head.is_empty() {
-            header_head.clone()
-        } else {
-            git_trim(&["rev-parse", "HEAD"]).unwrap_or_default()
-        };
-        if !is_hex40(&base) || !is_hex40(&head) {
-            return Err(
-                "packet diff_sha256 base or head is not a 40-character hex commit".to_string(),
-            );
-        }
-        let bytes = git_output_bytes(&["diff", "--no-color", "--full-index", &base, &head, "--"])
-            .ok_or_else(|| "cannot hash the live diff".to_string())?;
-        let live = crate::task_protocol::sha256_hex(&bytes);
-        if diff_header != live
-            || diff_sha_hint
-                .filter(|value| !value.is_empty())
-                .is_some_and(|hint| hint != live)
-        {
-            return Err("packet diff_sha256 does not match the live diff".to_string());
-        }
-    }
-    Ok(LocatedPacket { text, body_start })
-}
-
-fn verify_check_packet_effort(
-    packet: &Path,
-    source: &Path,
-    evid: Option<&Path>,
-    diff_sha: Option<&str>,
-    binding: &PacketBinding,
-    expected: &[String],
-    triggers: &[String],
-) -> Result<(), String> {
-    let Some(raw) = pytext::read_text(packet) else {
-        return Err("cannot read packet or source for Effort header check".to_string());
-    };
-    let located = verify_and_locate_packet_body(PacketVerify {
-        raw: &raw,
-        source,
-        packet,
-        gate: binding.gate,
-        tier: binding.tier,
-        ui: binding.ui,
-        key: binding.key,
-        base_hint: binding.base_hint,
-        head_hint: binding.head_hint,
-        evid,
-        diff_sha,
-    })?;
-    check_packet_effort_at(
-        &located,
-        !source.as_os_str().is_empty(),
-        binding,
-        expected,
-        triggers,
-    )
-}
-
-fn dispatch_args_cli(skill_dir: &Path, argv: &[String]) -> u8 {
-    macro_rules! die {
-        ($($arg:tt)*) => {{
-            eprintln!("gate dispatch-args: {}", format!($($arg)*));
-            return 2;
-        }};
-    }
-    let mut evid = String::new();
-    let mut gate = String::new();
-    let mut tier = String::new();
-    let mut key = String::new();
-    let mut high_effort = String::new();
-    let mut ui = false;
-    let mut parent_instance = String::new();
-    let mut slot: Option<usize> = None;
-    let mut caps_file = String::new();
-    let mut index = 0usize;
-    while index < argv.len() {
-        let argument = argv[index].clone();
-        let (name, inline) = match argument.split_once('=') {
-            Some((name, value)) => (name.to_string(), Some(value.to_string())),
-            None => (argument.clone(), None),
-        };
-        let value = |index: &mut usize| take_nonempty_value(argv, index, &name, &inline);
-        match name.as_str() {
-            "--evid" => {
-                evid = match value(&mut index) {
-                    Ok(item) => item,
-                    Err(problem) => die!("{problem}"),
-                }
-            }
-            "--gate" => {
-                gate = match value(&mut index) {
-                    Ok(item) => item,
-                    Err(problem) => die!("{problem}"),
-                }
-            }
-            "--tier" => {
-                tier = match value(&mut index) {
-                    Ok(item) => item,
-                    Err(problem) => die!("{problem}"),
-                }
-            }
-            "--key" => {
-                key = match value(&mut index) {
-                    Ok(item) => item,
-                    Err(problem) => die!("{problem}"),
-                }
-            }
-            "--high-effort" => {
-                let tag = match value(&mut index) {
-                    Ok(item) => item,
-                    Err(problem) => die!("{problem}"),
-                };
-                if !high_effort.is_empty() {
-                    high_effort.push(',');
-                }
-                high_effort.push_str(&tag);
-            }
-            "--ui" => {
-                if inline.is_some() {
-                    die!("--ui does not take a value");
-                }
-                ui = true;
-            }
-            "--parent-instance" => {
-                parent_instance = match value(&mut index) {
-                    Ok(item) => item,
-                    Err(problem) => die!("{problem}"),
-                }
-            }
-            "--slot" => {
-                let raw = match value(&mut index) {
-                    Ok(item) => item,
-                    Err(problem) => die!("{problem}"),
-                };
-                slot = Some(match raw.parse::<usize>() {
-                    Ok(value) => value,
-                    Err(_) => die!("invalid --slot: {raw}"),
-                });
-            }
-            "--caps-file" => {
-                caps_file = match value(&mut index) {
-                    Ok(item) => item,
-                    Err(problem) => die!("{problem}"),
-                }
-            }
-            other => die!("unrecognized argument: {other}"),
-        }
-        index += 1;
-    }
-    if evid.is_empty() {
-        evid = std::env::var("EVID").unwrap_or_default();
-    }
-    if evid.is_empty() || !Path::new(&evid).is_dir() {
-        die!("EVID must name an existing directory");
-    }
-    if !matches!(gate.as_str(), "plan" | "review" | "security" | "epoch") {
-        die!("bad gate: {gate}");
-    }
-    if !matches!(tier.as_str(), "low" | "medium" | "high") {
-        die!("bad tier: {tier}");
-    }
-    if ui && !matches!(gate.as_str(), "plan" | "review") {
-        die!("--ui is valid on plan and review only");
-    }
-    if gate == "security" && tier != "high" {
-        die!("security gate requires tier high");
-    }
-    if (gate == "security" || gate == "epoch") && tier == "low" {
-        die!("low tier is not valid with {gate}");
-    }
-    let rcfg = match routing::load(skill_dir) {
-        Ok(config) => config,
-        Err(problem) => die!("invalid routing.json: {problem}"),
-    };
-    let mut triggers = match routing::parse_triggers(&gate, &high_effort) {
-        Ok(tags) => tags,
-        Err(problem) => die!("invalid --high-effort tags: {problem}"),
-    };
-    let evid_path = PathBuf::from(&evid);
-    let state = load_gate_state(&evid_path, &gate);
-    if state.reactive && !triggers.iter().any(|tag| tag == "reactive-round") {
-        triggers.push("reactive-round".to_string());
-    }
-    if key.is_empty() {
-        key = match gate.as_str() {
-            "plan" | "epoch" => {
-                let name = if gate == "plan" {
-                    "facts.md"
-                } else {
-                    "epoch.md"
-                };
-                let path = evid_path.join(name);
-                match fs::read(&path) {
-                    Ok(bytes) if !bytes.is_empty() => crate::task_protocol::sha256_hex(&bytes),
-                    _ => die!("cannot hash {} for --key", path.display()),
-                }
-            }
-            _ => {
-                let packet = evid_path.join(format!("packet-{gate}.md"));
-                let from_packet = pytext::read_text(&packet).and_then(|text| {
-                    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-                    leading_header_entries(&text)
-                        .into_iter()
-                        .find(|(prefix, _)| *prefix == "key:")
-                        .map(|(_, value)| value)
-                        .filter(|value| !value.is_empty())
-                });
-                match from_packet {
-                    Some(value) => value,
-                    None => match git_trim(&["rev-parse", "HEAD"]) {
-                        Some(value) if !value.is_empty() => value,
-                        _ => die!("cannot resolve --key for {gate}"),
-                    },
-                }
-            }
-        };
-    }
-    let caps = if !caps_file.is_empty() {
-        let path = Path::new(&caps_file);
-        match fs::symlink_metadata(path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    die!("caps file is a symlink");
-                }
-                if !meta.file_type().is_file() {
-                    die!("caps file is not a regular file");
-                }
-                if meta.len() > 4 * 1024 * 1024 {
-                    die!("caps file is larger than 4194304 bytes");
-                }
-            }
-            Err(error) => die!("cannot read caps file: {error}"),
-        }
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error) => die!("cannot read caps file: {error}"),
-        };
-        let text = String::from_utf8_lossy(&bytes);
-        match pytext::loads(&text) {
-            Some(value) => value,
-            None => die!("caps file is not valid JSON"),
-        }
-    } else {
-        match t3("orchestrator_capabilities", &Value::Object(Map::new())) {
-            Some(value) => value,
-            None => die!("orchestrator_capabilities unavailable"),
-        }
-    };
-    if !caps.get("providers").is_some_and(Value::is_array) {
-        die!("capabilities are malformed: missing providers");
-    }
-    let contracts = match routing::gate_contracts(&rcfg, &gate, ui) {
-        Ok(contracts) => contracts,
-        Err(problem) => die!("{problem}"),
-    };
-    let tried = usage_limit_tried(&state.rows, state.last_ok, &gate, &key);
-    let use_count = |model: &str, instance: &str| -> usize {
-        state
-            .rows
-            .iter()
-            .filter(|row| {
-                row.get("model").and_then(Value::as_str) == Some(model)
-                    && row.get("account").and_then(Value::as_str) == Some(instance)
-            })
-            .count()
-    };
-    let slot_value = slot.unwrap_or(0);
-    let mut selected: Option<(usize, routing::Contract, String)> = None;
-    for (idx, contract) in contracts.iter().enumerate() {
-        let live = live_instances(&caps, &contract.driver_kind, &contract.model);
-        if live.is_empty() {
-            continue;
-        }
-        let mut available: Vec<(usize, String)> = live
-            .into_iter()
-            .enumerate()
-            .filter(|(_, instance)| {
-                !tried.iter().any(|(model, account)| {
-                    model.as_deref() == Some(contract.model.as_str())
-                        && account.as_deref() == Some(instance.as_str())
-                })
-            })
-            .collect();
-        if available.is_empty() {
-            continue;
-        }
-        available.sort_by_key(|(original, instance)| {
-            let is_parent = if !parent_instance.is_empty() && instance == &parent_instance {
-                1u8
-            } else {
-                0u8
-            };
-            (is_parent, use_count(&contract.model, instance), *original)
-        });
-        let chosen = available[slot_value % available.len()].1.clone();
-        selected = Some((idx, contract.clone(), chosen));
-        break;
-    }
-    let Some((idx, contract, instance)) = selected else {
-        eprintln!("gate dispatch-args: every live instance is exhausted for {gate}");
-        return 3;
-    };
-    let effort = match routing::effort_for(
-        &rcfg,
-        &gate,
-        &tier,
-        !triggers.is_empty(),
-        ui,
-        Some(&contract.route),
-    ) {
-        Ok(effort) => effort,
-        Err(problem) => die!("{problem}"),
-    };
-    let mut options = Map::new();
-    options.insert(contract.option_key.clone(), Value::String(effort.clone()));
-    let mut target = Map::new();
-    target.insert("providerInstanceId".into(), Value::String(instance.clone()));
-    target.insert("model".into(), Value::String(contract.model.clone()));
-    target.insert("options".into(), Value::Object(options));
-    let mut out = Map::new();
-    out.insert("target".into(), Value::Object(target));
-    out.insert("route".into(), Value::String(contract.route.clone()));
-    out.insert(
-        "driver_kind".into(),
-        Value::String(contract.driver_kind.clone()),
-    );
-    out.insert("effort".into(), Value::String(effort));
-    out.insert(
-        "effort_triggers".into(),
-        Value::Array(
-            triggers
-                .iter()
-                .map(|tag| Value::String(tag.clone()))
-                .collect(),
-        ),
-    );
-    out.insert("fallback".into(), Value::Bool(idx > 0));
-    println!(
-        "{}",
-        pyjson::dumps(&Value::Object(out), &DumpOpts::default())
-    );
-    0
-}
-
-fn build_packet_cli(skill_dir: &Path, argv: &[String]) -> u8 {
-    macro_rules! fail {
-        ($($arg:tt)*) => {{
-            eprintln!("build-packet: {}", format!($($arg)*));
-            return 2;
-        }};
-    }
-    let mut gate = String::new();
-    let mut tier = String::new();
-    let mut evid = String::new();
-    let mut high_effort = String::new();
-    let mut ui = false;
-    let mut base = String::new();
-    let mut diff = String::new();
-    let mut delta = false;
-    let mut delta_from = String::new();
-    let mut index = 0usize;
-    while index < argv.len() {
-        let argument = argv[index].clone();
-        if !argument.starts_with('-') {
-            if gate.is_empty() {
-                gate = argument;
-            } else if tier.is_empty() {
-                tier = argument;
-            } else {
-                fail!("unrecognized argument: {argument}");
-            }
-            index += 1;
-            continue;
-        }
-        let (name, inline) = match argument.split_once('=') {
-            Some((name, value)) => (name.to_string(), Some(value.to_string())),
-            None => (argument.clone(), None),
-        };
-        let value = |index: &mut usize| take_nonempty_value(argv, index, &name, &inline);
-        match name.as_str() {
-            "--evid" => {
-                evid = match value(&mut index) {
-                    Ok(item) => item,
-                    Err(problem) => fail!("{problem}"),
-                }
-            }
-            "--high-effort" => {
-                let tag = match value(&mut index) {
-                    Ok(item) => item,
-                    Err(problem) => fail!("{problem}"),
-                };
-                if !high_effort.is_empty() {
-                    high_effort.push(',');
-                }
-                high_effort.push_str(&tag);
-            }
-            "--ui" => {
-                if inline.is_some() {
-                    fail!("--ui does not take a value");
-                }
-                ui = true;
-            }
-            "--base" => {
-                base = match value(&mut index) {
-                    Ok(item) => item,
-                    Err(problem) => fail!("{problem}"),
-                }
-            }
-            "--diff" => {
-                diff = match value(&mut index) {
-                    Ok(item) => item,
-                    Err(problem) => fail!("{problem}"),
-                }
-            }
-            "--delta" => {
-                if inline.is_some() {
-                    fail!("--delta does not take a value");
-                }
-                delta = true;
-            }
-            "--delta-from" => {
-                delta_from = match value(&mut index) {
-                    Ok(item) => item,
-                    Err(problem) => fail!("{problem}"),
-                }
-            }
-            other => fail!("unknown argument: {other}"),
-        }
-        index += 1;
-    }
-    if evid.is_empty() {
-        evid = std::env::var("EVID").unwrap_or_default();
-    }
-    if evid.is_empty() || !Path::new(&evid).is_dir() {
-        fail!("EVID must name an existing directory");
-    }
-    if gate.is_empty() || tier.is_empty() {
-        fail!("usage: build-packet <gate> <tier> [options]");
-    }
-    if !matches!(gate.as_str(), "plan" | "review" | "security" | "epoch") {
-        fail!("bad gate: {gate}");
-    }
-    if !matches!(tier.as_str(), "low" | "medium" | "high") {
-        fail!("bad tier: {tier}");
-    }
-    if ui && !matches!(gate.as_str(), "plan" | "review") {
-        fail!("--ui is valid on plan and review only");
-    }
-    if gate == "security" && tier != "high" {
-        fail!("security gate requires tier high");
-    }
-    if (gate == "security" || gate == "epoch") && tier == "low" {
-        fail!("low tier is not valid with {gate}");
-    }
-    if delta && !delta_from.is_empty() {
-        fail!("--delta and --delta-from are mutually exclusive");
-    }
-    if delta || !delta_from.is_empty() {
-        if !matches!(gate.as_str(), "review" | "security") {
-            fail!("--delta and --delta-from are valid on review and security only");
-        }
-        if !diff.is_empty() {
-            fail!("--delta requires git mode; no --diff");
-        }
-    }
-    if matches!(gate.as_str(), "plan" | "epoch") && (!diff.is_empty() || !base.is_empty()) {
-        fail!("{gate} reads EVID/facts.md or EVID/epoch.md; no --diff or --base");
-    }
-    let evid_path = PathBuf::from(&evid);
-    let effort_hdr =
-        match packet_effort_value(skill_dir, &evid_path, &gate, &tier, ui, &high_effort) {
-            Ok(header) => header,
-            Err(problem) => fail!("{problem}"),
-        };
-    let repo = Command::new("git")
-        .args(["rev-parse", "--git-dir"])
-        .output()
-        .is_ok_and(|output| output.status.success());
-    let top = if repo {
-        git_trim(&["rev-parse", "--show-toplevel"]).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    if repo && (matches!(gate.as_str(), "plan" | "epoch") || diff.is_empty()) {
-        let status = match git_output_bytes(&["status", "--porcelain", "--untracked-files=all"]) {
-            Some(bytes) => bytes,
-            None => fail!("cannot check git status"),
-        };
-        if !pytext::py_strip(&String::from_utf8_lossy(&status)).is_empty() {
-            fail!("worktree is dirty or has untracked files; a gate must run on a clean tree");
-        }
-    }
-    let mut body = String::new();
-    let key: String;
-    let mut head = String::new();
-    let mut base_ref = String::new();
-    let mut mb = String::new();
-    let mut full_sha = String::new();
-    let mut delta_used: Option<String> = None;
-    let mut prior_section: Option<String> = None;
-    let mut git_diff_mode = false;
-    if matches!(gate.as_str(), "plan" | "epoch") {
-        let name = if gate == "plan" {
-            "facts.md"
-        } else {
-            "epoch.md"
-        };
-        let path = evid_path.join(name);
-        let bytes = match fs::read(&path) {
-            Ok(bytes) if !bytes.is_empty() => bytes,
-            _ => fail!("missing {}", path.display()),
-        };
-        body = String::from_utf8_lossy(&bytes).into_owned();
-        key = crate::task_protocol::sha256_hex(&bytes);
-        if repo {
-            head = match git_trim(&["rev-parse", "HEAD"]) {
-                Some(value) if !value.is_empty() => value,
-                _ => fail!("cannot resolve HEAD"),
-            };
-        }
-    } else if !diff.is_empty() {
-        let bytes = match fs::read(Path::new(&diff)) {
-            Ok(bytes) if !bytes.is_empty() => bytes,
-            _ => fail!("missing diff file: {diff}"),
-        };
-        body = String::from_utf8_lossy(&bytes).into_owned();
-        key = crate::task_protocol::sha256_hex(&bytes);
-        if repo {
-            head = match git_trim(&["rev-parse", "HEAD"]) {
-                Some(value) if !value.is_empty() => value,
-                _ => fail!("cannot resolve HEAD"),
-            };
-        }
-    } else {
-        if !repo {
-            fail!("review/security need a git worktree or --diff");
-        }
-        git_diff_mode = true;
-        base_ref = if !base.is_empty() {
-            base.clone()
-        } else {
-            git_trim(&["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"])
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| "origin/main".to_string())
-        };
-        if !valid_base_ref(&base_ref) {
-            fail!("--base must be an origin/<branch> ref: {base_ref}");
-        }
-        mb = match git_trim(&["merge-base", &base_ref, "HEAD"]) {
-            Some(value) if !value.is_empty() => value,
-            _ => fail!("no merge-base with {base_ref}"),
-        };
-        head = match git_trim(&["rev-parse", "HEAD"]) {
-            Some(value) if !value.is_empty() => value,
-            _ => fail!("cannot resolve HEAD"),
-        };
-        let full_bytes = match git_output_bytes(&[
-            "diff",
-            "--no-color",
-            "--full-index",
-            mb.as_str(),
-            "HEAD",
-            "--",
-        ]) {
-            Some(bytes) => bytes,
-            None => fail!("cannot diff against {base_ref}"),
-        };
-        if pytext::py_strip(&String::from_utf8_lossy(&full_bytes)).is_empty() {
-            fail!("empty diff against {base_ref}");
-        }
-        full_sha = crate::task_protocol::sha256_hex(&full_bytes);
-        key = head.clone();
-        if delta || !delta_from.is_empty() {
-            let state = load_gate_state(&evid_path, &gate);
-            let window = state.rows.get(state.plan_start..).unwrap_or_default();
-            let tier_rank = rank(&tier).unwrap_or(0);
-            let eligible = |row: &Value| -> bool {
-                row.get("tier")
-                    .and_then(Value::as_str)
-                    .and_then(rank)
-                    .is_some_and(|prior| prior >= tier_rank)
-                    && (!ui || row.get("ui").and_then(Value::as_bool).unwrap_or(false))
-                    && row.get("provenance_mode").and_then(Value::as_str) == Some("t3-verified")
-            };
-            let selected = if delta {
-                window
-                    .iter()
-                    .rev()
-                    .find(|row| {
-                        eligible(row)
-                            && row.get("gate").and_then(Value::as_str) == Some(gate.as_str())
-                            && row.get("status").and_then(Value::as_str) == Some("ok")
-                            && row.get("base_sha").and_then(Value::as_str) == Some(mb.as_str())
-                            && row
-                                .get("file_sha256")
-                                .and_then(Value::as_str)
-                                .is_some_and(|v| !v.is_empty())
-                            && row.get("head_sha").and_then(Value::as_str)
-                                == row.get("key").and_then(Value::as_str)
-                            && row
-                                .get("head_sha")
-                                .and_then(Value::as_str)
-                                .is_some_and(is_hex40)
-                    })
-                    .and_then(|row| {
-                        row.get("head_sha")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                    })
-            } else {
-                if !is_hex40(&delta_from) {
-                    fail!("--delta-from must be a 40-character lowercase hex commit: {delta_from}");
-                }
-                window
-                    .iter()
-                    .rev()
-                    .find(|row| {
-                        eligible(row)
-                            && row.get("gate").and_then(Value::as_str) == Some(gate.as_str())
-                            && row.get("status").and_then(Value::as_str) == Some("ok")
-                            && row.get("base_sha").and_then(Value::as_str) == Some(mb.as_str())
-                            && row.get("key").and_then(Value::as_str) == Some(delta_from.as_str())
-                            && row.get("head_sha").and_then(Value::as_str)
-                                == Some(delta_from.as_str())
-                            && row
-                                .get("file_sha256")
-                                .and_then(Value::as_str)
-                                .is_some_and(|v| !v.is_empty())
-                    })
-                    .map(|_| delta_from.clone())
-            };
-            let Some(delta_sha) = selected else {
-                fail!("no verified ok {gate} row for --delta");
-            };
-            if !is_hex40(&delta_sha) {
-                fail!("delta_from must be a 40-character lowercase hex commit: {delta_sha}");
-            }
-            if delta_sha == head {
-                fail!("delta_from equals HEAD: {delta_sha}");
-            }
-            if !git_is_ancestor(&mb, &delta_sha) || !git_is_ancestor(&delta_sha, &head) {
-                fail!("delta_from {delta_sha} is not an ancestor of HEAD after the merge-base");
-            }
-            let delta_bytes =
-                match git_output_bytes(&["diff", "--no-color", delta_sha.as_str(), "HEAD", "--"]) {
-                    Some(bytes) => bytes,
-                    None => fail!("cannot diff from delta_from {delta_sha}"),
-                };
-            if pytext::py_strip(&String::from_utf8_lossy(&delta_bytes)).is_empty() {
-                fail!("empty delta diff from {delta_sha}");
-            }
-            prior_section =
-                match verified_delta_reference(&evid_path, &gate, &delta_sha, &mb, &tier, ui) {
-                    Ok(section) => Some(section),
-                    Err(problem) => fail!("{problem}"),
-                };
-            delta_used = Some(delta_sha);
-        }
-    }
-    let mut extras = String::new();
-    if repo && diff.is_empty() && matches!(gate.as_str(), "review" | "security") {
-        let review_path = Path::new(&top).join("REVIEW.md");
-        if file_regular_non_symlink(&review_path)
-            && let Ok(bytes) = fs::read(&review_path)
-            && !bytes.is_empty()
-        {
-            extras.push_str("\n## REVIEW.md\n");
-            extras.push_str(&String::from_utf8_lossy(&bytes));
-        }
-        if !base_ref.is_empty() {
-            let result = crate::task_protocol::run_cmd(
-                &["trail", "blast", "--no-owners", "--base", base_ref.as_str()],
-                Some(Path::new(".")),
-                Duration::from_secs(10),
-                None,
-                None,
-            );
-            if result.ok() && !result.stdout.is_empty() {
-                extras.push_str("\n## Trail blast\n");
-                let bytes = result.stdout.as_bytes();
-                if bytes.len() > 8192 {
-                    extras.push_str(&String::from_utf8_lossy(&bytes[..8192]));
-                    extras.push_str("\n[truncated to 8192 bytes]\n");
-                } else {
-                    extras.push_str(&result.stdout);
-                }
-            }
-        }
-    }
-    let headers = |ctx: Option<&str>| -> String {
-        let mut out = format!("Gate: {gate}\nTier: {tier}\nEffort: {effort_hdr}\n");
-        if ui {
-            out.push_str("Scope: ui\n");
-        }
-        out.push_str(&format!("key: {key}\n"));
-        if !head.is_empty() {
-            out.push_str(&format!("head: {head}\n"));
-        }
-        if !base_ref.is_empty() {
-            out.push_str(&format!("base_ref: {base_ref}\nbase: {mb}\n"));
-        }
-        if let Some(ctx) = ctx {
-            out.push_str(&format!("diff_sha256: {full_sha}\ndiff_context: {ctx}\n"));
-            if let Some(delta_sha) = &delta_used {
-                out.push_str(&format!("delta_from: {delta_sha}\n"));
-            }
-        }
-        out
-    };
-    let packet_text = if git_diff_mode {
-        let assemble = |ctx: &str| -> Result<String, String> {
-            let from = delta_used.as_deref().unwrap_or(&mb);
-            let (diff_body, omitted) = if gate == "security" {
-                let parts = security_packet_parts(from, ctx)?;
-                (parts.body, parts.omitted)
-            } else {
-                (review_packet_body(from, ctx)?, None)
-            };
-            let mut out = headers(Some(ctx));
-            out.push_str(&diff_body);
-            if let Some(section) = &prior_section {
-                out.push('\n');
-                out.push_str(section);
-            }
-            if let Some(section) = &omitted {
-                out.push('\n');
-                out.push_str(section);
-            }
-            out.push_str(&extras);
-            Ok(out)
-        };
-        let first = match assemble("8") {
-            Ok(text) => text,
-            Err(problem) => fail!("{problem}"),
-        };
-        if first.len() <= 122880 {
-            first
-        } else {
-            let second = match assemble("3") {
-                Ok(text) => text,
-                Err(problem) => fail!("{problem}"),
-            };
-            if second.len() > 204800 {
-                fail!(
-                    "packet is {} bytes (max 204800); split the candidate",
-                    second.len()
-                );
-            }
-            second
-        }
-    } else {
-        let mut text = headers(None);
-        text.push_str(&body);
-        if text.len() > 204800 {
-            fail!(
-                "packet is {} bytes (max 204800); split the candidate",
-                text.len()
-            );
-        }
-        text
-    };
-    let target = evid_path.join(format!("packet-{gate}.md"));
-    if let Err(problem) = atomic_write_no_symlink(&target, packet_text.as_bytes()) {
-        fail!("{problem}");
-    }
-    0
-}
-
-// ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
 
@@ -4228,6 +2712,1523 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
     } else {
         1
     }
+}
+
+// ---------------------------------------------------------------------------
+// Packet verification and dispatch/build helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct LocatedPacket {
+    text: String,
+    body_start: usize,
+}
+
+fn git_output_bytes(argv: &[&str]) -> Option<Vec<u8>> {
+    let output = Command::new("git").args(argv).output().ok()?;
+    if output.status.success() {
+        Some(output.stdout)
+    } else {
+        None
+    }
+}
+
+fn git_trim(argv: &[&str]) -> Option<String> {
+    let bytes = git_output_bytes(argv)?;
+    Some(pytext::py_strip(&String::from_utf8_lossy(&bytes)).to_string())
+}
+
+fn git_is_ancestor(ancestor: &str, descendant: &str) -> bool {
+    Command::new("git")
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn is_hex(text: &str, len: usize) -> bool {
+    text.len() == len
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn is_hex40(text: &str) -> bool {
+    is_hex(text, 40)
+}
+
+fn valid_base_ref(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix("origin/") else {
+        return false;
+    };
+    !rest.is_empty()
+        && !text.contains("..")
+        && rest
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'/' | b'-'))
+}
+
+fn file_regular_non_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
+
+fn header_prefix_key(line: &str) -> Option<(&'static str, &str)> {
+    let trimmed = strip_header_prefix(line);
+    for prefix in HEADER_PREFIXES {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return Some((prefix, rest));
+        }
+    }
+    None
+}
+
+fn leading_header_entries(text: &str) -> Vec<(&'static str, String)> {
+    let mut entries = Vec::new();
+    for line in text.split('\n') {
+        match header_prefix_key(line) {
+            Some((prefix, rest)) => entries.push((prefix, pytext::py_strip(rest).to_string())),
+            None => break,
+        }
+    }
+    entries
+}
+
+fn packet_is_new_format(text: &str) -> bool {
+    leading_header_entries(text)
+        .iter()
+        .any(|(prefix, _)| matches!(*prefix, "diff_context:" | "delta_from:"))
+}
+
+fn strict_header_binding(text: &str, gate: &str, tier: &str, ui: bool) -> bool {
+    let entries = leading_header_entries(text);
+    let values = |name: &str| -> Vec<&str> {
+        entries
+            .iter()
+            .filter(|(prefix, _)| *prefix == name)
+            .map(|(_, value)| value.as_str())
+            .collect()
+    };
+    let gate_values = values("Gate:");
+    let tier_values = values("Tier:");
+    if gate_values.len() != 1 || gate_values[0] != gate {
+        return false;
+    }
+    if tier_values.len() != 1 || tier_values[0] != tier {
+        return false;
+    }
+    if ui {
+        let scope = values("Scope:");
+        if scope.len() != 1 || scope[0] != "ui" {
+            return false;
+        }
+    } else if !values("Scope:").is_empty() {
+        return false;
+    }
+    true
+}
+
+/// The legacy all-tier packet layout written by older UI smoke fixtures:
+/// exactly one `Tier:` header for each of `low`, `medium`, and `high`.
+fn legacy_tier_list(header_area: &str) -> bool {
+    let tiers: Vec<String> = header_area
+        .split('\n')
+        .filter_map(|line| match header_prefix_key(line) {
+            Some(("Tier:", rest)) => Some(pytext::py_strip(rest).to_string()),
+            _ => None,
+        })
+        .collect();
+    tiers.len() == 3 && tiers == ["low", "medium", "high"]
+}
+
+fn reject_duplicate_metadata(header_area: &str, allow_duplicate_tier: bool) -> Result<(), String> {
+    let mut seen: Vec<(&'static str, usize)> = Vec::new();
+    for line in header_area.split('\n') {
+        let Some((prefix, _)) = header_prefix_key(line) else {
+            continue;
+        };
+        if prefix == "Effort:" || (allow_duplicate_tier && prefix == "Tier:") {
+            continue;
+        }
+        match seen.iter_mut().find(|(name, _)| *name == prefix) {
+            Some((_, count)) => *count += 1,
+            None => seen.push((prefix, 1)),
+        }
+    }
+    for (prefix, count) in seen {
+        if count > 1 {
+            return Err(format!(
+                "duplicate metadata header {} in packet",
+                prefix.trim_end_matches(':')
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn render_prior_findings_section(
+    gate: &str,
+    delta_from: &str,
+    document: &Value,
+) -> Result<String, String> {
+    let base = match document.get("structured_output") {
+        Some(inner) if inner.is_object() => inner,
+        _ => document,
+    };
+    if !base.is_object() {
+        return Err("prior gate output is not a JSON object".to_string());
+    }
+    let findings = match base.get("findings") {
+        Some(Value::Array(items)) => items.clone(),
+        None => Vec::new(),
+        Some(_) => return Err("prior gate output findings is not an array".to_string()),
+    };
+    let mut out = format!("## Prior findings ({gate} at {delta_from})\n");
+    if findings.is_empty() {
+        out.push_str("- none\n");
+    } else {
+        for finding in &findings {
+            out.push_str("- ");
+            out.push_str(&pyjson::dumps(
+                finding,
+                &DumpOpts {
+                    sort_keys: true,
+                    ..DumpOpts::default()
+                },
+            ));
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
+fn verified_delta_reference(
+    evid: &Path,
+    gate: &str,
+    delta_from: &str,
+    base_sha: &str,
+    tier: &str,
+    ui: bool,
+) -> Result<String, String> {
+    if !is_hex40(delta_from) {
+        return Err(format!(
+            "delta_from must be a 40-character lowercase hex commit: {delta_from}"
+        ));
+    }
+    let state = load_gate_state(evid, gate);
+    let Some(tier_rank) = rank(tier) else {
+        return Err(format!("unrecognized tier for delta reference: {tier}"));
+    };
+    let matched = state
+        .rows
+        .get(state.plan_start..)
+        .unwrap_or_default()
+        .iter()
+        .rev()
+        .find(|row| {
+            row.get("gate").and_then(Value::as_str) == Some(gate)
+                && row.get("status").and_then(Value::as_str) == Some("ok")
+                && row.get("key").and_then(Value::as_str) == Some(delta_from)
+                && row.get("head_sha").and_then(Value::as_str) == Some(delta_from)
+                && row.get("base_sha").and_then(Value::as_str) == Some(base_sha)
+                && row
+                    .get("tier")
+                    .and_then(Value::as_str)
+                    .and_then(rank)
+                    .is_some_and(|prior| prior >= tier_rank)
+                && (!ui || row.get("ui").and_then(Value::as_bool).unwrap_or(false))
+                && row.get("provenance_mode").and_then(Value::as_str) == Some("t3-verified")
+        });
+    let Some(row) = matched else {
+        return Err(format!(
+            "no verified ok {gate} row for delta_from {delta_from}"
+        ));
+    };
+    let expected = row.get("file_sha256").and_then(Value::as_str).unwrap_or("");
+    if expected.is_empty() {
+        return Err(format!("delta row {gate} {delta_from} has no file_sha256"));
+    }
+    let path = evid.join(format!("{gate}-{delta_from}.json"));
+    if !file_regular_non_symlink(&path) {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let bytes =
+        fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let actual = crate::task_protocol::sha256_hex(&bytes);
+    if actual != expected {
+        return Err(format!("{} does not match file_sha256", path.display()));
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let document = pytext::loads_message(&text)
+        .map_err(|problem| format!("invalid prior gate output {}: {problem}", path.display()))?;
+    render_prior_findings_section(gate, delta_from, &document)
+}
+
+const PRIOR_FINDINGS_PREFIX: &str = "## Prior findings (";
+const SECURITY_OMITTED_HEADER: &str = "## Omitted non-security files";
+const ALL_OMITTED_BODY: &str = "(all changed files omitted by the security filter)\n";
+
+#[derive(Debug, Clone)]
+struct RawEntry {
+    old_mode: String,
+    new_mode: String,
+    new_oid: String,
+    path: String,
+}
+
+fn parse_raw_entries(bytes: &[u8]) -> Result<Vec<RawEntry>, String> {
+    let mut parts = bytes.split(|byte| *byte == 0);
+    let mut entries = Vec::new();
+    loop {
+        let header = match parts.next() {
+            Some(header) if !header.is_empty() => header,
+            Some(_) => continue,
+            None => break,
+        };
+        let path = parts
+            .next()
+            .ok_or_else(|| "malformed git raw diff".to_string())?;
+        let path = std::str::from_utf8(path)
+            .map_err(|_| "security diff contains a non-UTF-8 path".to_string())?;
+        let header_text = std::str::from_utf8(header)
+            .map_err(|_| "security diff contains a malformed raw header".to_string())?;
+        let rest = header_text
+            .strip_prefix(':')
+            .ok_or_else(|| "malformed git raw diff".to_string())?;
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        if fields.len() < 5 {
+            return Err("malformed git raw diff".to_string());
+        }
+        entries.push(RawEntry {
+            old_mode: fields[0].to_string(),
+            new_mode: fields[1].to_string(),
+            new_oid: fields[3].to_string(),
+            path: path.to_string(),
+        });
+    }
+    Ok(entries)
+}
+
+fn is_security_omittable(path: &str, old_mode: &str, new_mode: &str) -> bool {
+    if crate::implement::is_agent_config(path) {
+        return false;
+    }
+    let lower: String = path.chars().map(pytext::ignore_case).collect();
+    if lower.starts_with(".github/") || lower.contains("/.github/") {
+        return false;
+    }
+    if !matches!(old_mode, "000000" | "100644") || !matches!(new_mode, "000000" | "100644") {
+        return false;
+    }
+    if path.contains('\n') || path.contains('\r') {
+        return false;
+    }
+    let name: String = pytext::basename(Path::new(path))
+        .chars()
+        .map(pytext::ignore_case)
+        .collect();
+    const LOCKS: [&str; 6] = [
+        "package-lock.json",
+        "bun.lock",
+        "bun.lockb",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "cargo.lock",
+    ];
+    name.ends_with(".snap")
+        || LOCKS.contains(&name.as_str())
+        || name.ends_with(".css")
+        || name.ends_with(".md")
+}
+
+fn per_file_diff_sha(top: &str, from: &str, path: &str) -> Result<String, String> {
+    let output = Command::new("git")
+        .args([
+            "-C",
+            top,
+            "--literal-pathspecs",
+            "diff",
+            "--no-color",
+            "--full-index",
+            "--no-renames",
+            from,
+            "HEAD",
+            "--",
+        ])
+        .arg(path)
+        .output()
+        .map_err(|error| format!("cannot diff {path}: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("cannot diff {path}"));
+    }
+    Ok(crate::task_protocol::sha256_hex(&output.stdout))
+}
+
+struct SecurityParts {
+    body: String,
+    omitted: Option<String>,
+}
+
+fn security_packet_parts(from: &str, ctx: &str) -> Result<SecurityParts, String> {
+    let top = git_trim(&["rev-parse", "--show-toplevel"])
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "cannot resolve the repository toplevel".to_string())?;
+    let raw = git_output_bytes(&[
+        "-C",
+        &top,
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "--no-renames",
+        "--raw",
+        "--abbrev=40",
+        "-z",
+        from,
+        "HEAD",
+        "--",
+    ])
+    .ok_or_else(|| "cannot enumerate the security diff".to_string())?;
+    let entries = parse_raw_entries(&raw)?;
+    if entries.is_empty() {
+        return Err("empty diff against the base ref".to_string());
+    }
+    let mut included: Vec<String> = Vec::new();
+    let mut omitted_lines: Vec<String> = Vec::new();
+    for entry in &entries {
+        if is_security_omittable(&entry.path, &entry.old_mode, &entry.new_mode) {
+            let sha = per_file_diff_sha(&top, from, &entry.path)?;
+            omitted_lines.push(format!(
+                "- {} blob={} diff_sha256={}",
+                entry.path, entry.new_oid, sha
+            ));
+        } else {
+            included.push(entry.path.clone());
+        }
+    }
+    let body = if included.is_empty() {
+        ALL_OMITTED_BODY.to_string()
+    } else {
+        let mut combined = String::new();
+        for chunk in included.chunks(200) {
+            let mut command = Command::new("git");
+            command.args([
+                "-C",
+                &top,
+                "--literal-pathspecs",
+                "diff",
+                &format!("-U{ctx}"),
+                "--no-color",
+                "--no-renames",
+                from,
+                "HEAD",
+                "--",
+            ]);
+            for path in chunk {
+                command.arg(path);
+            }
+            let output = command
+                .output()
+                .map_err(|error| format!("cannot diff included security files: {error}"))?;
+            if !output.status.success() {
+                return Err("cannot diff included security files".to_string());
+            }
+            combined.push_str(&String::from_utf8_lossy(&output.stdout));
+        }
+        if combined.is_empty() {
+            return Err("empty included security diff".to_string());
+        }
+        combined
+    };
+    let omitted = if omitted_lines.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "{SECURITY_OMITTED_HEADER}\n{}\n",
+            omitted_lines.join("\n")
+        ))
+    };
+    Ok(SecurityParts { body, omitted })
+}
+
+fn review_packet_body(from: &str, ctx: &str) -> Result<String, String> {
+    let bytes = git_output_bytes(&[
+        "diff",
+        &format!("-U{ctx}"),
+        "--no-color",
+        from,
+        "HEAD",
+        "--",
+    ])
+    .ok_or_else(|| "cannot diff the repository".to_string())?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    if pytext::py_strip(&text).is_empty() {
+        return Err("empty diff against the base ref".to_string());
+    }
+    Ok(text)
+}
+
+fn expect_section_after(tail: &str, expected_trimmed: &str, what: &str) -> Result<usize, String> {
+    if expected_trimmed.is_empty() {
+        return Err(format!("missing {what}"));
+    }
+    let mut skipped = 0usize;
+    while skipped < tail.len() {
+        let line_end = tail[skipped..]
+            .find('\n')
+            .map_or(tail.len(), |index| skipped + index);
+        if !pytext::py_strip(&tail[skipped..line_end]).is_empty() {
+            break;
+        }
+        skipped = if line_end < tail.len() {
+            line_end + 1
+        } else {
+            tail.len()
+        };
+    }
+    let rest = &tail[skipped..];
+    if !rest.starts_with(expected_trimmed) {
+        return Err(format!("packet {what} does not match the verified section"));
+    }
+    let after = &rest[expected_trimmed.len()..];
+    if !(after.is_empty() || after.starts_with('\n')) {
+        return Err(format!("packet {what} does not match the verified section"));
+    }
+    let after = after.trim_start_matches('\n');
+    if !(after.is_empty() || after.starts_with("## ")) {
+        return Err(format!("packet has unexpected content after {what}"));
+    }
+    Ok(skipped + expected_trimmed.len())
+}
+
+struct PacketVerify<'a> {
+    raw: &'a str,
+    source: &'a Path,
+    packet: &'a Path,
+    gate: &'a str,
+    tier: &'a str,
+    ui: bool,
+    key: &'a str,
+    base_hint: &'a str,
+    head_hint: &'a str,
+    evid: Option<&'a Path>,
+    diff_sha: Option<&'a str>,
+}
+
+fn outside_body_any(
+    text: &str,
+    position: Option<usize>,
+    body: Option<&str>,
+    matches: impl Fn(&str) -> bool,
+) -> bool {
+    match (position, body) {
+        (Some(pos), Some(body)) => {
+            let after = pos + body.len();
+            [&text[..pos], &text[after..]]
+                .iter()
+                .any(|area| area.split('\n').any(&matches))
+        }
+        _ => text.split('\n').any(&matches),
+    }
+}
+
+fn verify_and_locate_packet_body(verify: PacketVerify<'_>) -> Result<LocatedPacket, String> {
+    let PacketVerify {
+        raw: packet_raw,
+        source,
+        packet,
+        gate,
+        tier,
+        ui,
+        key,
+        base_hint,
+        head_hint,
+        evid: evid_arg,
+        diff_sha: diff_sha_hint,
+    } = verify;
+    let text = packet_raw.replace("\r\n", "\n").replace('\r', "\n");
+    let entries = leading_header_entries(&text);
+    let header = |name: &str| -> Option<&str> {
+        entries
+            .iter()
+            .find(|(prefix, _)| *prefix == name)
+            .map(|(_, value)| value.as_str())
+    };
+    let has_git_header = entries
+        .iter()
+        .any(|(prefix, _)| matches!(*prefix, "diff_sha256:" | "diff_context:" | "delta_from:"));
+    let header_base = header("base:").unwrap_or("").to_string();
+    let header_head = header("head:").unwrap_or("").to_string();
+    let header_base_ref = header("base_ref:").unwrap_or("").to_string();
+    let is_git_gate = (gate == "review" || gate == "security")
+        && (!header_base.is_empty() || !base_hint.is_empty());
+    if !is_git_gate && has_git_header {
+        return Err("git diff metadata headers are not valid for this packet".to_string());
+    }
+    let has_context = header("diff_context:").is_some();
+    let has_delta = header("delta_from:").is_some();
+    if is_git_gate && (has_context || has_delta) {
+        if !strict_header_binding(&text, gate, tier, ui) {
+            return Err("packet metadata headers do not bind the gate".to_string());
+        }
+        let ctx = header("diff_context:")
+            .ok_or_else(|| "new-format packet is missing diff_context".to_string())?;
+        if !matches!(ctx, "8" | "3") {
+            return Err(format!("invalid diff_context in packet: {ctx}"));
+        }
+        let diff_sha_header = header("diff_sha256:")
+            .ok_or_else(|| "new-format packet is missing diff_sha256".to_string())?;
+        if !is_hex40(&header_base) || !is_hex40(&header_head) {
+            return Err("packet base or head is not a 40-character hex commit".to_string());
+        }
+        if (!base_hint.is_empty() && !is_hex40(base_hint))
+            || (!head_hint.is_empty() && !is_hex40(head_hint))
+        {
+            return Err("packet base or head hint is not a 40-character hex commit".to_string());
+        }
+        if !valid_base_ref(&header_base_ref) {
+            return Err(format!("invalid base_ref in packet: {header_base_ref}"));
+        }
+        let live_head = git_trim(&["rev-parse", "HEAD"])
+            .filter(|value| is_hex40(value))
+            .ok_or_else(|| "cannot resolve the live HEAD".to_string())?;
+        if header_head != live_head {
+            return Err("packet head does not match the live HEAD".to_string());
+        }
+        if header("key:").unwrap_or("") != live_head || (!key.is_empty() && key != live_head) {
+            return Err("packet key does not match the live HEAD".to_string());
+        }
+        if !head_hint.is_empty() && head_hint != live_head {
+            return Err("packet head does not match the live HEAD".to_string());
+        }
+        let live_mb = git_trim(&["merge-base", &header_base_ref, "HEAD"])
+            .filter(|value| is_hex40(value))
+            .ok_or_else(|| "cannot resolve the merge-base".to_string())?;
+        if header_base != live_mb || (!base_hint.is_empty() && base_hint != live_mb) {
+            return Err("packet base does not match the live merge-base".to_string());
+        }
+        let full_bytes = git_output_bytes(&[
+            "diff",
+            "--no-color",
+            "--full-index",
+            live_mb.as_str(),
+            "HEAD",
+            "--",
+        ])
+        .ok_or_else(|| "cannot hash the live diff".to_string())?;
+        if pytext::py_strip(&String::from_utf8_lossy(&full_bytes)).is_empty() {
+            return Err("empty diff against the base ref".to_string());
+        }
+        let live_sha = crate::task_protocol::sha256_hex(&full_bytes);
+        if diff_sha_header != live_sha
+            || diff_sha_hint
+                .filter(|value| !value.is_empty())
+                .is_some_and(|hint| hint != live_sha)
+        {
+            return Err("packet diff_sha256 does not match the live diff".to_string());
+        }
+        let delta_opt = header("delta_from:").map(str::to_string);
+        let from = match &delta_opt {
+            Some(delta) => {
+                if !is_hex40(delta) {
+                    return Err(format!("invalid delta_from in packet: {delta}"));
+                }
+                if delta == &live_head {
+                    return Err("delta_from must precede HEAD".to_string());
+                }
+                if !git_is_ancestor(&live_mb, delta) || !git_is_ancestor(delta, &live_head) {
+                    return Err(
+                        "delta_from is not an ancestor of HEAD after the merge-base".to_string()
+                    );
+                }
+                let delta_bytes =
+                    git_output_bytes(&["diff", "--no-color", delta.as_str(), "HEAD", "--"])
+                        .ok_or_else(|| "cannot diff from delta_from".to_string())?;
+                if pytext::py_strip(&String::from_utf8_lossy(&delta_bytes)).is_empty() {
+                    return Err("empty delta diff".to_string());
+                }
+                delta.clone()
+            }
+            None => live_mb.clone(),
+        };
+        let evid = evid_arg
+            .map(Path::to_path_buf)
+            .or_else(|| packet.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let prior_section = match &delta_opt {
+            Some(delta) => Some(verified_delta_reference(
+                &evid, gate, delta, &live_mb, tier, ui,
+            )?),
+            None => None,
+        };
+        let (expected_body, omitted_section) = if gate == "security" {
+            let parts = security_packet_parts(&from, ctx)?;
+            (parts.body, parts.omitted)
+        } else {
+            (review_packet_body(&from, ctx)?, None)
+        };
+        let expected_body = expected_body.replace("\r\n", "\n").replace('\r', "\n");
+        let body_trim = pytext::py_strip(&expected_body);
+        let Some(body_start) = locate_body(&text, body_trim) else {
+            return Err(SOURCE_NOT_LOCATED.to_string());
+        };
+        reject_duplicate_metadata(&text[..body_start], false)?;
+        let header_end = header_block_end(&text);
+        if header_end > body_start || !pytext::py_strip(&text[header_end..body_start]).is_empty() {
+            return Err("packet has unexpected content before the source body".to_string());
+        }
+        let tail = &text[body_start + body_trim.len()..];
+        let mut rest = tail;
+        if let Some(section) = &prior_section {
+            let expected = pytext::py_strip(section);
+            let consumed = expect_section_after(rest, expected, "prior findings section")?;
+            rest = &rest[consumed..];
+            let count = tail
+                .split('\n')
+                .filter(|line| pytext::py_strip(line).starts_with(PRIOR_FINDINGS_PREFIX))
+                .count();
+            if count != 1 {
+                return Err("packet must hold exactly one prior findings section".to_string());
+            }
+        } else if tail
+            .split('\n')
+            .any(|line| pytext::py_strip(line).starts_with(PRIOR_FINDINGS_PREFIX))
+        {
+            return Err("packet has an unexpected prior findings section".to_string());
+        }
+        if gate == "security" {
+            let header_count = tail
+                .split('\n')
+                .filter(|line| pytext::py_strip(line) == SECURITY_OMITTED_HEADER)
+                .count();
+            match &omitted_section {
+                Some(section) => {
+                    if header_count != 1 {
+                        return Err(
+                            "packet must hold exactly one omitted non-security files section"
+                                .to_string(),
+                        );
+                    }
+                    expect_section_after(
+                        rest,
+                        pytext::py_strip(section),
+                        "omitted non-security files section",
+                    )?;
+                }
+                None => {
+                    if header_count != 0 {
+                        return Err(
+                            "packet has an unexpected omitted non-security files section"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        } else if tail
+            .split('\n')
+            .any(|line| pytext::py_strip(line) == SECURITY_OMITTED_HEADER)
+        {
+            return Err("security omission section is allowed on security only".to_string());
+        }
+        return Ok(LocatedPacket { text, body_start });
+    }
+    let source_present = !source.as_os_str().is_empty();
+    let body = if source_present {
+        let Some(raw) = pytext::read_text(source) else {
+            return Err("cannot read packet or source for Effort header check".to_string());
+        };
+        Some(pytext::py_strip(&raw.replace("\r\n", "\n").replace('\r', "\n")).to_string())
+    } else {
+        None
+    };
+    let position = match &body {
+        Some(body) if !body.is_empty() => locate_body(&text, body),
+        _ => None,
+    };
+    if source_present && position.is_none() {
+        return Err(SOURCE_NOT_LOCATED.to_string());
+    }
+    let body_start = position.unwrap_or(text.len());
+    let header_area = if position.is_some() {
+        &text[..body_start]
+    } else {
+        &text[..header_block_end(&text)]
+    };
+    reject_duplicate_metadata(header_area, legacy_tier_list(header_area))?;
+    if header_area.split('\n').any(|line| {
+        matches!(
+            header_prefix_key(line),
+            Some(("diff_sha256:" | "diff_context:" | "delta_from:", _))
+        )
+    }) {
+        return Err(if is_git_gate {
+            "git diff metadata headers require a contiguous new-format git packet".to_string()
+        } else {
+            "git diff metadata headers are not valid for this packet".to_string()
+        });
+    }
+    let omitted_outside_body = outside_body_any(&text, position, body.as_deref(), |line| {
+        pytext::py_strip(line) == SECURITY_OMITTED_HEADER
+    });
+    if omitted_outside_body {
+        return Err(if is_git_gate {
+            "security omission section requires a new-format git packet".to_string()
+        } else {
+            "security omission section is not valid for this packet".to_string()
+        });
+    }
+    let prior_outside_body = outside_body_any(&text, position, body.as_deref(), |line| {
+        pytext::py_strip(line).starts_with(PRIOR_FINDINGS_PREFIX)
+    });
+    if prior_outside_body {
+        return Err(if is_git_gate {
+            "prior findings section requires a new-format delta git packet".to_string()
+        } else {
+            "prior findings section is not valid for this packet".to_string()
+        });
+    }
+    Ok(LocatedPacket { text, body_start })
+}
+
+fn verify_check_packet_effort(
+    packet: &Path,
+    source: &Path,
+    evid: Option<&Path>,
+    diff_sha: Option<&str>,
+    binding: &PacketBinding,
+    expected: &[String],
+    triggers: &[String],
+) -> Result<(), String> {
+    let Some(raw) = pytext::read_text(packet) else {
+        return Err("cannot read packet or source for Effort header check".to_string());
+    };
+    let located = verify_and_locate_packet_body(PacketVerify {
+        raw: &raw,
+        source,
+        packet,
+        gate: binding.gate,
+        tier: binding.tier,
+        ui: binding.ui,
+        key: binding.key,
+        base_hint: binding.base_hint,
+        head_hint: binding.head_hint,
+        evid,
+        diff_sha,
+    })?;
+    check_packet_effort_at(
+        &located,
+        !source.as_os_str().is_empty(),
+        binding,
+        expected,
+        triggers,
+    )
+}
+
+fn dispatch_args_cli(skill_dir: &Path, argv: &[String]) -> u8 {
+    macro_rules! die {
+        ($($arg:tt)*) => {{
+            eprintln!("gate dispatch-args: {}", format!($($arg)*));
+            return 2;
+        }};
+    }
+    let mut evid = String::new();
+    let mut gate = String::new();
+    let mut tier = String::new();
+    let mut key = String::new();
+    let mut high_effort = String::new();
+    let mut ui = false;
+    let mut parent_instance = String::new();
+    let mut slot: Option<usize> = None;
+    let mut caps_file = String::new();
+    let mut index = 0usize;
+    while index < argv.len() {
+        let argument = argv[index].clone();
+        let (name, inline) = match argument.split_once('=') {
+            Some((name, value)) => (name.to_string(), Some(value.to_string())),
+            None => (argument.clone(), None),
+        };
+        let value = |index: &mut usize| take_nonempty_value(argv, index, &name, &inline);
+        match name.as_str() {
+            "--evid" => {
+                evid = match value(&mut index) {
+                    Ok(item) => item,
+                    Err(problem) => die!("{problem}"),
+                }
+            }
+            "--gate" => {
+                gate = match value(&mut index) {
+                    Ok(item) => item,
+                    Err(problem) => die!("{problem}"),
+                }
+            }
+            "--tier" => {
+                tier = match value(&mut index) {
+                    Ok(item) => item,
+                    Err(problem) => die!("{problem}"),
+                }
+            }
+            "--key" => {
+                key = match value(&mut index) {
+                    Ok(item) => item,
+                    Err(problem) => die!("{problem}"),
+                }
+            }
+            "--high-effort" => {
+                let tag = match value(&mut index) {
+                    Ok(item) => item,
+                    Err(problem) => die!("{problem}"),
+                };
+                if !high_effort.is_empty() {
+                    high_effort.push(',');
+                }
+                high_effort.push_str(&tag);
+            }
+            "--ui" => {
+                if inline.is_some() {
+                    die!("--ui does not take a value");
+                }
+                ui = true;
+            }
+            "--parent-instance" => {
+                parent_instance = match value(&mut index) {
+                    Ok(item) => item,
+                    Err(problem) => die!("{problem}"),
+                }
+            }
+            "--slot" => {
+                let raw = match value(&mut index) {
+                    Ok(item) => item,
+                    Err(problem) => die!("{problem}"),
+                };
+                slot = Some(match raw.parse::<usize>() {
+                    Ok(value) => value,
+                    Err(_) => die!("invalid --slot: {raw}"),
+                });
+            }
+            "--caps-file" => {
+                caps_file = match value(&mut index) {
+                    Ok(item) => item,
+                    Err(problem) => die!("{problem}"),
+                }
+            }
+            other => die!("unrecognized argument: {other}"),
+        }
+        index += 1;
+    }
+    if evid.is_empty() {
+        evid = std::env::var("EVID").unwrap_or_default();
+    }
+    if evid.is_empty() || !Path::new(&evid).is_dir() {
+        die!("EVID must name an existing directory");
+    }
+    if !matches!(gate.as_str(), "plan" | "review" | "security" | "epoch") {
+        die!("bad gate: {gate}");
+    }
+    if !matches!(tier.as_str(), "low" | "medium" | "high") {
+        die!("bad tier: {tier}");
+    }
+    if ui && !matches!(gate.as_str(), "plan" | "review") {
+        die!("--ui is valid on plan and review only");
+    }
+    if gate == "security" && tier != "high" {
+        die!("security gate requires tier high");
+    }
+    if (gate == "security" || gate == "epoch") && tier == "low" {
+        die!("low tier is not valid with {gate}");
+    }
+    let rcfg = match routing::load(skill_dir) {
+        Ok(config) => config,
+        Err(problem) => die!("invalid routing.json: {problem}"),
+    };
+    let mut triggers = match routing::parse_triggers(&gate, &high_effort) {
+        Ok(tags) => tags,
+        Err(problem) => die!("invalid --high-effort tags: {problem}"),
+    };
+    let evid_path = PathBuf::from(&evid);
+    let state = load_gate_state(&evid_path, &gate);
+    if state.reactive && !triggers.iter().any(|tag| tag == "reactive-round") {
+        triggers.push("reactive-round".to_string());
+    }
+    if key.is_empty() {
+        key = match gate.as_str() {
+            "plan" | "epoch" => {
+                let name = if gate == "plan" {
+                    "facts.md"
+                } else {
+                    "epoch.md"
+                };
+                let path = evid_path.join(name);
+                match fs::read(&path) {
+                    Ok(bytes) if !bytes.is_empty() => crate::task_protocol::sha256_hex(&bytes),
+                    _ => die!("cannot hash {} for --key", path.display()),
+                }
+            }
+            _ => {
+                let packet = evid_path.join(format!("packet-{gate}.md"));
+                let from_packet = pytext::read_text(&packet).and_then(|text| {
+                    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                    leading_header_entries(&text)
+                        .into_iter()
+                        .find(|(prefix, _)| *prefix == "key:")
+                        .map(|(_, value)| value)
+                        .filter(|value| !value.is_empty())
+                });
+                match from_packet {
+                    Some(value) => value,
+                    None => match git_trim(&["rev-parse", "HEAD"]) {
+                        Some(value) if !value.is_empty() => value,
+                        _ => die!("cannot resolve --key for {gate}"),
+                    },
+                }
+            }
+        };
+    }
+    let caps = if !caps_file.is_empty() {
+        let path = Path::new(&caps_file);
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    die!("caps file is a symlink");
+                }
+                if !meta.file_type().is_file() {
+                    die!("caps file is not a regular file");
+                }
+                if meta.len() > 4 * 1024 * 1024 {
+                    die!("caps file is larger than 4194304 bytes");
+                }
+            }
+            Err(error) => die!("cannot read caps file: {error}"),
+        }
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) => die!("cannot read caps file: {error}"),
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        match pytext::loads(&text) {
+            Some(value) => value,
+            None => die!("caps file is not valid JSON"),
+        }
+    } else {
+        match t3("orchestrator_capabilities", &Value::Object(Map::new())) {
+            Some(value) => value,
+            None => die!("orchestrator_capabilities unavailable"),
+        }
+    };
+    if !caps.get("providers").is_some_and(Value::is_array) {
+        die!("capabilities are malformed: missing providers");
+    }
+    let contracts = match routing::gate_contracts(&rcfg, &gate, ui) {
+        Ok(contracts) => contracts,
+        Err(problem) => die!("{problem}"),
+    };
+    let tried = usage_limit_tried(&state.rows, state.last_ok, &gate, &key);
+    let use_count = |model: &str, instance: &str| -> usize {
+        state
+            .rows
+            .iter()
+            .filter(|row| {
+                row.get("model").and_then(Value::as_str) == Some(model)
+                    && row.get("account").and_then(Value::as_str) == Some(instance)
+            })
+            .count()
+    };
+    let slot_value = slot.unwrap_or(0);
+    let mut selected: Option<(usize, routing::Contract, String)> = None;
+    for (idx, contract) in contracts.iter().enumerate() {
+        let live = live_instances(&caps, &contract.driver_kind, &contract.model);
+        if live.is_empty() {
+            continue;
+        }
+        let mut available: Vec<(usize, String)> = live
+            .into_iter()
+            .enumerate()
+            .filter(|(_, instance)| {
+                !tried.iter().any(|(model, account)| {
+                    model.as_deref() == Some(contract.model.as_str())
+                        && account.as_deref() == Some(instance.as_str())
+                })
+            })
+            .collect();
+        if available.is_empty() {
+            continue;
+        }
+        available.sort_by_key(|(original, instance)| {
+            let is_parent = if !parent_instance.is_empty() && instance == &parent_instance {
+                1u8
+            } else {
+                0u8
+            };
+            (is_parent, use_count(&contract.model, instance), *original)
+        });
+        let chosen = available[slot_value % available.len()].1.clone();
+        selected = Some((idx, contract.clone(), chosen));
+        break;
+    }
+    let Some((idx, contract, instance)) = selected else {
+        eprintln!("gate dispatch-args: every live instance is exhausted for {gate}");
+        return 3;
+    };
+    let effort = match routing::effort_for(
+        &rcfg,
+        &gate,
+        &tier,
+        !triggers.is_empty(),
+        ui,
+        Some(&contract.route),
+    ) {
+        Ok(effort) => effort,
+        Err(problem) => die!("{problem}"),
+    };
+    let mut options = Map::new();
+    options.insert(contract.option_key.clone(), Value::String(effort.clone()));
+    let mut target = Map::new();
+    target.insert("providerInstanceId".into(), Value::String(instance.clone()));
+    target.insert("model".into(), Value::String(contract.model.clone()));
+    target.insert("options".into(), Value::Object(options));
+    let mut out = Map::new();
+    out.insert("target".into(), Value::Object(target));
+    out.insert("route".into(), Value::String(contract.route.clone()));
+    out.insert(
+        "driver_kind".into(),
+        Value::String(contract.driver_kind.clone()),
+    );
+    out.insert("effort".into(), Value::String(effort));
+    out.insert(
+        "effort_triggers".into(),
+        Value::Array(
+            triggers
+                .iter()
+                .map(|tag| Value::String(tag.clone()))
+                .collect(),
+        ),
+    );
+    out.insert("fallback".into(), Value::Bool(idx > 0));
+    println!(
+        "{}",
+        pyjson::dumps(&Value::Object(out), &DumpOpts::default())
+    );
+    0
+}
+
+fn build_packet_cli(skill_dir: &Path, argv: &[String]) -> u8 {
+    macro_rules! fail {
+        ($($arg:tt)*) => {{
+            eprintln!("build-packet: {}", format!($($arg)*));
+            return 2;
+        }};
+    }
+    let mut gate = String::new();
+    let mut tier = String::new();
+    let mut evid = String::new();
+    let mut high_effort = String::new();
+    let mut ui = false;
+    let mut base = String::new();
+    let mut diff = String::new();
+    let mut delta = false;
+    let mut delta_from = String::new();
+    let mut index = 0usize;
+    while index < argv.len() {
+        let argument = argv[index].clone();
+        if !argument.starts_with('-') {
+            if gate.is_empty() {
+                gate = argument;
+            } else if tier.is_empty() {
+                tier = argument;
+            } else {
+                fail!("unrecognized argument: {argument}");
+            }
+            index += 1;
+            continue;
+        }
+        let (name, inline) = match argument.split_once('=') {
+            Some((name, value)) => (name.to_string(), Some(value.to_string())),
+            None => (argument.clone(), None),
+        };
+        let value = |index: &mut usize| take_nonempty_value(argv, index, &name, &inline);
+        match name.as_str() {
+            "--evid" => {
+                evid = match value(&mut index) {
+                    Ok(item) => item,
+                    Err(problem) => fail!("{problem}"),
+                }
+            }
+            "--high-effort" => {
+                let tag = match value(&mut index) {
+                    Ok(item) => item,
+                    Err(problem) => fail!("{problem}"),
+                };
+                if !high_effort.is_empty() {
+                    high_effort.push(',');
+                }
+                high_effort.push_str(&tag);
+            }
+            "--ui" => {
+                if inline.is_some() {
+                    fail!("--ui does not take a value");
+                }
+                ui = true;
+            }
+            "--base" => {
+                base = match value(&mut index) {
+                    Ok(item) => item,
+                    Err(problem) => fail!("{problem}"),
+                }
+            }
+            "--diff" => {
+                diff = match value(&mut index) {
+                    Ok(item) => item,
+                    Err(problem) => fail!("{problem}"),
+                }
+            }
+            "--delta" => {
+                if inline.is_some() {
+                    fail!("--delta does not take a value");
+                }
+                delta = true;
+            }
+            "--delta-from" => {
+                delta_from = match value(&mut index) {
+                    Ok(item) => item,
+                    Err(problem) => fail!("{problem}"),
+                }
+            }
+            other => fail!("unknown argument: {other}"),
+        }
+        index += 1;
+    }
+    if evid.is_empty() {
+        evid = std::env::var("EVID").unwrap_or_default();
+    }
+    if evid.is_empty() || !Path::new(&evid).is_dir() {
+        fail!("EVID must name an existing directory");
+    }
+    if gate.is_empty() || tier.is_empty() {
+        fail!("usage: build-packet <gate> <tier> [options]");
+    }
+    if !matches!(gate.as_str(), "plan" | "review" | "security" | "epoch") {
+        fail!("bad gate: {gate}");
+    }
+    if !matches!(tier.as_str(), "low" | "medium" | "high") {
+        fail!("bad tier: {tier}");
+    }
+    if ui && !matches!(gate.as_str(), "plan" | "review") {
+        fail!("--ui is valid on plan and review only");
+    }
+    if gate == "security" && tier != "high" {
+        fail!("security gate requires tier high");
+    }
+    if (gate == "security" || gate == "epoch") && tier == "low" {
+        fail!("low tier is not valid with {gate}");
+    }
+    if delta && !delta_from.is_empty() {
+        fail!("--delta and --delta-from are mutually exclusive");
+    }
+    if delta || !delta_from.is_empty() {
+        if !matches!(gate.as_str(), "review" | "security") {
+            fail!("--delta and --delta-from are valid on review and security only");
+        }
+        if !diff.is_empty() {
+            fail!("--delta requires git mode; no --diff");
+        }
+    }
+    if matches!(gate.as_str(), "plan" | "epoch") && (!diff.is_empty() || !base.is_empty()) {
+        fail!("{gate} reads EVID/facts.md or EVID/epoch.md; no --diff or --base");
+    }
+    let evid_path = PathBuf::from(&evid);
+    let effort_hdr =
+        match packet_effort_value(skill_dir, &evid_path, &gate, &tier, ui, &high_effort) {
+            Ok(header) => header,
+            Err(problem) => fail!("{problem}"),
+        };
+    let repo = Command::new("git")
+        .args(["rev-parse", "--git-dir"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    let top = if repo {
+        git_trim(&["rev-parse", "--show-toplevel"]).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    if repo && (matches!(gate.as_str(), "plan" | "epoch") || diff.is_empty()) {
+        let status = match git_output_bytes(&["status", "--porcelain", "--untracked-files=all"]) {
+            Some(bytes) => bytes,
+            None => fail!("cannot check git status"),
+        };
+        if !pytext::py_strip(&String::from_utf8_lossy(&status)).is_empty() {
+            fail!("worktree is dirty or has untracked files; a gate must run on a clean tree");
+        }
+    }
+    let mut body = String::new();
+    let key: String;
+    let mut head = String::new();
+    let mut base_ref = String::new();
+    let mut mb = String::new();
+    let mut full_sha = String::new();
+    let mut delta_used: Option<String> = None;
+    let mut prior_section: Option<String> = None;
+    let mut git_diff_mode = false;
+    if matches!(gate.as_str(), "plan" | "epoch") {
+        let name = if gate == "plan" {
+            "facts.md"
+        } else {
+            "epoch.md"
+        };
+        let path = evid_path.join(name);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) if !bytes.is_empty() => bytes,
+            _ => fail!("missing {}", path.display()),
+        };
+        body = String::from_utf8_lossy(&bytes).into_owned();
+        key = crate::task_protocol::sha256_hex(&bytes);
+        if repo {
+            head = match git_trim(&["rev-parse", "HEAD"]) {
+                Some(value) if !value.is_empty() => value,
+                _ => fail!("cannot resolve HEAD"),
+            };
+        }
+    } else if !diff.is_empty() {
+        let bytes = match fs::read(Path::new(&diff)) {
+            Ok(bytes) if !bytes.is_empty() => bytes,
+            _ => fail!("missing diff file: {diff}"),
+        };
+        body = String::from_utf8_lossy(&bytes).into_owned();
+        key = crate::task_protocol::sha256_hex(&bytes);
+        if repo {
+            head = match git_trim(&["rev-parse", "HEAD"]) {
+                Some(value) if !value.is_empty() => value,
+                _ => fail!("cannot resolve HEAD"),
+            };
+        }
+    } else {
+        if !repo {
+            fail!("review/security need a git worktree or --diff");
+        }
+        git_diff_mode = true;
+        base_ref = if !base.is_empty() {
+            base.clone()
+        } else {
+            git_trim(&["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"])
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "origin/main".to_string())
+        };
+        if !valid_base_ref(&base_ref) {
+            fail!("--base must be an origin/<branch> ref: {base_ref}");
+        }
+        mb = match git_trim(&["merge-base", &base_ref, "HEAD"]) {
+            Some(value) if !value.is_empty() => value,
+            _ => fail!("no merge-base with {base_ref}"),
+        };
+        head = match git_trim(&["rev-parse", "HEAD"]) {
+            Some(value) if !value.is_empty() => value,
+            _ => fail!("cannot resolve HEAD"),
+        };
+        let full_bytes = match git_output_bytes(&[
+            "diff",
+            "--no-color",
+            "--full-index",
+            mb.as_str(),
+            "HEAD",
+            "--",
+        ]) {
+            Some(bytes) => bytes,
+            None => fail!("cannot diff against {base_ref}"),
+        };
+        if pytext::py_strip(&String::from_utf8_lossy(&full_bytes)).is_empty() {
+            fail!("empty diff against {base_ref}");
+        }
+        full_sha = crate::task_protocol::sha256_hex(&full_bytes);
+        key = head.clone();
+        if delta || !delta_from.is_empty() {
+            let state = load_gate_state(&evid_path, &gate);
+            let window = state.rows.get(state.plan_start..).unwrap_or_default();
+            let tier_rank = rank(&tier).unwrap_or(0);
+            let eligible = |row: &Value| -> bool {
+                row.get("tier")
+                    .and_then(Value::as_str)
+                    .and_then(rank)
+                    .is_some_and(|prior| prior >= tier_rank)
+                    && (!ui || row.get("ui").and_then(Value::as_bool).unwrap_or(false))
+                    && row.get("provenance_mode").and_then(Value::as_str) == Some("t3-verified")
+            };
+            let selected = if delta {
+                window
+                    .iter()
+                    .rev()
+                    .find(|row| {
+                        eligible(row)
+                            && row.get("gate").and_then(Value::as_str) == Some(gate.as_str())
+                            && row.get("status").and_then(Value::as_str) == Some("ok")
+                            && row.get("base_sha").and_then(Value::as_str) == Some(mb.as_str())
+                            && row
+                                .get("file_sha256")
+                                .and_then(Value::as_str)
+                                .is_some_and(|v| !v.is_empty())
+                            && row.get("head_sha").and_then(Value::as_str)
+                                == row.get("key").and_then(Value::as_str)
+                            && row
+                                .get("head_sha")
+                                .and_then(Value::as_str)
+                                .is_some_and(is_hex40)
+                    })
+                    .and_then(|row| {
+                        row.get("head_sha")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+            } else {
+                if !is_hex40(&delta_from) {
+                    fail!("--delta-from must be a 40-character lowercase hex commit: {delta_from}");
+                }
+                window
+                    .iter()
+                    .rev()
+                    .find(|row| {
+                        eligible(row)
+                            && row.get("gate").and_then(Value::as_str) == Some(gate.as_str())
+                            && row.get("status").and_then(Value::as_str) == Some("ok")
+                            && row.get("base_sha").and_then(Value::as_str) == Some(mb.as_str())
+                            && row.get("key").and_then(Value::as_str) == Some(delta_from.as_str())
+                            && row.get("head_sha").and_then(Value::as_str)
+                                == Some(delta_from.as_str())
+                            && row
+                                .get("file_sha256")
+                                .and_then(Value::as_str)
+                                .is_some_and(|v| !v.is_empty())
+                    })
+                    .map(|_| delta_from.clone())
+            };
+            let Some(delta_sha) = selected else {
+                fail!("no verified ok {gate} row for --delta");
+            };
+            if !is_hex40(&delta_sha) {
+                fail!("delta_from must be a 40-character lowercase hex commit: {delta_sha}");
+            }
+            if delta_sha == head {
+                fail!("delta_from equals HEAD: {delta_sha}");
+            }
+            if !git_is_ancestor(&mb, &delta_sha) || !git_is_ancestor(&delta_sha, &head) {
+                fail!("delta_from {delta_sha} is not an ancestor of HEAD after the merge-base");
+            }
+            let delta_bytes =
+                match git_output_bytes(&["diff", "--no-color", delta_sha.as_str(), "HEAD", "--"]) {
+                    Some(bytes) => bytes,
+                    None => fail!("cannot diff from delta_from {delta_sha}"),
+                };
+            if pytext::py_strip(&String::from_utf8_lossy(&delta_bytes)).is_empty() {
+                fail!("empty delta diff from {delta_sha}");
+            }
+            prior_section =
+                match verified_delta_reference(&evid_path, &gate, &delta_sha, &mb, &tier, ui) {
+                    Ok(section) => Some(section),
+                    Err(problem) => fail!("{problem}"),
+                };
+            delta_used = Some(delta_sha);
+        }
+    }
+    let mut extras = String::new();
+    if repo && diff.is_empty() && matches!(gate.as_str(), "review" | "security") {
+        let review_path = Path::new(&top).join("REVIEW.md");
+        if file_regular_non_symlink(&review_path)
+            && let Ok(bytes) = fs::read(&review_path)
+            && !bytes.is_empty()
+        {
+            extras.push_str("\n## REVIEW.md\n");
+            extras.push_str(&String::from_utf8_lossy(&bytes));
+        }
+        if !base_ref.is_empty() {
+            let result = crate::task_protocol::run_cmd(
+                &["trail", "blast", "--no-owners", "--base", base_ref.as_str()],
+                Some(Path::new(".")),
+                Duration::from_secs(10),
+                None,
+                None,
+            );
+            if result.ok() && !result.stdout.is_empty() {
+                extras.push_str("\n## Trail blast\n");
+                let bytes = result.stdout.as_bytes();
+                if bytes.len() > 8192 {
+                    extras.push_str(&String::from_utf8_lossy(&bytes[..8192]));
+                    extras.push_str("\n[truncated to 8192 bytes]\n");
+                } else {
+                    extras.push_str(&result.stdout);
+                }
+            }
+        }
+    }
+    let headers = |ctx: Option<&str>| -> String {
+        let mut out = format!("Gate: {gate}\nTier: {tier}\nEffort: {effort_hdr}\n");
+        if ui {
+            out.push_str("Scope: ui\n");
+        }
+        out.push_str(&format!("key: {key}\n"));
+        if !head.is_empty() {
+            out.push_str(&format!("head: {head}\n"));
+        }
+        if !base_ref.is_empty() {
+            out.push_str(&format!("base_ref: {base_ref}\nbase: {mb}\n"));
+        }
+        if let Some(ctx) = ctx {
+            out.push_str(&format!("diff_sha256: {full_sha}\ndiff_context: {ctx}\n"));
+            if let Some(delta_sha) = &delta_used {
+                out.push_str(&format!("delta_from: {delta_sha}\n"));
+            }
+        }
+        out
+    };
+    let packet_text = if git_diff_mode {
+        let assemble = |ctx: &str| -> Result<String, String> {
+            let from = delta_used.as_deref().unwrap_or(&mb);
+            let (diff_body, omitted) = if gate == "security" {
+                let parts = security_packet_parts(from, ctx)?;
+                (parts.body, parts.omitted)
+            } else {
+                (review_packet_body(from, ctx)?, None)
+            };
+            let mut out = headers(Some(ctx));
+            out.push_str(&diff_body);
+            if let Some(section) = &prior_section {
+                out.push('\n');
+                out.push_str(section);
+            }
+            if let Some(section) = &omitted {
+                out.push('\n');
+                out.push_str(section);
+            }
+            out.push_str(&extras);
+            Ok(out)
+        };
+        let first = match assemble("8") {
+            Ok(text) => text,
+            Err(problem) => fail!("{problem}"),
+        };
+        if first.len() <= 122880 {
+            first
+        } else {
+            let second = match assemble("3") {
+                Ok(text) => text,
+                Err(problem) => fail!("{problem}"),
+            };
+            if second.len() > 204800 {
+                fail!(
+                    "packet is {} bytes (max 204800); split the candidate",
+                    second.len()
+                );
+            }
+            second
+        }
+    } else {
+        let mut text = headers(None);
+        text.push_str(&body);
+        if text.len() > 204800 {
+            fail!(
+                "packet is {} bytes (max 204800); split the candidate",
+                text.len()
+            );
+        }
+        text
+    };
+    let target = evid_path.join(format!("packet-{gate}.md"));
+    if let Err(problem) = atomic_write_no_symlink(&target, packet_text.as_bytes()) {
+        fail!("{problem}");
+    }
+    0
 }
 
 #[cfg(test)]
