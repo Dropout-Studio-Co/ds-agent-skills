@@ -1388,6 +1388,16 @@ fn reap_flags(argv: &[String]) -> Option<(String, String, ReapFlags)> {
     Some(((*worktree).clone(), (*me).clone(), flags))
 }
 
+/// PIDs whose working directory is `wt` or under it, minus our own ancestry.
+///
+/// Shared by `cleanup` and the round reaper: the exact `lsof` cwd scan, so a
+/// process the reaper would kill can never be ignored by cleanup.
+pub(crate) fn live_worktree_pids(wt: &Path) -> Result<BTreeSet<String>, String> {
+    let resolved = realpath(&wt.to_string_lossy());
+    let keep = ancestors(&std::process::id().to_string())?;
+    cwd_targets(&resolved, &keep)
+}
+
 fn pids_or_reap(command: &str, argv: &[String]) -> u8 {
     let Some((worktree, me, flags)) = reap_flags(argv) else {
         eprintln!("implement_lib.py: {command} needs WORKTREE PID [--pgid N] [--sentinel PATH]");
@@ -2509,6 +2519,16 @@ fn final_command(setup: &Setup, argv: &[String]) -> u8 {
     if why.is_empty() && !not_checked.is_array() {
         why = "not_checked in .impl/result.json is not a list".to_string();
     }
+    let sanity = match run_sanity(&worktree, base) {
+        Ok(report) => report,
+        Err(problem) => {
+            eprintln!("implement_lib.py: final: sanity check failed: {problem}");
+            return 1;
+        }
+    };
+    if why.is_empty() && !sanity.hard.is_empty() {
+        why = format!("sanity check failed: {}", sanity.hard.join("; "));
+    }
     let state = if why.is_empty() {
         result_status.clone().unwrap_or_default()
     } else {
@@ -2573,6 +2593,12 @@ fn final_command(setup: &Setup, argv: &[String]) -> u8 {
         "account".into(),
         Value::String(implementer.driver_kind.clone()),
     );
+    if !sanity.warnings.is_empty() {
+        document.insert(
+            "sanity_warnings".into(),
+            Value::Array(sanity.warnings.iter().cloned().map(Value::String).collect()),
+        );
+    }
     document.insert("tests_run".into(), tests);
     document.insert("not_checked".into(), not_checked);
     document.insert(
@@ -2625,6 +2651,866 @@ fn final_command(setup: &Setup, argv: &[String]) -> u8 {
         "{state}\t{}",
         if summary.is_empty() { "-" } else { &summary }
     );
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Local structural sanity and pre-gate audit notes
+// ---------------------------------------------------------------------------
+
+/// Hard and warning findings from [`run_sanity`].
+#[derive(Debug, Default)]
+pub struct SanityReport {
+    pub hard: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+fn git_output(worktree: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(args)
+        .output()
+        .map_err(|error| format!("cannot run git: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(output.stdout)
+}
+
+fn is_nul_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(8192).any(|byte| *byte == 0)
+}
+
+fn is_binary_diff_text(bytes: &[u8]) -> bool {
+    String::from_utf8_lossy(bytes).contains("Binary files ")
+}
+
+fn added_lines_from_diff(bytes: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .filter(|line| line.starts_with('+') && !line.starts_with("+++"))
+        .map(|line| line[1..].to_string())
+        .collect()
+}
+
+fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn is_stray_temp(path: &str) -> bool {
+    let name = basename(path);
+    name == ".DS_Store"
+        || name == "4913"
+        || name.starts_with(".#")
+        || name.ends_with('~')
+        || [".swp", ".swo", ".swx", ".tmp", ".bak", ".orig", ".rej"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+}
+
+fn conflict_start(line: &str) -> bool {
+    line == "<<<<<<<" || line.starts_with("<<<<<<< ")
+}
+
+fn conflict_end(line: &str) -> bool {
+    line == ">>>>>>>" || line.starts_with(">>>>>>> ")
+}
+
+fn is_comment_line(trimmed: &str) -> bool {
+    ["//", "#", "/*", "*", "<!--", "-- "]
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+}
+
+fn is_doc_data_ext(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".md", ".txt", ".json", ".toml", ".yaml", ".yml"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn push_unique(list: &mut Vec<String>, value: String) {
+    if !list.contains(&value) {
+        list.push(value);
+    }
+}
+
+/// Inspect added lines of non-binary working-tree and `<base>..HEAD` changes.
+pub fn run_sanity(worktree: &Path, base: &str) -> Result<SanityReport, String> {
+    let base_sha = String::from_utf8_lossy(&git_output(
+        worktree,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{base}^{{commit}}"),
+        ],
+    )?)
+    .trim()
+    .to_string();
+    let head_sha = String::from_utf8_lossy(&git_output(worktree, &["rev-parse", "HEAD"])?)
+        .trim()
+        .to_string();
+    let mut changed: BTreeSet<String> = BTreeSet::new();
+    let mut added: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut binary: BTreeSet<String> = BTreeSet::new();
+
+    let status = git_output(
+        worktree,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+        ],
+    )?;
+    for entry in status.split(|byte| *byte == 0) {
+        let Some(code_bytes) = entry.get(..2) else {
+            continue;
+        };
+        let Some(raw_path) = entry.get(3..) else {
+            continue;
+        };
+        if raw_path.is_empty() {
+            continue;
+        }
+        let Ok(path) = std::str::from_utf8(raw_path) else {
+            return Err(format!(
+                "a changed path is not valid UTF-8: {}",
+                String::from_utf8_lossy(raw_path)
+            ));
+        };
+        if path.starts_with(".impl/") {
+            continue;
+        }
+        let code = String::from_utf8_lossy(code_bytes);
+        if code.contains('D') {
+            continue;
+        }
+        changed.insert(path.to_string());
+        let full = worktree.join(path);
+        let non_regular = fs::symlink_metadata(&full).is_ok_and(|meta| {
+            let kind = meta.file_type();
+            !kind.is_file() && !kind.is_symlink()
+        });
+        if non_regular {
+            continue;
+        }
+        if code == "??" {
+            let bytes = match fs::read(&full) {
+                Ok(bytes) => bytes,
+                Err(_) => continue,
+            };
+            if is_nul_binary(&bytes) {
+                binary.insert(path.to_string());
+            } else {
+                let text = String::from_utf8_lossy(&bytes);
+                added
+                    .entry(path.to_string())
+                    .or_default()
+                    .extend(text.lines().map(str::to_string));
+            }
+        } else {
+            let numstat = git_output(
+                worktree,
+                &[
+                    "--literal-pathspecs",
+                    "diff",
+                    "--numstat",
+                    "-z",
+                    "HEAD",
+                    "--",
+                    path,
+                ],
+            )?;
+            if numstat.starts_with(b"-\t-\t") {
+                binary.insert(path.to_string());
+                continue;
+            }
+            let diff = git_output(
+                worktree,
+                &["--literal-pathspecs", "diff", "-U0", "HEAD", "--", path],
+            )?;
+            if is_binary_diff_text(&diff) {
+                binary.insert(path.to_string());
+            } else {
+                added
+                    .entry(path.to_string())
+                    .or_default()
+                    .extend(added_lines_from_diff(&diff));
+            }
+        }
+    }
+    if base_sha != head_sha {
+        let names = git_output(
+            worktree,
+            &[
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                "--diff-filter=d",
+                &base_sha,
+                &head_sha,
+                "--",
+            ],
+        )?;
+        for raw in names.split(|byte| *byte == 0) {
+            if raw.is_empty() {
+                continue;
+            }
+            let Ok(path) = std::str::from_utf8(raw) else {
+                return Err(format!(
+                    "a changed path is not valid UTF-8: {}",
+                    String::from_utf8_lossy(raw)
+                ));
+            };
+            if path.starts_with(".impl/") {
+                continue;
+            }
+            changed.insert(path.to_string());
+            let numstat = git_output(
+                worktree,
+                &[
+                    "--literal-pathspecs",
+                    "diff",
+                    "--numstat",
+                    "-z",
+                    &base_sha,
+                    &head_sha,
+                    "--",
+                    path,
+                ],
+            )?;
+            if numstat.starts_with(b"-\t-\t") {
+                binary.insert(path.to_string());
+                continue;
+            }
+            let diff = git_output(
+                worktree,
+                &[
+                    "--literal-pathspecs",
+                    "diff",
+                    "-U0",
+                    &base_sha,
+                    &head_sha,
+                    "--",
+                    path,
+                ],
+            )?;
+            if is_binary_diff_text(&diff) {
+                binary.insert(path.to_string());
+            } else {
+                added
+                    .entry(path.to_string())
+                    .or_default()
+                    .extend(added_lines_from_diff(&diff));
+            }
+        }
+    }
+
+    let mut report = SanityReport::default();
+    for path in &changed {
+        if is_stray_temp(path) {
+            push_unique(&mut report.hard, format!("stray-temp-file {path}"));
+        }
+    }
+    for (path, lines) in &added {
+        if binary.contains(path) {
+            continue;
+        }
+        let stripped: Vec<String> = lines
+            .iter()
+            .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
+            .collect();
+        let paired = stripped
+            .iter()
+            .any(|line| conflict_start(line) || conflict_end(line));
+        if stripped.iter().any(|line| {
+            conflict_start(line)
+                || conflict_end(line)
+                || line.starts_with("||||||| ")
+                || (paired && line == "=======")
+        }) {
+            push_unique(&mut report.hard, format!("merge-conflict-marker {path}"));
+        }
+    }
+    for (path, lines) in &added {
+        if binary.contains(path) || is_test_path(path) || is_doc_data_ext(path) {
+            continue;
+        }
+        let lower = path.to_ascii_lowercase();
+        let is_rs = lower.ends_with(".rs");
+        let is_js = [
+            ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".svelte", ".vue",
+        ]
+        .iter()
+        .any(|ext| lower.ends_with(ext));
+        let is_py = lower.ends_with(".py");
+        let full_text = fs::read(worktree.join(path))
+            .ok()
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+        let shell_ext = lower.ends_with(".sh") || lower.ends_with(".bash");
+        let shell_shebang = full_text.as_deref().is_some_and(|text| {
+            text.lines()
+                .next()
+                .is_some_and(|line| line.starts_with("#!") && line.contains("sh"))
+        });
+        let is_shell = shell_ext || shell_shebang;
+        let mut has_mktemp = false;
+        for raw in lines {
+            let line = raw.strip_suffix('\r').unwrap_or(raw);
+            let trimmed = line.trim_start();
+            if is_comment_line(trimmed) {
+                continue;
+            }
+            if is_rs && line.contains("dbg!(") {
+                push_unique(&mut report.warnings, format!("debug-marker {path}: dbg!("));
+            }
+            if is_js {
+                for marker in ["console.log(", "console.debug(", "debugger;"] {
+                    if line.contains(marker) {
+                        push_unique(
+                            &mut report.warnings,
+                            format!("debug-marker {path}: {marker}"),
+                        );
+                    }
+                }
+            }
+            if is_py {
+                for marker in ["breakpoint()", "pdb.set_trace()"] {
+                    if line.contains(marker) {
+                        push_unique(
+                            &mut report.warnings,
+                            format!("debug-marker {path}: {marker}"),
+                        );
+                    }
+                }
+            }
+            if is_shell && line.contains("mktemp") {
+                has_mktemp = true;
+            }
+        }
+        if has_mktemp {
+            let trapped = full_text
+                .as_deref()
+                .is_some_and(|text| text.lines().any(|line| line.contains("trap ")));
+            if !trapped {
+                push_unique(&mut report.warnings, format!("mktemp-without-trap {path}"));
+            }
+        }
+    }
+    report.hard.sort();
+    report.warnings.sort();
+    Ok(report)
+}
+
+fn sanity_command(argv: &[String]) -> u8 {
+    let [worktree, base] = argv else {
+        eprintln!("implement_lib.py: sanity needs WORKTREE BASE");
+        return 2;
+    };
+    if worktree.is_empty() || base.is_empty() || base.starts_with('-') {
+        eprintln!("implement_lib.py: sanity: bad worktree or base");
+        return 2;
+    }
+    let wt = Path::new(worktree);
+    let inside = Command::new("git")
+        .arg("-C")
+        .arg(wt)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output();
+    let is_worktree = inside.is_ok_and(|output| {
+        output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true"
+    });
+    if !is_worktree {
+        eprintln!("implement_lib.py: sanity: {worktree} is not a git worktree");
+        return 2;
+    }
+    let resolved = Command::new("git")
+        .arg("-C")
+        .arg(wt)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{base}^{{commit}}"),
+        ])
+        .output();
+    if !resolved.is_ok_and(|output| output.status.success()) {
+        eprintln!("implement_lib.py: sanity: invalid base {base}");
+        return 2;
+    }
+    match run_sanity(wt, base) {
+        Ok(report) => {
+            for finding in &report.hard {
+                println!("HARD {finding}");
+            }
+            for finding in &report.warnings {
+                println!("WARN {finding}");
+            }
+            if report.hard.is_empty() { 0 } else { 1 }
+        }
+        Err(problem) => {
+            eprintln!("implement_lib.py: sanity: {problem}");
+            1
+        }
+    }
+}
+
+const MAX_AUDIT_NOTES: usize = 122_880;
+const AUDIT_DIFF_MARKER: &str = "[diff truncated to fit 122880-byte audit-notes budget]";
+
+fn clip_at(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+fn clip_lines(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    match text[..end].rfind('\n') {
+        Some(position) => text[..=position].to_string(),
+        None => text[..end].to_string(),
+    }
+}
+
+fn bounded_marker(text: &str, max: usize, marker: &str) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let reserved = if marker.len() < max { marker.len() } else { 0 };
+    let marker = if reserved == 0 { "" } else { marker };
+    format!("{}{}", clip_at(text, max - reserved), marker)
+}
+
+fn regular_non_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| {
+        let kind = meta.file_type();
+        kind.is_file() && !kind.is_symlink()
+    })
+}
+
+fn flag_value(
+    argv: &[String],
+    index: &mut usize,
+    name: &str,
+    inline: &Option<String>,
+) -> Result<String, String> {
+    if let Some(value) = inline {
+        if value.is_empty() {
+            return Err(format!("{name} must not be empty"));
+        }
+        return Ok(value.clone());
+    }
+    let Some(value) = argv.get(*index + 1) else {
+        return Err(format!("{name} needs a value"));
+    };
+    if value.is_empty() {
+        return Err(format!("{name} must not be empty"));
+    }
+    *index += 1;
+    Ok(value.clone())
+}
+
+fn set_once(slot: &mut Option<String>, name: &str, value: String) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("duplicate {name}"));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn valid_origin_base(base: &str) -> bool {
+    let Some(rest) = base.strip_prefix("origin/") else {
+        return false;
+    };
+    if rest.is_empty()
+        || base.contains("..")
+        || base.ends_with(".lock")
+        || base.contains("//")
+        || base.ends_with('/')
+    {
+        return false;
+    }
+    base.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+}
+
+fn criteria_from_document(value: &Value) -> Option<String> {
+    let inner = value.get("structured_output").unwrap_or(value);
+    let items = inner.get("acceptance_criteria")?.as_array()?;
+    let lines: Vec<String> = items
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|item| format!("- {item}"))
+        .collect();
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
+    }
+}
+
+fn active_plan_criteria(evid: &Path) -> Option<String> {
+    if let Ok(log) = fs::read_to_string(evid.join("gates.log")) {
+        for line in log.lines().rev() {
+            let Some(row) = pytext::loads(line) else {
+                continue;
+            };
+            if row.get("gate").and_then(Value::as_str) == Some("plan")
+                && row.get("status").and_then(Value::as_str) == Some("ok")
+            {
+                let name = file_name_of(&row);
+                if !name.is_empty()
+                    && let Ok(text) = fs::read_to_string(evid.join(name))
+                    && let Some(doc) = pytext::loads(&text)
+                    && let Some(criteria) = criteria_from_document(&doc)
+                {
+                    return Some(criteria);
+                }
+            }
+        }
+    }
+    if let Ok(text) = fs::read_to_string(evid.join("brief-low.json"))
+        && let Some(doc) = pytext::loads(&text)
+        && let Some(criteria) = criteria_from_document(&doc)
+    {
+        return Some(criteria);
+    }
+    let mut names: Vec<String> = fs::read_dir(evid)
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with("plan-") && name.ends_with(".json"))
+        .collect();
+    names.sort();
+    for name in names.iter().rev() {
+        if let Ok(text) = fs::read_to_string(evid.join(name))
+            && let Some(doc) = pytext::loads(&text)
+            && let Some(criteria) = criteria_from_document(&doc)
+        {
+            return Some(criteria);
+        }
+    }
+    None
+}
+
+fn atomic_write_no_symlink(out: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = match out.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let meta = fs::metadata(parent)
+        .map_err(|error| format!("cannot read output directory {}: {error}", parent.display()))?;
+    if !meta.is_dir() {
+        return Err(format!(
+            "output directory {} is not a directory",
+            parent.display()
+        ));
+    }
+    match fs::symlink_metadata(out) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!("output {} is a symlink", out.display()));
+        }
+        Ok(meta) if meta.is_dir() => {
+            return Err(format!("output {} is a directory", out.display()));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!("cannot read output {}: {error}", out.display()));
+        }
+    }
+    let name = format!(
+        ".audit-notes.{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let temp = parent.join(name);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(|error| format!("cannot create {}: {error}", temp.display()))?;
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.flush()) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("cannot write {}: {error}", temp.display()));
+    }
+    if fs::symlink_metadata(out).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("output {} is a symlink", out.display()));
+    }
+    fs::rename(&temp, out).map_err(|error| {
+        let _ = fs::remove_file(&temp);
+        format!(
+            "cannot rename {} to {}: {error}",
+            temp.display(),
+            out.display()
+        )
+    })
+}
+
+fn audit_notes_command(argv: &[String]) -> u8 {
+    macro_rules! fail {
+        ($($arg:tt)*) => {{
+            eprintln!("implement_lib.py: audit-notes: {}", format!($($arg)*));
+            return 2;
+        }};
+    }
+    let mut evid: Option<String> = None;
+    let mut worktree: Option<String> = None;
+    let mut base: Option<String> = None;
+    let mut notes: Option<String> = None;
+    let mut out: Option<String> = None;
+    let mut index = 0usize;
+    while index < argv.len() {
+        let argument = argv[index].clone();
+        let (name, inline) = match argument.split_once('=') {
+            Some((name, value)) => (name.to_string(), Some(value.to_string())),
+            None => (argument.clone(), None),
+        };
+        let slot: &mut Option<String> = match name.as_str() {
+            "--evid" => &mut evid,
+            "--worktree" => &mut worktree,
+            "--base" => &mut base,
+            "--notes" => &mut notes,
+            "--out" => &mut out,
+            other => fail!("unrecognized argument: {other}"),
+        };
+        let value = match flag_value(argv, &mut index, &name, &inline) {
+            Ok(value) => value,
+            Err(problem) => fail!("{problem}"),
+        };
+        if let Err(problem) = set_once(slot, &name, value) {
+            fail!("{problem}");
+        }
+        index += 1;
+    }
+    let Some(evid_raw) = evid else {
+        fail!("--evid is required");
+    };
+    let Some(worktree_raw) = worktree else {
+        fail!("--worktree is required");
+    };
+    let Some(out_raw) = out else {
+        fail!("--out is required");
+    };
+    let evid_path = PathBuf::from(&evid_raw);
+    if !evid_path.is_dir() {
+        fail!("--evid must name an existing directory");
+    }
+    let wt = PathBuf::from(&worktree_raw);
+    let inside = Command::new("git")
+        .arg("-C")
+        .arg(&wt)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output();
+    if !inside.is_ok_and(|output| {
+        output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true"
+    }) {
+        fail!("--worktree is not a git worktree");
+    }
+    let out_path = PathBuf::from(&out_raw);
+    let parent = match out_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    if !parent.is_dir() {
+        fail!("--out parent {} is not a directory", parent.display());
+    }
+    if fs::symlink_metadata(&out_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        fail!("--out must not be a symlink");
+    }
+    let notes_path = match notes {
+        Some(raw) => {
+            let path = PathBuf::from(raw);
+            if !regular_non_symlink(&path) {
+                fail!("--notes must be a regular non-symlink file");
+            }
+            Some(path)
+        }
+        None => None,
+    };
+    let base_ref = match base {
+        Some(value) => {
+            if !valid_origin_base(&value) {
+                fail!("--base must be an origin/ ref without '..' or trailing .lock");
+            }
+            value
+        }
+        None => {
+            let detected = Command::new("git")
+                .arg("-C")
+                .arg(&wt)
+                .args(["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"])
+                .output();
+            let candidate = detected
+                .ok()
+                .filter(|output| output.status.success())
+                .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+                .filter(|value| valid_origin_base(value));
+            candidate.unwrap_or_else(|| "origin/main".to_string())
+        }
+    };
+    if !valid_origin_base(&base_ref) {
+        fail!("base ref {base_ref} is not a valid origin/ ref");
+    }
+    let mb_output = Command::new("git")
+        .arg("-C")
+        .arg(&wt)
+        .args(["merge-base", &base_ref, "HEAD"])
+        .output();
+    let mb = match mb_output {
+        Ok(output) if output.status.success() => {
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+        _ => fail!("cannot compute merge-base of {base_ref} and HEAD"),
+    };
+    if mb.is_empty() {
+        fail!("empty merge-base for {base_ref}");
+    }
+    let diff_output = Command::new("git")
+        .arg("-C")
+        .arg(&wt)
+        .args(["diff", "--no-color", &mb, "HEAD", "--"])
+        .output();
+    let diff = match diff_output {
+        Ok(output) if output.status.success() => {
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        }
+        _ => fail!("cannot read git diff {mb}..HEAD"),
+    };
+    if diff.trim().is_empty() {
+        fail!("empty merge-base..HEAD diff");
+    }
+    let plan_md = evid_path.join("PLAN.md");
+    let mut acceptance = String::new();
+    if regular_non_symlink(&plan_md)
+        && let Ok(bytes) = fs::read(&plan_md)
+    {
+        acceptance = clip_at(&String::from_utf8_lossy(&bytes), 16 * 1024);
+    }
+    if acceptance.trim().is_empty() {
+        acceptance = active_plan_criteria(&evid_path)
+            .unwrap_or_else(|| "(no acceptance criteria found)".to_string());
+    }
+    let sanity = match run_sanity(&wt, &mb) {
+        Ok(report) => report,
+        Err(problem) => fail!("sanity scan failed: {problem}"),
+    };
+    let repo_root = Command::new("git")
+        .arg("-C")
+        .arg(&wt)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()))
+        .unwrap_or_else(|| wt.clone());
+    let review_path = repo_root.join("REVIEW.md");
+    let review = if regular_non_symlink(&review_path) {
+        fs::read(&review_path)
+            .map(|bytes| clip_at(&String::from_utf8_lossy(&bytes), 8192))
+            .unwrap_or_default()
+    } else {
+        "(no REVIEW.md)".to_string()
+    };
+    let trail_raw = Command::new("trail")
+        .args(["--no-owners", "--base", &base_ref])
+        .current_dir(&wt)
+        .output();
+    let trail = match trail_raw {
+        Ok(output) if output.status.success() => bounded_marker(
+            &String::from_utf8_lossy(&output.stdout),
+            8192,
+            "[truncated to 8192 bytes]",
+        ),
+        _ => "(trail unavailable)".to_string(),
+    };
+    let extra_notes = match &notes_path {
+        Some(path) => fs::read(path)
+            .map(|bytes| clip_at(&String::from_utf8_lossy(&bytes), 8192))
+            .unwrap_or_default(),
+        None => String::new(),
+    };
+
+    let mut assembled = String::new();
+    assembled.push_str(
+        "## Pre-gate audit instructions\n\nYou are auditing the implementer round before any review gate. Read the diff, check every acceptance criterion, and report concrete `file:line` findings.\n\nPOL-34 nit checklist (resolve every nit, including minor, stylistic or optional ones):\n1. Docs and comments match behavior exactly (doc/comment-sync 20.5%).\n2. Error paths carry actionable messages and do not swallow failures.\n3. Tests cover the new behavior, the boundary, and the regression.\n4. Fail-closed validation rejects empty, malformed, or traversal input.\n5. Names and structure match surrounding conventions without duplication.\n6. No debug markers, temp files, merge markers, or unpaired cleanup.\n7. Contracts, types, and schemas stay synchronized across callers.\n8. Security and secret handling stay strict; no secrets in code or logs.\n9. Shell quoting and path handling are safe (shell-quoting/safety 1.3%).\n10. Diff stays minimal and within the plan's files.\n\n",
+    );
+    assembled.push_str("## Acceptance criteria\n\n");
+    assembled.push_str(&acceptance);
+    assembled.push_str("\n\n## Local sanity findings\n\n");
+    if sanity.hard.is_empty() && sanity.warnings.is_empty() {
+        assembled.push_str("none\n");
+    } else {
+        for finding in &sanity.hard {
+            assembled.push_str("HARD ");
+            assembled.push_str(finding);
+            assembled.push('\n');
+        }
+        for finding in &sanity.warnings {
+            assembled.push_str("WARN ");
+            assembled.push_str(finding);
+            assembled.push('\n');
+        }
+    }
+    assembled.push_str("\n## REVIEW.md\n\n");
+    assembled.push_str(&review);
+    assembled.push_str("\n\n## Trail blast\n\n");
+    assembled.push_str(&trail);
+    assembled.push('\n');
+    if notes_path.is_some() {
+        assembled.push_str("\n## Extra notes\n\n");
+        assembled.push_str(&extra_notes);
+        assembled.push('\n');
+    }
+    assembled.push_str("\n## Git diff\n\n");
+    let reserve = AUDIT_DIFF_MARKER.len() + 2;
+    if assembled.len() + diff.len() + reserve > MAX_AUDIT_NOTES
+        || assembled.len() + diff.len() > MAX_AUDIT_NOTES
+    {
+        let available = MAX_AUDIT_NOTES.saturating_sub(assembled.len() + reserve);
+        let cut = clip_lines(&diff, available);
+        assembled.push_str(&cut);
+        if !cut.is_empty() && !cut.ends_with('\n') && cut.len() < available {
+            assembled.push('\n');
+        }
+        assembled.push_str(AUDIT_DIFF_MARKER);
+        assembled.push('\n');
+    } else {
+        assembled.push_str(&diff);
+        if !diff.ends_with('\n') {
+            assembled.push('\n');
+        }
+    }
+    if assembled.len() > MAX_AUDIT_NOTES {
+        assembled = clip_at(&assembled, MAX_AUDIT_NOTES);
+    }
+    if let Err(problem) = atomic_write_no_symlink(&out_path, assembled.as_bytes()) {
+        fail!("{problem}");
+    }
     0
 }
 
@@ -2698,6 +3584,8 @@ pub fn cli(skill_dir: &Path, args: &[String]) -> u8 {
         }
         "pids" | "reap" => pids_or_reap(command, rest),
         "final" => final_command(&setup, rest),
+        "sanity" => sanity_command(rest),
+        "audit-notes" => audit_notes_command(rest),
         other => {
             eprintln!("implement_lib.py: unknown command {other}");
             1

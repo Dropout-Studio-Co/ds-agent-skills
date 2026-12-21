@@ -465,7 +465,7 @@ fn contract_is_eight_and_reference_documents_it() {
         "round 3+",
         "brief-low.json",
         "polish-nits",
-        "contract 7",
+        "contract 8",
     ] {
         assert!(
             reference.contains(needle),
