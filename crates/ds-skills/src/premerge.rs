@@ -196,29 +196,314 @@ fn parse_nit_location(location: &str) -> Option<String> {
     Some(path.to_string())
 }
 
-/// `git -c core.quotePath=false diff --name-only -z ...` as UTF-8 paths.
-fn git_nul_paths(args: &[&str]) -> Result<Vec<String>, String> {
+/// A 40-character lowercase hex commit id.
+fn is_hex_commit(value: &str) -> bool {
+    value.len() == 40 && is_lower_hex(value)
+}
+
+fn is_lower_hex(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn is_valid_base_name(base: &str) -> bool {
+    !base.is_empty() && !base.contains("..") && !base.bytes().any(|byte| byte <= 0x20)
+}
+
+fn is_octal_mode(value: &str) -> bool {
+    value.len() == 6 && value.bytes().all(|byte| (b'0'..=b'7').contains(&byte))
+}
+
+fn is_lower_hex_oid(value: &str) -> bool {
+    value.len() >= 40 && is_lower_hex(value)
+}
+
+/// Resolve `spec` to a pinned 40-character commit SHA with `git rev-parse`.
+fn git_resolve_commit(spec: &str) -> Result<String, String> {
     let output = Command::new("git")
-        .args(args)
+        .args(["rev-parse", "--verify", "--quiet", spec])
         .output()
-        .map_err(|error| format!("cannot run git: {error}"))?;
+        .map_err(|error| format!("cannot run git rev-parse: {error}"))?;
     if !output.status.success() {
         return Err(format!(
-            "git {} failed: {}",
-            args.join(" "),
+            "cannot resolve commit {spec}: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    let mut paths = Vec::new();
-    for part in output.stdout.split(|byte| *byte == 0) {
-        if part.is_empty() {
-            continue;
-        }
-        let text = std::str::from_utf8(part)
-            .map_err(|_| "git diff path is not valid UTF-8".to_string())?;
-        paths.push(text.to_string());
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|_| format!("git rev-parse {spec} returned non-UTF-8 output"))?;
+    let commit = stdout.trim().to_string();
+    if !is_hex_commit(&commit) {
+        return Err(format!(
+            "git rev-parse {spec} did not return a 40-character hex commit"
+        ));
     }
-    Ok(paths)
+    Ok(commit)
+}
+
+/// `true`/`false` from `git merge-base --is-ancestor`; any other exit fails closed.
+fn git_is_ancestor(ancestor: &str, descendant: &str) -> Result<bool, String> {
+    let output = Command::new("git")
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .output()
+        .map_err(|error| format!("cannot run git merge-base --is-ancestor: {error}"))?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(format!(
+            "git merge-base --is-ancestor {ancestor} {descendant} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+    }
+}
+
+/// Require exactly one merge base between `left` and `right`.
+fn git_unique_merge_base(left: &str, right: &str) -> Result<String, String> {
+    let output = Command::new("git")
+        .args(["merge-base", "--all", left, right])
+        .output()
+        .map_err(|error| format!("cannot run git merge-base --all: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git merge-base --all {left} {right} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|_| format!("git merge-base --all {left} {right} returned non-UTF-8 output"))?;
+    let lines: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return Err(format!("no merge base between {left} and {right}"));
+    }
+    if lines.len() > 1 {
+        return Err(format!("multiple merge bases between {left} and {right}"));
+    }
+    if !is_hex_commit(lines[0]) {
+        return Err(format!(
+            "git merge-base --all {left} {right} returned an invalid commit"
+        ));
+    }
+    Ok(lines[0].to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TreeDiffEntry {
+    old_mode: String,
+    new_mode: String,
+    old_oid: String,
+    new_oid: String,
+    status: String,
+}
+
+/// `git diff-tree -r --no-renames --no-abbrev --raw -z from to --` keyed by path.
+fn git_diff_tree_raw(from: &str, to: &str) -> Result<BTreeMap<String, TreeDiffEntry>, String> {
+    let output = Command::new("git")
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "diff.renames=false",
+            "diff-tree",
+            "-r",
+            "--no-renames",
+            "--no-abbrev",
+            "--raw",
+            "-z",
+            from,
+            to,
+            "--",
+        ])
+        .output()
+        .map_err(|error| format!("cannot run git diff-tree: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git diff-tree {from} {to} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let stdout = output.stdout;
+    if stdout.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    if stdout.last() != Some(&0) {
+        return Err(format!(
+            "git diff-tree {from} {to} output is not NUL-terminated"
+        ));
+    }
+    let body = &stdout[..stdout.len() - 1];
+    let fields: Vec<&[u8]> = body.split(|byte| *byte == 0).collect();
+    if !fields.len().is_multiple_of(2) {
+        return Err(format!(
+            "git diff-tree {from} {to} returned an odd number of NUL-delimited fields"
+        ));
+    }
+    let mut entries: BTreeMap<String, TreeDiffEntry> = BTreeMap::new();
+    for pair in fields.chunks(2) {
+        let meta = std::str::from_utf8(pair[0])
+            .map_err(|_| format!("git diff-tree {from} {to} returned non-UTF-8 metadata"))?;
+        let Some(rest) = meta.strip_prefix(':') else {
+            return Err(format!(
+                "git diff-tree {from} {to} metadata does not start with ':'"
+            ));
+        };
+        let parts: Vec<&str> = rest.split(' ').collect();
+        if parts.len() != 5 {
+            return Err(format!(
+                "git diff-tree {from} {to} metadata has {} fields",
+                parts.len()
+            ));
+        }
+        let (old_mode, new_mode, old_oid, new_oid, status) =
+            (parts[0], parts[1], parts[2], parts[3], parts[4]);
+        if !is_octal_mode(old_mode) || !is_octal_mode(new_mode) {
+            return Err(format!(
+                "git diff-tree {from} {to} returned an invalid file mode"
+            ));
+        }
+        if !is_lower_hex_oid(old_oid) || !is_lower_hex_oid(new_oid) {
+            return Err(format!(
+                "git diff-tree {from} {to} returned an invalid object id"
+            ));
+        }
+        if !matches!(status, "A" | "D" | "M" | "T") {
+            return Err(format!(
+                "git diff-tree {from} {to} returned unsupported status {status:?}"
+            ));
+        }
+        let path = std::str::from_utf8(pair[1])
+            .map_err(|_| format!("git diff-tree {from} {to} path is not valid UTF-8"))?;
+        if path.is_empty() {
+            return Err(format!("git diff-tree {from} {to} returned an empty path"));
+        }
+        let entry = TreeDiffEntry {
+            old_mode: old_mode.to_string(),
+            new_mode: new_mode.to_string(),
+            old_oid: old_oid.to_string(),
+            new_oid: new_oid.to_string(),
+            status: status.to_string(),
+        };
+        if entries.insert(path.to_string(), entry).is_some() {
+            return Err(format!(
+                "git diff-tree {from} {to} returned duplicate path {path:?}"
+            ));
+        }
+    }
+    Ok(entries)
+}
+
+/// Verify the post-`G` first-parent polish spine ending at `key`: linear or a
+/// sequence of clean merges whose second parent lies on `base_tip`.
+fn verify_polish_history(
+    g: &str,
+    key: &str,
+    base_tip: &str,
+    base_name: &str,
+) -> Result<(), String> {
+    let output = Command::new("git")
+        .args(["rev-list", "--parents", key, "--not", g, base_tip])
+        .output()
+        .map_err(|error| format!("cannot run git rev-list: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git rev-list {key} --not {g} {base_tip} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|_| "git rev-list returned non-UTF-8 output".to_string())?;
+    let mut commits: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for line in stdout.lines() {
+        let mut tokens = line.split_whitespace();
+        let Some(commit) = tokens.next() else {
+            return Err("git rev-list returned an empty line".to_string());
+        };
+        if !is_hex_commit(commit) {
+            return Err(format!(
+                "git rev-list returned an invalid commit {commit:?}"
+            ));
+        }
+        let mut parents = Vec::new();
+        for parent in tokens {
+            if !is_hex_commit(parent) {
+                return Err(format!(
+                    "git rev-list returned an invalid parent {parent:?}"
+                ));
+            }
+            parents.push(parent.to_string());
+        }
+        if commits.insert(commit.to_string(), parents).is_some() {
+            return Err(format!("git rev-list returned duplicate commit {commit}"));
+        }
+    }
+    if commits.is_empty() {
+        return Err(format!("no commits between {g} and {key}"));
+    }
+    if !commits.contains_key(key) {
+        return Err(format!("git rev-list did not include {key}"));
+    }
+    let mut cur = key.to_string();
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    while cur != g {
+        if !visited.insert(cur.clone()) {
+            return Err(format!("polish history has a cycle at {cur}"));
+        }
+        let Some(parents) = commits.get(&cur) else {
+            return Err(format!(
+                "commit {cur} is not on the polish history from {g} to {key}"
+            ));
+        };
+        match parents.as_slice() {
+            [] => {
+                return Err(format!(
+                    "commit {cur} is a root commit on the polish history"
+                ));
+            }
+            [p1] => {
+                if p1 != g && !commits.contains_key(p1) {
+                    return Err(format!(
+                        "commit {cur} first parent {p1} is not on the polish spine from {g} to {key}"
+                    ));
+                }
+                cur = p1.clone();
+            }
+            [p1, p2] => {
+                if p1 != g && !commits.contains_key(p1) {
+                    return Err(format!(
+                        "merge {cur} first parent {p1} is not on the polish spine from {g} to {key}"
+                    ));
+                }
+                if !git_is_ancestor(p2, base_tip)? {
+                    return Err(format!(
+                        "merge {cur} second parent {p2} is not an ancestor of origin/{base_name}"
+                    ));
+                }
+                let merge_base = git_unique_merge_base(p1, p2)?;
+                if git_diff_tree_raw(p1, &cur)? != git_diff_tree_raw(&merge_base, p2)? {
+                    return Err(format!(
+                        "merge {cur} does not cleanly apply its second parent's diff"
+                    ));
+                }
+                cur = p1.clone();
+            }
+            _ => {
+                return Err(format!(
+                    "merge {cur} is an octopus merge with {} parents",
+                    parents.len()
+                ));
+            }
+        }
+    }
+    if visited.len() != commits.len() {
+        return Err(format!(
+            "polish history from {g} to {key} contains side-branch commits"
+        ));
+    }
+    Ok(())
 }
 
 /// Parse `EVID/polish-nits-<key>.md` and return its `Base-Gate-Head` `G`.
@@ -246,11 +531,7 @@ fn parse_polish_nits(path: &Path, key: &str) -> Result<String, String> {
                 return Err("duplicate Base-Gate-Head line".to_string());
             }
             let value = pytext::py_strip(rest).to_string();
-            if value.len() != 40
-                || !value
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            {
+            if !is_hex_commit(&value) {
                 return Err("Base-Gate-Head is not a 40-character hex commit".to_string());
             }
             base = Some(value);
@@ -684,7 +965,7 @@ impl Evidence {
         prior_ok >= 2 && prior_fail
     }
 
-    /// Validate a Conductor-verified `polish-nits` carry from `G` to `key`.
+    /// Validate a Conductor-verified, merge-aware `polish-nits` carry from `G` to `key`.
     fn polish_carry(
         &self,
         key: &str,
@@ -692,38 +973,33 @@ impl Evidence {
         implementation: &[Value],
         active_plan_sha: &str,
     ) -> Result<PolishCarry, String> {
-        if key.len() != 40
-            || !key
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
+        if !is_hex_commit(key) {
             return Err("Head is not a 40-character lowercase hex commit".to_string());
         }
         let polish_file = self.evid.join(format!("polish-nits-{key}.md"));
         let g = parse_polish_nits(&polish_file, key)?;
-        let ancestor = Command::new("git")
-            .args(["merge-base", "--is-ancestor", &g, key])
-            .status()
-            .map_err(|error| format!("cannot run git merge-base: {error}"))?;
-        if !ancestor.success() {
+        if !is_valid_base_name(&self.base) {
+            return Err(format!("invalid base name {:?}", self.base));
+        }
+        let base_tip =
+            git_resolve_commit(&format!("refs/remotes/origin/{}^{{commit}}", self.base))?;
+        if !git_is_ancestor(&g, key)? {
             return Err(format!("{g} is not an ancestor of {key}"));
         }
-        let merges = Command::new("git")
-            .args(["rev-list", "--merges", &format!("{g}..{key}")])
-            .output()
-            .map_err(|error| format!("cannot run git rev-list: {error}"))?;
-        if !merges.status.success() || !String::from_utf8_lossy(&merges.stdout).trim().is_empty() {
-            return Err(format!("{g}..{key} is not linear"));
+        if git_is_ancestor(key, &base_tip)? {
+            return Err(format!(
+                "{key} is already an ancestor of origin/{}",
+                self.base
+            ));
         }
-        let Some((g_merge, _)) = self.gmerge(&self.base, &g) else {
-            return Err("cannot resolve the gated merge-base".to_string());
-        };
-        let Some((h_merge, _)) = self.gmerge(&self.base, key) else {
-            return Err("cannot resolve the current merge-base".to_string());
-        };
-        if g_merge != h_merge {
-            return Err("merge-base differs between the gated head and HEAD".to_string());
+        let g_merge = git_unique_merge_base(&base_tip, &g)?;
+        let h_merge = git_unique_merge_base(&base_tip, key)?;
+        if !git_is_ancestor(&g_merge, &h_merge)? {
+            return Err(format!(
+                "merge-base {g_merge} is not an ancestor of {h_merge}"
+            ));
         }
+        verify_polish_history(&g, key, &base_tip, &self.base)?;
         let mut passing: BTreeMap<String, (i64, Value)> = BTreeMap::new();
         let mut nit_finding_files: BTreeSet<String> = BTreeSet::new();
         let mut gate_ts_min = i64::MAX;
@@ -869,38 +1145,33 @@ impl Evidence {
                 impl_polish_files.insert(path.to_string());
             }
         }
-        let polish_diff_files = git_nul_paths(&[
-            "-c",
-            "core.quotePath=false",
-            "diff",
-            "--name-only",
-            "--no-renames",
-            "-z",
-            &g,
-            key,
-            "--",
-        ])?;
-        if polish_diff_files.is_empty() {
-            return Err(format!("git diff {g} {key} is empty"));
+        let gated_entries = git_diff_tree_raw(&g_merge, &g)?;
+        let head_entries = git_diff_tree_raw(&h_merge, key)?;
+        let base_entries = if g_merge == h_merge {
+            BTreeMap::new()
+        } else {
+            git_diff_tree_raw(&g_merge, &h_merge)?
+        };
+        let mut polish_diff_files: BTreeSet<String> = BTreeSet::new();
+        for path in gated_entries.keys().chain(head_entries.keys()) {
+            if gated_entries.get(path) != head_entries.get(path) {
+                polish_diff_files.insert(path.clone());
+            }
         }
-        let gated_diff_files: BTreeSet<String> = git_nul_paths(&[
-            "-c",
-            "core.quotePath=false",
-            "diff",
-            "--name-only",
-            "--no-renames",
-            "-z",
-            &g_merge,
-            &g,
-            "--",
-        ])?
-        .into_iter()
-        .collect();
+        if polish_diff_files.is_empty() {
+            return Err(format!("polish diff between {g} and {key} is empty"));
+        }
         for path in &polish_diff_files {
+            if base_entries.contains_key(path) {
+                return Err(format!(
+                    "{path} was also modified on origin/{} between {g_merge} and {h_merge}",
+                    self.base
+                ));
+            }
             if !impl_polish_files.contains(path) {
                 return Err(format!("{path} was not changed by a polish-nits row"));
             }
-            if !gated_diff_files.contains(path) && !nit_finding_files.contains(path) {
+            if !gated_entries.contains_key(path) && !nit_finding_files.contains(path) {
                 return Err(format!(
                     "{path} is outside the gated diff and nit finding files"
                 ));
