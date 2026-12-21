@@ -40,7 +40,7 @@ else [ $# -ge 1 ] || { usage >&2; exit 2; }; tier=$1; shift; case $tier in low|m
 while [ $# -gt 0 ]; do case $1 in
   --bootstrap) shift; [ $# -gt 0 ] && [ -n "$1" ] || die "--bootstrap needs a command or none"; boot=$1; hasboot=1 ;;
   --step) [ "$mode" != audit ] || die "--step cannot be used with --audit"; shift; [ $# -gt 0 ] || die "--step needs a name"; step=$1 ;;
-  --base) [ "$mode" = audit ] && [ $# -gt 0 ] && [ -n "$1" ] || die "--base needs a ref and applies only to --audit"; audit_base=$1 ;;
+  --base) shift; [ "$mode" = audit ] && [ $# -gt 0 ] && [ -n "$1" ] || die "--base needs a ref and applies only to --audit"; audit_base=$1 ;;
   --notes) shift; { [ "$mode" = run ] || [ "$mode" = audit ]; } && [ $# -gt 0 ] || die "--notes needs a file"; [ -f "$1" ] || die "missing notes file: $1"; notes=$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1"); extra_notes=$notes ;;
   *) die "unknown argument: $1" ;; esac; shift; done
 [ "$hasboot" = 1 ] || die "--bootstrap <cmd|none> is required (the repo's setup command, from its AGENTS.md/CLAUDE.md/README)"

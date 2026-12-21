@@ -206,8 +206,6 @@ fn plan_row(evid: &Path, file: &str) -> String {
 fn sanity_checks_hard_warnings_and_validation() {
     let t = Temp::new("sanity");
     let repo = init_repo(&t, "repo");
-    let sk = skill();
-    let sks = sk.to_str().unwrap();
     let r = repo.to_str().unwrap();
     let head = git(&repo, &["rev-parse", "HEAD"]);
     let san = |base: &str| impl_cli(&t, &["sanity", r, base], &repo);
@@ -215,6 +213,16 @@ fn sanity_checks_hard_warnings_and_validation() {
     ck(&clean, 0);
     assert!(!both(&clean).contains("HARD"), "{}", both(&clean));
     assert!(!both(&clean).contains("WARN"), "{}", both(&clean));
+    #[cfg(unix)]
+    {
+        let outside = t.j("outside.txt");
+        wr(&outside, "<<<<<<< HEAD\nconsole.log('x');\n");
+        std::os::unix::fs::symlink(&outside, repo.join("src/link.ts")).unwrap();
+        let o = san(&head);
+        ck(&o, 0);
+        assert!(!both(&o).contains("src/link.ts"), "{}", both(&o));
+        fs::remove_file(repo.join("src/link.ts")).unwrap();
+    }
     wr(&repo.join("src/conflict.txt"), "a\n<<<<<<< HEAD\nb\n");
     let o = san(&head);
     ck(&o, 1);
@@ -236,6 +244,10 @@ fn sanity_checks_hard_warnings_and_validation() {
     wr(&repo.join("tests/test_app.ts"), "console.log('x');\n");
     wr(&repo.join("src/run.sh"), "#!/bin/sh\nmktemp -d\n");
     wr(
+        &repo.join("src/comment.sh"),
+        "#!/bin/sh\n# trap 'rm -rf \"$t\"' EXIT\nmktemp -d\n",
+    );
+    wr(
         &repo.join("src/good.sh"),
         "#!/bin/sh\nt=$(mktemp -d)\ntrap 'rm -rf \"$t\"' EXIT\n",
     );
@@ -246,10 +258,19 @@ fn sanity_checks_hard_warnings_and_validation() {
     assert!(!o.1.contains("HARD"), "{}", both(&o));
     assert!(o.1.contains("src/app.ts"), "{}", both(&o));
     assert!(o.1.contains("src/run.sh"), "{}", both(&o));
+    assert!(o.1.contains("src/comment.sh"), "{}", both(&o));
     assert!(!o.1.contains("src/good.sh"), "{}", both(&o));
     assert!(!o.1.contains("src/comment.rs"), "{}", both(&o));
     assert!(!o.1.contains("tests/test_app.ts"), "{}", both(&o));
     assert!(!o.1.contains("src/bin.ts"), "{}", both(&o));
+    wr(
+        &repo.join("src/base.txt"),
+        "base\nBinary files a and b differ\n<<<<<<< HEAD\n",
+    );
+    let o = san(&head);
+    ck(&o, 1);
+    assert!(o.1.contains("HARD"), "{}", both(&o));
+    wr(&repo.join("src/base.txt"), "base\n");
     let o = impl_cli(&t, &["sanity"], &repo);
     ck(&o, 2);
     let o = impl_cli(&t, &["sanity", r, "--bad"], &repo);
@@ -262,7 +283,6 @@ fn sanity_checks_hard_warnings_and_validation() {
     let o = impl_cli(&t, &["sanity", repo2.to_str().unwrap(), &first], &repo2);
     ck(&o, 1);
     assert!(o.1.contains("HARD"), "{}", both(&o));
-    let _ = sks;
 }
 
 #[test]
@@ -364,7 +384,7 @@ fn audit_notes_sections_bounds_and_fail_closed() {
     let trail = trailbin.join("trail");
     wr(
         &trail,
-        "#!/bin/sh\nprintf 'blast-output\\n'\nprintf 'xxxxxxxxxx%.0s' $(seq 1 1000)\n",
+        "#!/bin/sh\n[ \"$1\" = \"blast\" ] || { echo \"trail: expected blast, got $1\" >&2; exit 2; }\nprintf 'blast-output\\n'\nprintf 'xxxxxxxxxx%.0s' $(seq 1 1000)\n",
     );
     #[cfg(unix)]
     fs::set_permissions(&trail, fs::Permissions::from_mode(0o755)).unwrap();
@@ -544,6 +564,50 @@ fn audit_notes_sections_bounds_and_fail_closed() {
         "len {}",
         text.len()
     );
+    let audit = |ev: &Path, out: &Path, extra: &[&str]| {
+        let mut args = vec![
+            "audit-notes",
+            "--evid",
+            ev.to_str().unwrap(),
+            "--worktree",
+            repo.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ];
+        args.extend_from_slice(extra);
+        impl_cli(&t, &args, &t.p)
+    };
+    let evid3 = t.j("evid3");
+    fs::create_dir_all(&evid3).unwrap();
+    let target_json = t.j("target-plan.json");
+    wr(
+        &target_json,
+        "{\"structured_output\":{\"acceptance_criteria\":[\"symlink-secret\"]}}\n",
+    );
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target_json, evid3.join("plan-link.json")).unwrap();
+    let out3 = t.j("audit3.md");
+    let o = audit(&evid3, &out3, &[]);
+    ck(&o, 0);
+    assert!(
+        !fs::read_to_string(&out3)
+            .unwrap()
+            .contains("symlink-secret"),
+        "followed a symlink plan file"
+    );
+    #[cfg(unix)]
+    {
+        let secret = t.j("unreadable.md");
+        wr(&secret, "x\n");
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+        let o = audit(
+            &evid,
+            &t.j("nope.md"),
+            &["--notes", secret.to_str().unwrap()],
+        );
+        ck(&o, 2);
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
+    }
 }
 
 #[test]
@@ -649,6 +713,19 @@ fn implement_sh_audit_pre_gate_and_fail_closed() {
     let pin = tsv.1.trim().split('\t').nth(5).unwrap().to_string();
     assert!(calls_txt.contains(&format!("--model {pin}")), "{calls_txt}");
     assert!(evid.join("audit-notes-pre-gate-audit.md").is_file());
+    let o = imrun(
+        &[
+            "--audit",
+            "medium",
+            "--bootstrap",
+            "none",
+            "--base",
+            "origin/main",
+        ],
+        &wt,
+    );
+    ck(&o, 3);
+    assert!(!o.2.contains("unknown argument"), "{}", both(&o));
 }
 
 #[test]
@@ -793,6 +870,9 @@ fn verify_streams_logs_and_exit_codes() {
     let o = cli(&t, &["verify", "--help"], &t.p);
     ck(&o, 0);
     assert!(o.1.contains("usage"), "{}", both(&o));
+    let o = v(&["--step", "-h", "--", "true"]);
+    ck(&o, 0);
+    assert!(evid.join("verify--h.log").is_file());
 }
 
 #[test]
@@ -834,6 +914,23 @@ fn gate_prep_chains_preflight_and_dispatch() {
     );
     ck(&again, 0);
     assert_eq!(again.1, ok.1);
+    let multi = gp(
+        &[
+            "plan",
+            "medium",
+            "--high-effort",
+            "arch-trust-state",
+            "--high-effort",
+            "scope-multi",
+            "--caps-file",
+            cpath.to_str().unwrap(),
+        ],
+        &repo,
+    );
+    ck(&multi, 0);
+    let o = cli(&t, &["gate-prep", "--help"], &t.p);
+    ck(&o, 0);
+    assert!(o.1.contains("usage"), "{}", both(&o));
     let dirty = repo.join("dirty.txt");
     wr(&dirty, "x\n");
     let o = gp(
@@ -909,7 +1006,11 @@ fn gate_prep_chains_preflight_and_dispatch() {
 fn cleanup_safety_checks_and_idempotent_removal() {
     let t = Temp::new("cleanup");
     let repo = init_repo(&t, "repo");
-    commit(&repo, &[(".gitignore", ".env\nnode_modules/\n")], "ignore");
+    commit(
+        &repo,
+        &[(".gitignore", ".env\nnode_modules/\n*.bin\n")],
+        "ignore",
+    );
     git(&repo, &["push", "-q", "origin", "main"]);
     let main_sha = git(&repo, &["rev-parse", "HEAD"]);
     let cl = |cwd: &Path, args: &[&str], extra_env: &[(String, String)]| {
@@ -933,18 +1034,47 @@ fn cleanup_safety_checks_and_idempotent_removal() {
         ],
     );
     let wts = wt.to_str().unwrap();
-    let o = cl(&wt, &["--worktree", wts, "--branch", "feature"], &[]);
-    ck(&o, 2);
-    let o = cl(
-        &repo,
-        &["--worktree", repo.to_str().unwrap(), "--branch", "feature"],
-        &[],
-    );
-    ck(&o, 2);
-    let o = cl(&repo, &["--worktree", wts, "--branch", "main"], &[]);
-    ck(&o, 2);
-    let o = cl(&repo, &["--worktree", wts, "--branch", "-bad"], &[]);
-    ck(&o, 2);
+    let o = cl(&repo, &["--help"], &[]);
+    ck(&o, 0);
+    assert!(o.1.contains("usage"), "{}", both(&o));
+    let plain = t.j("plain");
+    fs::create_dir_all(&plain).unwrap();
+    let sub = repo.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let plains = plain.to_str().unwrap();
+    let subs = sub.to_str().unwrap();
+    let cases: Vec<(&Path, Vec<&str>)> = vec![
+        (&wt, vec!["--worktree", wts, "--branch", "feature"]),
+        (
+            &repo,
+            vec!["--worktree", repo.to_str().unwrap(), "--branch", "feature"],
+        ),
+        (&repo, vec!["--worktree", "/", "--branch", "feature"]),
+        (&repo, vec!["--worktree", wts, "--branch", "main"]),
+        (
+            &repo,
+            vec![
+                "--worktree",
+                wts,
+                "--branch",
+                "main",
+                "--base",
+                "origin/HEAD",
+            ],
+        ),
+        (
+            &repo,
+            vec!["--worktree", wts, "--branch", "main", "--base", "release"],
+        ),
+        (&repo, vec!["--worktree", wts, "--branch", "-bad"]),
+        (&repo, vec!["--worktree", plains, "--branch", "feature"]),
+        (&repo, vec!["--worktree", subs, "--branch", "feature"]),
+    ];
+    for (cwd, args) in &cases {
+        let o = cl(cwd, args, &[]);
+        ck(&o, 2);
+    }
+    fs::remove_dir(&sub).unwrap();
     let home_wt = t.j("homewt");
     git(
         &repo,
@@ -978,6 +1108,10 @@ fn cleanup_safety_checks_and_idempotent_removal() {
     let o = cl(&repo, &["--worktree", wts, "--branch", "feature"], &[]);
     ck(&o, 1);
     fs::remove_file(wt.join(".env")).unwrap();
+    wr(&wt.join(".ENV"), "SECRET=1\n");
+    let o = cl(&repo, &["--worktree", wts, "--branch", "feature"], &[]);
+    ck(&o, 1);
+    fs::remove_file(wt.join(".ENV")).unwrap();
     wr(&wt.join("node_modules/pkg/x.js"), "ok\n");
     let o = cl(&repo, &["--worktree", wts, "--branch", "feature"], &[]);
     ck(&o, 0);
@@ -1122,6 +1256,10 @@ fn docs_contracts_and_size_limits() {
         .map(str::to_string)
         .collect();
     assert!(ds_tokens.is_empty(), "sibling ds-* tokens: {ds_tokens:?}");
+    assert!(
+        skill_md.contains("(--record EVID/raw-<gate>-<key>.json|--from-child)"),
+        "SKILL.md must make --record and --from-child exclusive"
+    );
     let reference = fs::read_to_string(sk.join("reference.md")).unwrap();
     assert!(
         reference.contains("contract 8"),

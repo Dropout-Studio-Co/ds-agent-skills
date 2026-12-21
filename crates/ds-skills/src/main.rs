@@ -317,14 +317,7 @@ fn sub_argv(name: &str, fallback: &[String]) -> Vec<String> {
 }
 
 fn depup_argv(fallback: &[String]) -> Vec<String> {
-    let raw: Vec<String> = std::env::args_os()
-        .skip(1)
-        .map(|argument| argument.to_string_lossy().into_owned())
-        .collect();
-    if let Some(position) = raw.iter().position(|argument| argument == "depup") {
-        return raw[position + 1..].to_vec();
-    }
-    fallback.to_vec()
+    sub_argv("depup", fallback)
 }
 
 fn main() -> ExitCode {

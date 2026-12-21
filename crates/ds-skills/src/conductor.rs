@@ -1,44 +1,52 @@
 //! Composite conductor helpers: `verify`, `gate-prep` and `cleanup`.
-//!
-//! Each command chains the existing crate primitives into one fail-closed call
-//! so a conductor cannot skip a stage: direct child execution with a streamed
-//! log, the packet/preflight/dispatch chain, and safe Step 9 cleanup.
 
 use std::collections::BTreeSet;
-use std::fs;
-use std::io::Read;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::task_protocol::realpath;
+
+type Fail = (u8, String);
+
+macro_rules! guard {
+    ($cond:expr, $code:expr, $msg:expr) => {
+        if !$cond {
+            return bad($code, $msg);
+        }
+    };
+}
+
+fn bad<T>(code: u8, message: impl Into<String>) -> Result<T, Fail> {
+    Err((code, message.into()))
+}
+
+fn need<T>(value: Option<T>, code: u8, message: &str) -> Result<T, Fail> {
+    value.ok_or_else(|| (code, message.to_string()))
+}
 
 fn take_value(
     argv: &[String],
     index: &mut usize,
     name: &str,
     inline: &Option<String>,
-) -> Result<String, String> {
+) -> Result<String, Fail> {
     if let Some(value) = inline {
-        if value.is_empty() {
-            return Err(format!("{name} must not be empty"));
-        }
+        guard!(!value.is_empty(), 2, format!("empty {name}"));
         return Ok(value.clone());
     }
     let Some(value) = argv.get(*index + 1) else {
-        return Err(format!("{name} needs a value"));
+        return bad(2, format!("{name} needs a value"));
     };
-    if value.is_empty() {
-        return Err(format!("{name} must not be empty"));
-    }
+    guard!(!value.is_empty(), 2, format!("empty {name}"));
     *index += 1;
     Ok(value.clone())
 }
 
-fn store_once(slot: &mut Option<String>, name: &str, value: String) -> Result<(), String> {
-    if slot.is_some() {
-        return Err(format!("duplicate {name}"));
-    }
+fn store_once(slot: &mut Option<String>, name: &str, value: String) -> Result<(), Fail> {
+    guard!(slot.is_none(), 2, format!("dup {name}"));
     *slot = Some(value);
     Ok(())
 }
@@ -50,179 +58,112 @@ fn split_flag(argument: &str) -> (String, Option<String>) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// verify
-// ---------------------------------------------------------------------------
-
 fn verify_usage() {
-    println!(
-        "usage: ds-skills verify --evid <EVID> --step <NAME> [--tail <N>] -- <CMD...>\n\
-         Runs CMD directly without a shell, streams stdout+stderr to EVID/verify-<NAME>.log,\n\
-         prints the exit code with a compact tail/error summary, and returns the child code."
-    );
+    println!("usage: ds-skills verify --evid <EVID> --step <NAME> [--tail <N>] -- <CMD...>");
 }
 
 pub fn verify_cli(argv: &[String]) -> u8 {
-    let separator = argv.iter().position(|argument| argument == "--");
-    let flag_slice = match separator {
+    match verify_run(argv) {
+        Ok(code) => code,
+        Err((code, message)) => {
+            eprintln!("verify: {message}");
+            code
+        }
+    }
+}
+
+fn verify_run(argv: &[String]) -> Result<u8, Fail> {
+    let sep = argv.iter().position(|argument| argument == "--");
+    let flags = match sep {
         Some(position) => &argv[..position],
         None => argv,
     };
-    if flag_slice
-        .iter()
-        .any(|flag| flag == "--help" || flag == "-h")
-    {
-        verify_usage();
-        return 0;
-    }
-    let Some(separator) = separator else {
-        eprintln!("verify: missing -- before the command");
-        return 2;
-    };
-    let flags = &argv[..separator];
-    let command = &argv[separator + 1..];
-    if command.is_empty() {
-        eprintln!("verify: a command is required after --");
-        return 2;
-    }
-    let mut evid: Option<String> = None;
-    let mut step: Option<String> = None;
-    let mut tail: Option<usize> = None;
-    let mut index = 0usize;
-    while index < flags.len() {
-        let argument = flags[index].clone();
-        let (name, inline) = split_flag(&argument);
+    let (mut ev, mut st, mut tl) = (None, None, None);
+    let mut i = 0usize;
+    while i < flags.len() {
+        let arg = flags[i].clone();
+        if arg == "--help" || arg == "-h" {
+            verify_usage();
+            return Ok(0);
+        }
+        let (name, inline) = split_flag(&arg);
+        let known = matches!(name.as_str(), "--evid" | "--step" | "--tail");
+        guard!(known, 2, format!("unknown arg {name}"));
+        let value = take_value(flags, &mut i, &name, &inline)?;
         match name.as_str() {
-            "--evid" => {
-                let value = match take_value(flags, &mut index, &name, &inline) {
-                    Ok(value) => value,
-                    Err(problem) => {
-                        eprintln!("verify: {problem}");
-                        return 2;
-                    }
-                };
-                if let Err(problem) = store_once(&mut evid, &name, value) {
-                    eprintln!("verify: {problem}");
-                    return 2;
-                }
-            }
-            "--step" => {
-                let value = match take_value(flags, &mut index, &name, &inline) {
-                    Ok(value) => value,
-                    Err(problem) => {
-                        eprintln!("verify: {problem}");
-                        return 2;
-                    }
-                };
-                if let Err(problem) = store_once(&mut step, &name, value) {
-                    eprintln!("verify: {problem}");
-                    return 2;
-                }
-            }
-            "--tail" => {
-                if tail.is_some() {
-                    eprintln!("verify: duplicate --tail");
-                    return 2;
-                }
-                let value = match take_value(flags, &mut index, &name, &inline) {
-                    Ok(value) => value,
-                    Err(problem) => {
-                        eprintln!("verify: {problem}");
-                        return 2;
-                    }
-                };
+            "--evid" => store_once(&mut ev, &name, value)?,
+            "--step" => store_once(&mut st, &name, value)?,
+            _ => {
+                guard!(tl.is_none(), 2, "dup --tail");
                 match value.parse::<usize>() {
-                    Ok(number) if number <= 500 => tail = Some(number),
-                    _ => {
-                        eprintln!("verify: --tail must be an integer from 0 to 500");
-                        return 2;
-                    }
+                    Ok(number) if number <= 500 => tl = Some(number),
+                    _ => return bad(2, "bad --tail"),
                 }
             }
-            other => {
-                eprintln!("verify: unrecognized argument: {other}");
-                return 2;
-            }
         }
-        index += 1;
+        i += 1;
     }
-    let Some(evid_raw) = evid else {
-        eprintln!("verify: --evid is required");
-        return 2;
-    };
-    let Some(step) = step else {
-        eprintln!("verify: --step is required");
-        return 2;
-    };
-    if step == "." || step == ".." {
-        eprintln!("verify: --step must not be . or ..");
-        return 2;
-    }
-    if step.is_empty()
-        || !step
+    let sep = need(sep, 2, "missing --")?;
+    let command = &argv[sep + 1..];
+    guard!(!command.is_empty(), 2, "no command");
+    let evid_raw = need(ev, 2, "--evid required")?;
+    let step = need(st, 2, "--step required")?;
+    guard!(step != "." && step != "..", 2, "bad step");
+    let step_ok = !step.is_empty()
+        && step
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-    {
-        eprintln!("verify: --step must match [A-Za-z0-9._-]+");
-        return 2;
-    }
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    guard!(step_ok, 2, "bad step");
     let evid_path = PathBuf::from(&evid_raw);
-    if !evid_path.is_dir() {
-        eprintln!("verify: --evid must name an existing directory");
-        return 2;
-    }
+    guard!(evid_path.is_dir(), 2, "bad --evid");
     let log_path = evid_path.join(format!("verify-{step}.log"));
-    if let Ok(meta) = fs::symlink_metadata(&log_path) {
-        let kind = meta.file_type();
-        if kind.is_symlink() || !kind.is_file() {
-            eprintln!(
-                "verify: log target {} is a symlink or not a regular file",
-                log_path.display()
-            );
-            return 2;
+    let check_target = |verb: &str| -> Result<(), Fail> {
+        if let Ok(meta) = fs::symlink_metadata(&log_path) {
+            let kind = meta.file_type();
+            let good = !kind.is_symlink() && kind.is_file();
+            guard!(good, 2, format!("bad log target ({verb})"));
         }
-    }
+        Ok(())
+    };
+    check_target("before")?;
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let (temp_path, file) = loop {
-        let name = format!(
+    let (temp, file) = loop {
+        let path = evid_path.join(format!(
             ".verify-{step}.{}.{}.tmp",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
-        );
-        let path = evid_path.join(name);
-        match fs::OpenOptions::new()
+        ));
+        match OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
             .open(&path)
         {
             Ok(file) => break (path, file),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                eprintln!("verify: cannot create temp log: {error}");
-                return 2;
-            }
+            Err(error) => return bad(2, format!("temp log: {error}")),
         }
     };
-    let error_file = match file.try_clone() {
-        Ok(handle) => handle,
-        Err(error) => {
-            let _ = fs::remove_file(&temp_path);
-            eprintln!("verify: cannot clone temp log: {error}");
-            return 2;
-        }
+    let clone = |file: &fs::File| -> Result<fs::File, Fail> {
+        file.try_clone().map_err(|error| {
+            let _ = fs::remove_file(&temp);
+            (2, format!("clone log: {error}"))
+        })
     };
+    let mut reader = clone(&file)?;
+    let err_file = clone(&file)?;
     let mut child = match Command::new(&command[0])
         .args(&command[1..])
         .stdout(Stdio::from(file))
-        .stderr(Stdio::from(error_file))
+        .stderr(Stdio::from(err_file))
         .spawn()
     {
         Ok(child) => child,
         Err(error) => {
-            let _ = fs::remove_file(&temp_path);
-            return match error.kind() {
+            let _ = fs::remove_file(&temp);
+            return Ok(match error.kind() {
                 std::io::ErrorKind::NotFound => {
-                    eprintln!("verify: command not found: {}", command[0]);
+                    eprintln!("verify: not found: {}", command[0]);
                     127
                 }
                 std::io::ErrorKind::PermissionDenied => {
@@ -230,35 +171,26 @@ pub fn verify_cli(argv: &[String]) -> u8 {
                     126
                 }
                 _ => {
-                    eprintln!("verify: cannot spawn {}: {error}", command[0]);
+                    eprintln!("verify: spawn {}: {error}", command[0]);
                     2
                 }
-            };
+            });
         }
     };
     let status = match child.wait() {
         Ok(status) => status,
         Err(error) => {
-            let _ = fs::remove_file(&temp_path);
-            eprintln!("verify: wait failed: {error}");
-            return 2;
+            let _ = fs::remove_file(&temp);
+            return bad(2, format!("wait: {error}"));
         }
     };
-    if let Ok(meta) = fs::symlink_metadata(&log_path) {
-        let kind = meta.file_type();
-        if kind.is_symlink() || !kind.is_file() {
-            let _ = fs::remove_file(&temp_path);
-            eprintln!(
-                "verify: log target {} was tampered with",
-                log_path.display()
-            );
-            return 2;
-        }
+    if let Err(problem) = check_target("tampered") {
+        let _ = fs::remove_file(&temp);
+        return Err(problem);
     }
-    if let Err(error) = fs::rename(&temp_path, &log_path) {
-        let _ = fs::remove_file(&temp_path);
-        eprintln!("verify: cannot write {}: {error}", log_path.display());
-        return 2;
+    if let Err(error) = fs::rename(&temp, &log_path) {
+        let _ = fs::remove_file(&temp);
+        return bad(2, format!("write log: {error}"));
     }
     let exit_code: i32 = match status.code() {
         Some(code) => code,
@@ -274,33 +206,30 @@ pub fn verify_cli(argv: &[String]) -> u8 {
             }
         }
     };
-    let mut total_bytes = 0usize;
-    let mut newlines = 0usize;
-    let mut last_byte = 0u8;
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|error| (2, format!("read log: {error}")))?;
+    let (mut total_bytes, mut newlines, mut last_byte) = (0usize, 0usize, 0u8);
     let mut window: Vec<u8> = Vec::new();
-    if let Ok(mut log) = fs::File::open(&log_path) {
-        let mut buffer = [0u8; 65536];
-        loop {
-            match log.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(count) => {
-                    total_bytes += count;
-                    let chunk = &buffer[..count];
-                    newlines += chunk.iter().filter(|byte| **byte == b'\n').count();
-                    last_byte = chunk[count - 1];
-                    window.extend_from_slice(chunk);
-                    if window.len() > 65536 {
-                        let excess = window.len() - 65536;
-                        window.drain(..excess);
-                    }
+    let mut buffer = [0u8; 65536];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                total_bytes += count;
+                let chunk = &buffer[..count];
+                newlines += chunk.iter().filter(|byte| **byte == b'\n').count();
+                last_byte = chunk[count - 1];
+                window.extend_from_slice(chunk);
+                if window.len() > 65536 {
+                    let excess = window.len() - 65536;
+                    window.drain(..excess);
                 }
-                Err(_) => break,
             }
+            Err(error) => return bad(2, format!("read log: {error}")),
         }
     }
-    let line_count = if total_bytes == 0 {
-        0
-    } else if last_byte == b'\n' {
+    let line_count = if total_bytes == 0 || last_byte == b'\n' {
         newlines
     } else {
         newlines + 1
@@ -313,185 +242,157 @@ pub fn verify_cli(argv: &[String]) -> u8 {
     let lines: Vec<&str> = window_text.lines().collect();
     if exit_code != 0 {
         let mut seen: BTreeSet<String> = BTreeSet::new();
-        let mut printed = 0usize;
-        for line in &lines {
+        for line in lines.iter().filter(|line| {
             let lower = line.to_ascii_lowercase();
-            if !(lower.contains("error") || lower.contains("fail") || lower.contains("panic")) {
-                continue;
-            }
+            lower.contains("error") || lower.contains("fail") || lower.contains("panic")
+        }) {
             let candidate = line.trim_end().to_string();
             if candidate.is_empty() || !seen.insert(candidate.clone()) {
                 continue;
             }
             println!("{candidate}");
-            printed += 1;
-            if printed >= 10 {
+            if seen.len() >= 10 {
                 break;
             }
         }
     }
-    let tail_lines = tail.unwrap_or(if exit_code == 0 { 5 } else { 20 });
+    let tail_lines = tl.unwrap_or(if exit_code == 0 { 5 } else { 20 });
     let start = lines.len().saturating_sub(tail_lines);
     for line in &lines[start..] {
         println!("{line}");
     }
-    u8::try_from(exit_code).unwrap_or(1)
+    Ok(u8::try_from(exit_code).unwrap_or(1))
 }
 
-// ---------------------------------------------------------------------------
-// gate-prep
-// ---------------------------------------------------------------------------
+fn gate_prep_usage() {
+    println!(
+        "usage: ds-skills gate-prep --skill-dir <SKILL> --evid <EVID> <gate> <tier> [--high-effort <tags>] [--ui] [--base <ref>] [--diff <file>] [--delta|--delta-from <sha>] [--parent-instance <id>] [--slot N] [--caps-file <json>]"
+    );
+}
 
 pub fn gate_prep_cli(argv: &[String]) -> u8 {
-    macro_rules! fail {
-        ($($arg:tt)*) => {{
-            eprintln!("gate-prep: {}", format!($($arg)*));
-            return 2;
-        }};
+    match gate_prep_run(argv) {
+        Ok(code) => code,
+        Err((code, message)) => {
+            eprintln!("gate-prep: {message}");
+            code
+        }
     }
-    let mut skill_dir: Option<String> = None;
-    let mut evid: Option<String> = None;
-    let mut gate: Option<String> = None;
-    let mut tier: Option<String> = None;
-    let mut high_effort: Option<String> = None;
-    let mut base: Option<String> = None;
-    let mut diff: Option<String> = None;
-    let mut delta_from: Option<String> = None;
-    let mut parent_instance: Option<String> = None;
-    let mut slot: Option<String> = None;
-    let mut caps_file: Option<String> = None;
-    let mut ui = false;
-    let mut delta = false;
-    let mut index = 0usize;
-    while index < argv.len() {
-        let argument = argv[index].clone();
-        if !argument.starts_with('-') {
+}
+
+fn gate_prep_run(argv: &[String]) -> Result<u8, Fail> {
+    let (mut skill_dir, mut ev, mut gate, mut tier) = (None, None, None, None);
+    let (mut high, mut base, mut diff, mut dfrom): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = (None, None, None, None);
+    let (mut parent, mut slot, mut caps) = (None, None, None);
+    let (mut ui, mut delta) = (false, false);
+    let mut i = 0usize;
+    while i < argv.len() {
+        let arg = argv[i].clone();
+        if arg == "--help" || arg == "-h" {
+            gate_prep_usage();
+            return Ok(0);
+        }
+        if !arg.starts_with('-') {
             if gate.is_none() {
-                gate = Some(argument);
+                gate = Some(arg);
             } else if tier.is_none() {
-                tier = Some(argument);
+                tier = Some(arg);
             } else {
-                fail!("unrecognized argument: {argument}");
+                return bad(2, format!("unknown arg {arg}"));
             }
-            index += 1;
+            i += 1;
             continue;
         }
-        let (name, inline) = split_flag(&argument);
+        let (name, inline) = split_flag(&arg);
         match name.as_str() {
-            "--ui" => {
-                if inline.is_some() {
-                    fail!("--ui does not take a value");
-                }
-                if ui {
-                    fail!("duplicate --ui");
-                }
-                ui = true;
+            "--ui" | "--delta" => {
+                guard!(inline.is_none(), 2, format!("value {name}"));
+                let slot = if name == "--ui" { &mut ui } else { &mut delta };
+                guard!(!*slot, 2, format!("dup {name}"));
+                *slot = true;
             }
-            "--delta" => {
-                if inline.is_some() {
-                    fail!("--delta does not take a value");
+            "--high-effort" => {
+                let value = take_value(argv, &mut i, &name, &inline)?;
+                match &mut high {
+                    Some(existing) => {
+                        existing.push(',');
+                        existing.push_str(&value);
+                    }
+                    None => high = Some(value),
                 }
-                if delta {
-                    fail!("duplicate --delta");
-                }
-                delta = true;
             }
-            "--skill-dir" | "--evid" | "--high-effort" | "--base" | "--diff" | "--delta-from"
+            "--skill-dir" | "--evid" | "--base" | "--diff" | "--delta-from"
             | "--parent-instance" | "--slot" | "--caps-file" => {
-                let value = match take_value(argv, &mut index, &name, &inline) {
-                    Ok(value) => value,
-                    Err(problem) => fail!("{problem}"),
-                };
+                let value = take_value(argv, &mut i, &name, &inline)?;
                 let slot_ref = match name.as_str() {
                     "--skill-dir" => &mut skill_dir,
-                    "--evid" => &mut evid,
-                    "--high-effort" => &mut high_effort,
+                    "--evid" => &mut ev,
                     "--base" => &mut base,
                     "--diff" => &mut diff,
-                    "--delta-from" => &mut delta_from,
-                    "--parent-instance" => &mut parent_instance,
+                    "--delta-from" => &mut dfrom,
+                    "--parent-instance" => &mut parent,
                     "--slot" => &mut slot,
-                    _ => &mut caps_file,
+                    _ => &mut caps,
                 };
-                if let Err(problem) = store_once(slot_ref, &name, value) {
-                    fail!("{problem}");
-                }
+                store_once(slot_ref, &name, value)?;
             }
-            other => fail!("unrecognized argument: {other}"),
+            other => return bad(2, format!("unknown arg {other}")),
         }
-        index += 1;
+        i += 1;
     }
-    let Some(skill_raw) = skill_dir else {
-        fail!("--skill-dir is required");
-    };
-    let Some(evid_raw) = evid else {
-        fail!("--evid is required");
-    };
-    let Some(gate_raw) = gate else {
-        fail!("gate is required");
-    };
-    let Some(tier_raw) = tier else {
-        fail!("tier is required");
-    };
+    let skill_raw = need(skill_dir, 2, "--skill-dir required")?;
+    let evid_raw = need(ev, 2, "--evid required")?;
+    let gate_raw = need(gate, 2, "gate required")?;
+    let tier_raw = need(tier, 2, "tier required")?;
     let skill_path = PathBuf::from(&skill_raw);
-    if !skill_path.is_dir() {
-        fail!("--skill-dir must name an existing directory");
-    }
+    guard!(skill_path.is_dir(), 2, "bad --skill-dir");
     let evid_path = PathBuf::from(&evid_raw);
-    if !evid_path.is_dir() {
-        fail!("--evid must name an existing directory");
-    }
-    if !matches!(gate_raw.as_str(), "plan" | "review" | "security" | "epoch") {
-        fail!("bad gate: {gate_raw}");
-    }
-    if !matches!(tier_raw.as_str(), "low" | "medium" | "high") {
-        fail!("bad tier: {tier_raw}");
-    }
-    if ui && !matches!(gate_raw.as_str(), "plan" | "review") {
-        fail!("--ui is valid on plan and review only");
-    }
-    if gate_raw == "security" && tier_raw != "high" {
-        fail!("security gate requires tier high");
-    }
-    if (gate_raw == "security" || gate_raw == "epoch") && tier_raw == "low" {
-        fail!("low tier is not valid with {gate_raw}");
-    }
-    if delta && delta_from.is_some() {
-        fail!("--delta and --delta-from are mutually exclusive");
-    }
-    if (delta || delta_from.is_some()) && !matches!(gate_raw.as_str(), "review" | "security") {
-        fail!("--delta and --delta-from are valid on review and security only");
-    }
-    if (delta || delta_from.is_some()) && diff.is_some() {
-        fail!("--delta requires git mode; no --diff");
-    }
-    if matches!(gate_raw.as_str(), "plan" | "epoch") && (diff.is_some() || base.is_some()) {
-        fail!("{gate_raw} reads facts/epoch; no --diff or --base");
-    }
+    guard!(evid_path.is_dir(), 2, "bad --evid");
+    let gate_ok = matches!(gate_raw.as_str(), "plan" | "review" | "security" | "epoch");
+    guard!(gate_ok, 2, "bad gate");
+    let tier_ok = matches!(tier_raw.as_str(), "low" | "medium" | "high");
+    guard!(tier_ok, 2, "bad tier");
+    let ui_ok = !ui || matches!(gate_raw.as_str(), "plan" | "review");
+    guard!(ui_ok, 2, "bad --ui");
+    let sec_ok = gate_raw != "security" || tier_raw == "high";
+    guard!(sec_ok, 2, "security needs high");
+    let low_bad = matches!(gate_raw.as_str(), "security" | "epoch") && tier_raw == "low";
+    guard!(!low_bad, 2, "bad low tier");
+    guard!(!delta || dfrom.is_none(), 2, "delta exclusive");
+    let has_delta = delta || dfrom.is_some();
+    let delta_gate = !has_delta || matches!(gate_raw.as_str(), "review" | "security");
+    guard!(delta_gate, 2, "bad delta gate");
+    guard!(!has_delta || diff.is_none(), 2, "delta needs git");
+    let pe = matches!(gate_raw.as_str(), "plan" | "epoch");
+    let pe_ok = !pe || (diff.is_none() && base.is_none());
+    guard!(pe_ok, 2, "bad plan/epoch flag");
     let slot_number = match &slot {
         Some(raw) => match raw.parse::<usize>() {
             Ok(value) => Some(value),
-            Err(_) => fail!("invalid --slot: {raw}"),
+            Err(_) => return bad(2, format!("bad --slot {raw}")),
         },
         None => None,
     };
-    let in_git = Command::new("git")
-        .args(["rev-parse", "--git-dir"])
-        .output()
-        .is_ok_and(|output| output.status.success());
+    let in_git = git_ok(Path::new("."), &["rev-parse", "--git-dir"]);
     if in_git && (matches!(gate_raw.as_str(), "plan" | "epoch") || diff.is_none()) {
-        match Command::new("git")
-            .args(["status", "--porcelain", "--untracked-files=all"])
-            .output()
-        {
-            Ok(output) if output.status.success() => {
-                if !String::from_utf8_lossy(&output.stdout).trim().is_empty() {
-                    fail!("worktree is dirty or has untracked files");
-                }
-            }
-            _ => fail!("cannot check git status"),
-        }
+        let Some(output) = git_out(
+            Path::new("."),
+            &["status", "--porcelain", "--untracked-files=all"],
+        ) else {
+            return bad(2, "git status failed");
+        };
+        guard!(output.status.success(), 2, "git status failed");
+        let clean = String::from_utf8_lossy(&output.stdout).trim().is_empty();
+        guard!(clean, 2, "dirty tree");
     }
+    let gate_sh = skill_path.join("scripts/gate.sh");
+    let gate_ok = fs::symlink_metadata(&gate_sh).is_ok_and(|m| m.file_type().is_file());
+    guard!(gate_ok, 2, "gate.sh not regular");
     let mut build_args: Vec<String> = vec![
         "build-packet".into(),
         "--evid".into(),
@@ -499,65 +400,50 @@ pub fn gate_prep_cli(argv: &[String]) -> u8 {
         gate_raw.clone(),
         tier_raw.clone(),
     ];
-    if let Some(value) = &high_effort {
-        build_args.extend(["--high-effort".into(), value.clone()]);
-    }
-    if ui {
-        build_args.push("--ui".into());
-    }
-    if let Some(value) = &base {
-        build_args.extend(["--base".into(), value.clone()]);
-    }
-    if let Some(value) = &diff {
-        build_args.extend(["--diff".into(), value.clone()]);
-    }
-    if delta {
-        build_args.push("--delta".into());
-    }
-    if let Some(value) = &delta_from {
-        build_args.extend(["--delta-from".into(), value.clone()]);
-    }
-    let build_code = crate::gate::cli(&skill_path, &build_args);
-    if build_code != 0 {
-        return build_code;
-    }
-    let gate_sh = skill_path.join("scripts/gate.sh");
-    if !fs::symlink_metadata(&gate_sh).is_ok_and(|meta| meta.file_type().is_file()) {
-        fail!("{} is not a regular file", gate_sh.display());
-    }
-    let executable = match std::env::current_exe() {
-        Ok(path) => path,
-        Err(_) => match std::env::var_os("DS_SKILLS_BIN") {
-            Some(value) if !value.is_empty() => PathBuf::from(value),
-            _ => fail!("cannot resolve the ds-skills binary"),
-        },
-    };
     let mut preflight = Command::new("bash");
     preflight
         .arg(&gate_sh)
         .arg(&gate_raw)
         .arg(&tier_raw)
         .arg("--preflight");
-    if let Some(value) = &high_effort {
+    if let Some(value) = &high {
+        build_args.extend(["--high-effort".into(), value.clone()]);
         preflight.arg("--high-effort").arg(value);
     }
     if ui {
+        build_args.push("--ui".into());
         preflight.arg("--ui");
     }
     if let Some(value) = &base {
+        build_args.extend(["--base".into(), value.clone()]);
         preflight.arg("--base").arg(value);
     }
     if let Some(value) = &diff {
+        build_args.extend(["--diff".into(), value.clone()]);
         preflight.arg("--diff").arg(value);
     }
+    if delta {
+        build_args.push("--delta".into());
+    }
+    if let Some(value) = &dfrom {
+        build_args.extend(["--delta-from".into(), value.clone()]);
+    }
+    let build_code = crate::gate::cli(&skill_path, &build_args);
+    guard!(build_code == 0, build_code, "build-packet failed");
+    let executable = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(_) => match std::env::var_os("DS_SKILLS_BIN") {
+            Some(value) if !value.is_empty() => PathBuf::from(value),
+            _ => return bad(2, "no ds-skills binary"),
+        },
+    };
     preflight
         .env("EVID", &evid_raw)
         .env("SKILL", &skill_path)
         .env("DS_SKILLS_BIN", &executable);
-    let preflight_output = match preflight.output() {
-        Ok(output) => output,
-        Err(error) => fail!("cannot run gate.sh --preflight: {error}"),
-    };
+    let preflight_output = preflight
+        .output()
+        .map_err(|error| (2, format!("preflight: {error}")))?;
     if !preflight_output.status.success() {
         let stderr = String::from_utf8_lossy(&preflight_output.stderr);
         if !stderr.is_empty() {
@@ -566,11 +452,11 @@ pub fn gate_prep_cli(argv: &[String]) -> u8 {
                 eprintln!();
             }
         }
-        return preflight_output
+        return Ok(preflight_output
             .status
             .code()
             .and_then(|code| u8::try_from(code).ok())
-            .unwrap_or(2);
+            .unwrap_or(2));
     }
     let mut dispatch_args: Vec<String> = vec![
         "dispatch-args".into(),
@@ -581,43 +467,34 @@ pub fn gate_prep_cli(argv: &[String]) -> u8 {
         "--tier".into(),
         tier_raw.clone(),
     ];
-    if let Some(value) = &high_effort {
+    if let Some(value) = &high {
         dispatch_args.extend(["--high-effort".into(), value.clone()]);
     }
     if ui {
         dispatch_args.push("--ui".into());
     }
-    if let Some(value) = &parent_instance {
+    if let Some(value) = &parent {
         dispatch_args.extend(["--parent-instance".into(), value.clone()]);
     }
     if let Some(value) = slot_number {
         dispatch_args.extend(["--slot".into(), value.to_string()]);
     }
-    if let Some(value) = &caps_file {
+    if let Some(value) = &caps {
         dispatch_args.extend(["--caps-file".into(), value.clone()]);
     }
-    crate::gate::cli(&skill_path, &dispatch_args)
+    Ok(crate::gate::cli(&skill_path, &dispatch_args))
 }
 
-// ---------------------------------------------------------------------------
-// cleanup
-// ---------------------------------------------------------------------------
-
-fn path_within_or_equal(root: &Path, path: &Path) -> bool {
-    if path == root {
-        return true;
-    }
-    let mut prefix = root.as_os_str().as_encoded_bytes().to_vec();
-    prefix.push(b'/');
-    path.as_os_str().as_encoded_bytes().starts_with(&prefix)
+fn cleanup_usage() {
+    println!("usage: ds-skills cleanup --worktree <PATH> --branch <BRANCH> [--base <DEFAULT>]");
 }
 
 fn sensitive_ignored(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
-    if name == ".env" || (name.starts_with(".env.") && name != ".env.example") {
+    let lower = name.to_ascii_lowercase();
+    if lower == ".env" || (lower.starts_with(".env.") && lower != ".env.example") {
         return true;
     }
-    let lower = name.to_ascii_lowercase();
     [
         ".pem",
         ".key",
@@ -659,12 +536,10 @@ fn allowed_cache_ignored(path: &str) -> bool {
         ".gradle",
     ];
     let segments: Vec<&str> = path.split('/').collect();
-    if segments.len() < 2 {
-        return false;
-    }
-    segments[..segments.len() - 1]
-        .iter()
-        .any(|segment| dirs.contains(segment))
+    segments.len() > 1
+        && segments[..segments.len() - 1]
+            .iter()
+            .any(|segment| dirs.contains(segment))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -673,126 +548,114 @@ enum Proof {
     Cherry,
 }
 
-fn merge_proof(main_root: &Path, remote_base: &str, sha: &str) -> Option<Proof> {
-    let ancestor = Command::new("git")
+fn git_out(dir: &Path, args: &[&str]) -> Option<Output> {
+    Command::new("git")
         .arg("-C")
-        .arg(main_root)
-        .args(["merge-base", "--is-ancestor", sha, remote_base])
-        .output();
-    if ancestor.is_ok_and(|output| output.status.success()) {
-        return Some(Proof::Ancestor);
-    }
-    let cherry = Command::new("git")
-        .arg("-C")
-        .arg(main_root)
-        .args(["cherry", remote_base, sha])
+        .arg(dir)
+        .args(args)
         .output()
-        .ok()?;
-    if !cherry.status.success() {
-        return None;
-    }
-    let has_plus = String::from_utf8_lossy(&cherry.stdout)
-        .lines()
-        .any(|line| line.starts_with('+'));
-    if has_plus {
-        return None;
-    }
-    let merges = Command::new("git")
-        .arg("-C")
-        .arg(main_root)
-        .args([
-            "log",
-            "--merges",
-            "--cc",
-            "--format=",
-            "-p",
-            &format!("{remote_base}..{sha}"),
-            "--",
-        ])
-        .output()
-        .ok()?;
-    if merges.status.success() && merges.stdout.is_empty() {
-        Some(Proof::Cherry)
+        .ok()
+}
+
+fn git_bytes(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let output = git_out(dir, args)?;
+    if output.status.success() {
+        Some(output.stdout)
     } else {
         None
     }
 }
 
-fn git_cwd(args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
-        .args(args)
-        .output()
-        .map_err(|error| format!("cannot run git: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+fn git_text(dir: &Path, args: &[&str]) -> Option<String> {
+    Some(
+        String::from_utf8_lossy(&git_bytes(dir, args)?)
+            .trim()
+            .to_string(),
+    )
+}
+
+fn git_ok(dir: &Path, args: &[&str]) -> bool {
+    git_out(dir, args).is_some_and(|output| output.status.success())
+}
+
+fn merge_proof(main_root: &Path, remote_base: &str, sha: &str) -> Option<Proof> {
+    if git_ok(
+        main_root,
+        &["merge-base", "--is-ancestor", sha, remote_base],
+    ) {
+        return Some(Proof::Ancestor);
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    let cherry = git_bytes(main_root, &["cherry", remote_base, sha])?;
+    if String::from_utf8_lossy(&cherry)
+        .lines()
+        .any(|line| line.starts_with('+'))
+    {
+        return None;
+    }
+    let range = format!("{remote_base}..{sha}");
+    let merges = git_bytes(
+        main_root,
+        &["log", "--merges", "--cc", "--format=", "-p", &range, "--"],
+    )?;
+    merges.is_empty().then_some(Proof::Cherry)
 }
 
 pub fn cleanup_cli(argv: &[String]) -> u8 {
-    macro_rules! fail {
-        ($code:expr, $($arg:tt)*) => {{
-            eprintln!("cleanup: {}", format!($($arg)*));
-            return $code;
-        }};
-    }
-    let mut worktree: Option<String> = None;
-    let mut branch: Option<String> = None;
-    let mut base: Option<String> = None;
-    let mut index = 0usize;
-    while index < argv.len() {
-        let argument = argv[index].clone();
-        let (name, inline) = split_flag(&argument);
-        let slot = match name.as_str() {
-            "--worktree" => &mut worktree,
-            "--branch" => &mut branch,
-            "--base" => &mut base,
-            other => fail!(2, "unrecognized argument: {other}"),
-        };
-        let value = match take_value(argv, &mut index, &name, &inline) {
-            Ok(value) => value,
-            Err(problem) => fail!(2, "{problem}"),
-        };
-        if let Err(problem) = store_once(slot, &name, value) {
-            fail!(2, "{problem}");
+    match cleanup_run(argv) {
+        Ok(code) => code,
+        Err((code, message)) => {
+            eprintln!("cleanup: {message}");
+            code
         }
-        index += 1;
     }
-    let Some(worktree_raw) = worktree else {
-        fail!(2, "--worktree is required");
-    };
-    let Some(branch_raw) = branch else {
-        fail!(2, "--branch is required");
-    };
-    if branch_raw.starts_with('-') {
-        fail!(2, "--branch must not start with -");
+}
+
+fn cleanup_run(argv: &[String]) -> Result<u8, Fail> {
+    let (mut wt, mut br, mut base) = (None, None, None);
+    let mut i = 0usize;
+    while i < argv.len() {
+        let arg = argv[i].clone();
+        if arg == "--help" || arg == "-h" {
+            cleanup_usage();
+            return Ok(0);
+        }
+        let (name, inline) = split_flag(&arg);
+        let slot = match name.as_str() {
+            "--worktree" => &mut wt,
+            "--branch" => &mut br,
+            "--base" => &mut base,
+            other => return bad(2, format!("unknown arg {other}")),
+        };
+        let value = take_value(argv, &mut i, &name, &inline)?;
+        store_once(slot, &name, value)?;
+        i += 1;
     }
-    let ref_check = Command::new("git")
-        .args(["check-ref-format", "--branch", &branch_raw])
-        .output();
-    if !ref_check.is_ok_and(|output| output.status.success()) {
-        fail!(2, "invalid branch name: {branch_raw}");
-    }
-    let cwd = match std::env::current_dir() {
-        Ok(path) => path,
-        Err(error) => fail!(2, "cannot read current directory: {error}"),
+    let wt_raw = need(wt, 2, "--worktree required")?;
+    let branch_raw = need(br, 2, "--branch required")?;
+    guard!(!branch_raw.starts_with('-'), 2, "bad branch");
+    let ref_ok = git_ok(
+        Path::new("."),
+        &["check-ref-format", "--branch", &branch_raw],
+    );
+    guard!(ref_ok, 2, "bad branch");
+    let cwd = std::env::current_dir().map_err(|e| (2, format!("cwd: {e}")))?;
+    let rev = |flag: &str| {
+        git_text(
+            Path::new("."),
+            &["rev-parse", "--path-format=absolute", flag],
+        )
     };
-    let top = match git_cwd(&["rev-parse", "--path-format=absolute", "--show-toplevel"]) {
-        Ok(value) if !value.is_empty() => value,
-        _ => fail!(2, "not inside a git repository"),
-    };
-    let git_dir = match git_cwd(&["rev-parse", "--path-format=absolute", "--git-dir"]) {
-        Ok(value) if !value.is_empty() => value,
-        _ => fail!(2, "cannot resolve the git dir"),
-    };
-    let common_dir = match git_cwd(&["rev-parse", "--path-format=absolute", "--git-common-dir"]) {
-        Ok(value) if !value.is_empty() => value,
-        _ => fail!(2, "cannot resolve the git common dir"),
-    };
+    let top = need(
+        rev("--show-toplevel").filter(|v| !v.is_empty()),
+        2,
+        "not a git repo",
+    )?;
+    let git_dir = need(rev("--git-dir").filter(|v| !v.is_empty()), 2, "no git dir")?;
+    let common_dir = need(
+        rev("--git-common-dir").filter(|v| !v.is_empty()),
+        2,
+        "no common dir",
+    )?;
     let cwd_real = realpath(&cwd);
     let repo_real = realpath(Path::new(&top));
     let git_dir_real = realpath(Path::new(&git_dir));
@@ -805,87 +668,60 @@ pub fn cleanup_cli(argv: &[String]) -> u8 {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| repo_real.clone())
     };
-    let wt_real = realpath(Path::new(&worktree_raw));
-    let home_raw = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/"));
-    let home_real = realpath(&home_raw);
-    if path_within_or_equal(&wt_real, &cwd_real) {
-        fail!(2, "current directory is the worktree or inside it");
-    }
-    if wt_real == main_root || wt_real == repo_real {
-        fail!(2, "the target is the main checkout");
-    }
-    if path_within_or_equal(&wt_real, &home_real) {
-        fail!(2, "the target is HOME or an ancestor of HOME");
-    }
+    let wt_real = realpath(Path::new(&wt_raw));
+    let home = realpath(
+        &std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/")),
+    );
+    guard!(!cwd_real.starts_with(&wt_real), 2, "cwd in worktree");
+    let not_main = wt_real != main_root && wt_real != repo_real;
+    guard!(not_main, 2, "main checkout");
+    guard!(!home.starts_with(&wt_real), 2, "HOME or ancestor");
+    let origin_head = git_text(
+        &main_root,
+        &["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"],
+    )
+    .and_then(|value| value.strip_prefix("origin/").map(str::to_string))
+    .filter(|name| !name.is_empty());
     let (default_name, remote_base) = match &base {
         Some(raw) => {
             let name = raw.strip_prefix("origin/").unwrap_or(raw);
-            if name.is_empty()
-                || name.starts_with('-')
-                || name.contains("..")
-                || name.contains("//")
-                || name.ends_with('/')
-                || !name
+            let valid = !name.is_empty()
+                && name != "HEAD"
+                && !name.starts_with('-')
+                && !name.starts_with('/')
+                && !name.contains("..")
+                && !name.contains("//")
+                && !name.ends_with('/')
+                && !name.ends_with(".lock")
+                && name
                     .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
-            {
-                fail!(2, "invalid --base: {raw}");
-            }
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'));
+            guard!(valid, 2, format!("bad --base {raw}"));
             (name.to_string(), format!("origin/{name}"))
         }
         None => {
-            let detected = Command::new("git")
-                .arg("-C")
-                .arg(&main_root)
-                .args(["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"])
-                .output();
-            let remote = detected
-                .ok()
-                .filter(|output| output.status.success())
-                .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-                .filter(|value| value.starts_with("origin/") && value.len() > "origin/".len())
-                .unwrap_or_else(|| "origin/main".to_string());
-            let name = remote.strip_prefix("origin/").unwrap_or("main").to_string();
-            (name, remote)
+            let name = origin_head.clone().unwrap_or_else(|| "main".to_string());
+            (name.clone(), format!("origin/{name}"))
         }
     };
-    if branch_raw == default_name {
-        fail!(2, "refusing to clean the default branch {default_name}");
-    }
-    let fetch = Command::new("git")
-        .arg("-C")
-        .arg(&main_root)
-        .args(["fetch", "--prune"])
-        .output();
-    if !fetch.is_ok_and(|output| output.status.success()) {
-        fail!(1, "git fetch --prune failed");
-    }
-    let remote_commit = Command::new("git")
-        .arg("-C")
-        .arg(&main_root)
-        .args([
-            "rev-parse",
-            "--verify",
-            "--end-of-options",
-            &format!("{remote_base}^{{commit}}"),
-        ])
-        .output();
-    if !remote_commit.is_ok_and(|output| output.status.success()) {
-        fail!(1, "{remote_base} does not resolve to a commit");
-    }
-    let list_output = Command::new("git")
-        .arg("-C")
-        .arg(&main_root)
-        .args(["worktree", "list", "--porcelain"])
-        .output();
-    let list_text = match list_output {
-        Ok(output) if output.status.success() => {
-            String::from_utf8_lossy(&output.stdout).into_owned()
-        }
-        _ => fail!(1, "cannot list registered worktrees"),
-    };
+    let is_default = branch_raw == default_name
+        || origin_head.as_deref() == Some(branch_raw.as_str())
+        || (origin_head.is_none() && matches!(branch_raw.as_str(), "main" | "master"));
+    guard!(!is_default, 2, "default branch");
+    guard!(git_ok(&main_root, &["fetch", "--prune"]), 1, "fetch failed");
+    let base_commit = format!("{remote_base}^{{commit}}");
+    let base_ok = git_ok(
+        &main_root,
+        &["rev-parse", "--verify", "--end-of-options", &base_commit],
+    );
+    guard!(base_ok, 1, "base unresolved");
+    let list_text = need(
+        git_text(&main_root, &["worktree", "list", "--porcelain"]),
+        1,
+        "worktree list failed",
+    )?;
     let mut registered_path: Option<String> = None;
     for line in list_text.lines() {
         if let Some(path) = line.strip_prefix("worktree ")
@@ -895,218 +731,127 @@ pub fn cleanup_cli(argv: &[String]) -> u8 {
         }
     }
     let registered = registered_path.is_some();
-    let disk_exists = fs::symlink_metadata(Path::new(&worktree_raw)).is_ok()
-        || fs::symlink_metadata(&wt_real).is_ok();
+    let disk_exists =
+        fs::symlink_metadata(Path::new(&wt_raw)).is_ok() || fs::symlink_metadata(&wt_real).is_ok();
     let mut wt_sha: Option<String> = None;
     if disk_exists {
-        let wt_git = Path::new(&worktree_raw);
-        let common = Command::new("git")
-            .arg("-C")
-            .arg(wt_git)
-            .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-            .output();
-        let common_value = match common {
-            Ok(output) if output.status.success() => {
-                String::from_utf8_lossy(&output.stdout).trim().to_string()
-            }
-            _ => fail!(2, "target worktree is not a git worktree"),
-        };
-        if realpath(Path::new(&common_value)) != common_real {
-            fail!(2, "target worktree belongs to a different repository");
+        guard!(registered, 2, "not registered");
+        let wt_git = Path::new(&wt_raw);
+        let wt_rev = |flag: &str| git_text(wt_git, &["rev-parse", "--path-format=absolute", flag]);
+        let common = need(wt_rev("--git-common-dir"), 2, "not a worktree")?;
+        let same_common = realpath(Path::new(&common)) == common_real;
+        guard!(same_common, 2, "foreign repo");
+        let toplevel = need(wt_rev("--show-toplevel"), 2, "not a worktree")?;
+        let at_root = realpath(Path::new(&toplevel)) == wt_real;
+        guard!(at_root, 2, "not worktree root");
+        let wt_git_dir = need(wt_rev("--git-dir"), 2, "not a worktree")?;
+        let linked = realpath(Path::new(&wt_git_dir)) != common_real;
+        guard!(linked, 2, "not linked");
+        match git_bytes(wt_git, &["status", "--porcelain", "--untracked-files=all"]) {
+            Some(bytes) if bytes.iter().all(|byte| byte.is_ascii_whitespace()) => {}
+            Some(_) => return bad(1, "dirty worktree"),
+            None => return bad(1, "status failed"),
         }
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(wt_git)
-            .args(["status", "--porcelain", "--untracked-files=all"])
-            .output();
-        match status {
-            Ok(output) if output.status.success() => {
-                if !String::from_utf8_lossy(&output.stdout).trim().is_empty() {
-                    fail!(1, "worktree has uncommitted or untracked files");
-                }
-            }
-            _ => fail!(1, "cannot check worktree status"),
-        }
-        let symbolic = Command::new("git")
-            .arg("-C")
-            .arg(wt_git)
-            .args(["symbolic-ref", "-q", "--short", "HEAD"])
-            .output();
-        if let Ok(output) = symbolic
-            && output.status.success()
+        if let Some(current) = git_text(wt_git, &["symbolic-ref", "-q", "--short", "HEAD"])
+            && !current.is_empty()
+            && current != branch_raw
         {
-            let current = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !current.is_empty() && current != branch_raw {
-                fail!(1, "worktree is on branch {current}, not {branch_raw}");
-            }
+            return bad(1, format!("on branch {current}"));
         }
         match crate::implement::live_worktree_pids(&wt_real) {
             Ok(pids) if pids.is_empty() => {}
             Ok(pids) => {
                 let list: Vec<String> = pids.into_iter().collect();
-                fail!(1, "live processes inside the worktree: {}", list.join(","));
+                return bad(1, format!("live pids {}", list.join(",")));
             }
-            Err(problem) => fail!(1, "cannot confirm the worktree is clear: {problem}"),
+            Err(problem) => return bad(1, format!("lsof: {problem}")),
         }
-        let ignored = Command::new("git")
-            .arg("-C")
-            .arg(wt_git)
-            .args([
-                "ls-files",
-                "--others",
-                "--ignored",
-                "--exclude-standard",
-                "-z",
-            ])
-            .output();
-        let ignored_bytes = match ignored {
-            Ok(output) if output.status.success() => output.stdout,
-            _ => fail!(1, "cannot list ignored files"),
-        };
-        for raw in ignored_bytes.split(|byte| *byte == 0) {
+        let ignored = need(
+            git_bytes(
+                wt_git,
+                &[
+                    "ls-files",
+                    "--others",
+                    "--ignored",
+                    "--exclude-standard",
+                    "-z",
+                ],
+            ),
+            1,
+            "ls-files failed",
+        )?;
+        for raw in ignored.split(|byte| *byte == 0) {
             if raw.is_empty() {
                 continue;
             }
-            let path = String::from_utf8_lossy(raw).into_owned();
-            if sensitive_ignored(&path) || !allowed_cache_ignored(&path) {
-                fail!(1, "ignored non-cache or sensitive file in worktree: {path}");
-            }
+            let Ok(path) = std::str::from_utf8(raw) else {
+                return bad(1, "non-UTF-8 ignored path");
+            };
+            let ok = !sensitive_ignored(path) && allowed_cache_ignored(path);
+            guard!(ok, 1, "ignored file");
         }
-        let head = Command::new("git")
-            .arg("-C")
-            .arg(wt_git)
-            .args(["rev-parse", "HEAD"])
-            .output();
-        let sha = match head {
-            Ok(output) if output.status.success() => {
-                String::from_utf8_lossy(&output.stdout).trim().to_string()
-            }
-            _ => fail!(1, "cannot resolve the worktree HEAD"),
-        };
-        if merge_proof(&main_root, &remote_base, &sha).is_none() {
-            fail!(1, "worktree HEAD {sha} has unmerged work");
-        }
+        let sha = need(
+            git_text(wt_git, &["rev-parse", "HEAD"]).filter(|value| !value.is_empty()),
+            1,
+            "no HEAD",
+        )?;
+        let merged = merge_proof(&main_root, &remote_base, &sha).is_some();
+        guard!(merged, 1, "unmerged");
         wt_sha = Some(sha);
-    } else if !registered {
-        // Already absent: counted as removed below.
     }
     let branch_ref = format!("refs/heads/{branch_raw}");
-    let branch_lookup = Command::new("git")
-        .arg("-C")
-        .arg(&main_root)
-        .args(["rev-parse", "--verify", "--quiet", &branch_ref])
-        .output();
-    let branch_sha = match branch_lookup {
-        Ok(output) if output.status.success() => {
-            let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if value.is_empty() { None } else { Some(value) }
-        }
-        _ => None,
-    };
+    let branch_sha = git_text(
+        &main_root,
+        &["rev-parse", "--verify", "--quiet", &branch_ref],
+    )
+    .filter(|value| !value.is_empty());
     let mut branch_proof: Option<Proof> = None;
     if let Some(sha) = &branch_sha {
         match merge_proof(&main_root, &remote_base, sha) {
             Some(proof) => branch_proof = Some(proof),
-            None => fail!(1, "branch {branch_raw} at {sha} has unmerged work"),
+            None => return bad(1, format!("unmerged branch {sha}")),
         }
     }
     if disk_exists {
-        let wt_git = Path::new(&worktree_raw);
-        let head_now = Command::new("git")
-            .arg("-C")
-            .arg(wt_git)
-            .args(["rev-parse", "HEAD"])
-            .output();
-        let current = match head_now {
-            Ok(output) if output.status.success() => {
-                String::from_utf8_lossy(&output.stdout).trim().to_string()
-            }
-            _ => fail!(1, "cannot re-verify the worktree HEAD"),
-        };
-        if Some(current) != wt_sha {
-            fail!(1, "worktree HEAD drifted before removal");
-        }
-        let remove_arg = registered_path
-            .clone()
-            .unwrap_or_else(|| worktree_raw.clone());
-        let remove = Command::new("git")
-            .arg("-C")
-            .arg(&main_root)
-            .args(["worktree", "remove", &remove_arg])
-            .output();
-        if !remove.is_ok_and(|output| output.status.success()) {
-            fail!(1, "git worktree remove failed");
-        }
-        let prune = Command::new("git")
-            .arg("-C")
-            .arg(&main_root)
-            .args(["worktree", "prune"])
-            .output();
-        if !prune.is_ok_and(|output| output.status.success()) {
-            fail!(1, "git worktree prune failed");
-        }
-        println!("cleaned worktree {worktree_raw}");
+        let wt_git = Path::new(&wt_raw);
+        let current = need(
+            git_text(wt_git, &["rev-parse", "HEAD"]),
+            1,
+            "HEAD unreadable",
+        )?;
+        guard!(Some(current) == wt_sha, 1, "HEAD drifted");
+        let remove_arg = registered_path.unwrap_or_else(|| wt_raw.clone());
+        let removed = git_ok(&main_root, &["worktree", "remove", "--", &remove_arg]);
+        guard!(removed, 1, "remove failed");
+        let pruned = git_ok(&main_root, &["worktree", "prune"]);
+        guard!(pruned, 1, "prune failed");
+        println!("cleaned worktree {wt_raw}");
     } else {
-        let prune = Command::new("git")
-            .arg("-C")
-            .arg(&main_root)
-            .args(["worktree", "prune"])
-            .output();
-        if !prune.is_ok_and(|output| output.status.success()) {
-            fail!(1, "git worktree prune failed");
-        }
+        let pruned = git_ok(&main_root, &["worktree", "prune"]);
+        guard!(pruned, 1, "prune failed");
         println!("skip worktree (already removed)");
     }
     if let Some(sha) = &branch_sha {
-        let live = Command::new("git")
-            .arg("-C")
-            .arg(&main_root)
-            .args(["rev-parse", "--verify", &branch_ref])
-            .output();
-        let live_sha = match live {
-            Ok(output) if output.status.success() => {
-                String::from_utf8_lossy(&output.stdout).trim().to_string()
-            }
-            _ => fail!(1, "cannot re-verify branch {branch_raw}"),
-        };
-        if &live_sha != sha {
-            fail!(1, "branch {branch_raw} drifted before deletion");
-        }
-        let delete = Command::new("git")
-            .arg("-C")
-            .arg(&main_root)
-            .args(["branch", "-d", &branch_raw])
-            .output();
-        if !delete.is_ok_and(|output| output.status.success()) {
-            if branch_proof != Some(Proof::Cherry) {
-                fail!(1, "git branch -d refused {branch_raw}");
-            }
-            let live_again = Command::new("git")
-                .arg("-C")
-                .arg(&main_root)
-                .args(["rev-parse", "--verify", &branch_ref])
-                .output();
-            let live_now = match live_again {
-                Ok(output) if output.status.success() => {
-                    String::from_utf8_lossy(&output.stdout).trim().to_string()
-                }
-                _ => fail!(1, "cannot re-verify branch {branch_raw} after refusal"),
-            };
-            if &live_now != sha {
-                fail!(1, "branch {branch_raw} drifted before forced deletion");
-            }
-            let force = Command::new("git")
-                .arg("-C")
-                .arg(&main_root)
-                .args(["branch", "-D", &branch_raw])
-                .output();
-            if !force.is_ok_and(|output| output.status.success()) {
-                fail!(1, "git branch -D refused {branch_raw}");
-            }
+        let live = need(
+            git_text(&main_root, &["rev-parse", "--verify", &branch_ref]),
+            1,
+            "branch unreadable",
+        )?;
+        guard!(&live == sha, 1, "branch drifted");
+        if !git_ok(&main_root, &["branch", "-d", "--", &branch_raw]) {
+            guard!(branch_proof == Some(Proof::Cherry), 1, "branch -d refused");
+            let live_now = need(
+                git_text(&main_root, &["rev-parse", "--verify", &branch_ref]),
+                1,
+                "branch unreadable",
+            )?;
+            guard!(&live_now == sha, 1, "branch drifted");
+            let forced = git_ok(&main_root, &["branch", "-D", "--", &branch_raw]);
+            guard!(forced, 1, "branch -D refused");
         }
         println!("cleaned branch {branch_raw}");
     } else {
         println!("skip branch (already deleted)");
     }
-    0
+    Ok(0)
 }

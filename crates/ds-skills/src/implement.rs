@@ -2687,7 +2687,9 @@ fn is_nul_binary(bytes: &[u8]) -> bool {
 }
 
 fn is_binary_diff_text(bytes: &[u8]) -> bool {
-    String::from_utf8_lossy(bytes).contains("Binary files ")
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .any(|line| line.starts_with("Binary files ") && line.ends_with(" differ"))
 }
 
 fn added_lines_from_diff(bytes: &[u8]) -> Vec<String> {
@@ -2738,6 +2740,35 @@ fn push_unique(list: &mut Vec<String>, value: String) {
     if !list.contains(&value) {
         list.push(value);
     }
+}
+
+fn collect_diff(
+    worktree: &Path,
+    path: &str,
+    range: &[&str],
+    added: &mut BTreeMap<String, Vec<String>>,
+    binary: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    let mut numstat_args = vec!["--literal-pathspecs", "diff", "--numstat", "-z"];
+    numstat_args.extend_from_slice(range);
+    numstat_args.extend_from_slice(&["--", path]);
+    if git_output(worktree, &numstat_args)?.starts_with(b"-\t-\t") {
+        binary.insert(path.to_string());
+        return Ok(());
+    }
+    let mut diff_args = vec!["--literal-pathspecs", "diff", "-U0"];
+    diff_args.extend_from_slice(range);
+    diff_args.extend_from_slice(&["--", path]);
+    let diff = git_output(worktree, &diff_args)?;
+    if is_binary_diff_text(&diff) {
+        binary.insert(path.to_string());
+    } else {
+        added
+            .entry(path.to_string())
+            .or_default()
+            .extend(added_lines_from_diff(&diff));
+    }
+    Ok(())
 }
 
 /// Inspect added lines of non-binary working-tree and `<base>..HEAD` changes.
@@ -2795,11 +2826,7 @@ pub fn run_sanity(worktree: &Path, base: &str) -> Result<SanityReport, String> {
         }
         changed.insert(path.to_string());
         let full = worktree.join(path);
-        let non_regular = fs::symlink_metadata(&full).is_ok_and(|meta| {
-            let kind = meta.file_type();
-            !kind.is_file() && !kind.is_symlink()
-        });
-        if non_regular {
+        if !regular_non_symlink(&full) {
             continue;
         }
         if code == "??" {
@@ -2817,34 +2844,7 @@ pub fn run_sanity(worktree: &Path, base: &str) -> Result<SanityReport, String> {
                     .extend(text.lines().map(str::to_string));
             }
         } else {
-            let numstat = git_output(
-                worktree,
-                &[
-                    "--literal-pathspecs",
-                    "diff",
-                    "--numstat",
-                    "-z",
-                    "HEAD",
-                    "--",
-                    path,
-                ],
-            )?;
-            if numstat.starts_with(b"-\t-\t") {
-                binary.insert(path.to_string());
-                continue;
-            }
-            let diff = git_output(
-                worktree,
-                &["--literal-pathspecs", "diff", "-U0", "HEAD", "--", path],
-            )?;
-            if is_binary_diff_text(&diff) {
-                binary.insert(path.to_string());
-            } else {
-                added
-                    .entry(path.to_string())
-                    .or_default()
-                    .extend(added_lines_from_diff(&diff));
-            }
+            collect_diff(worktree, path, &["HEAD"], &mut added, &mut binary)?;
         }
     }
     if base_sha != head_sha {
@@ -2875,43 +2875,13 @@ pub fn run_sanity(worktree: &Path, base: &str) -> Result<SanityReport, String> {
                 continue;
             }
             changed.insert(path.to_string());
-            let numstat = git_output(
+            collect_diff(
                 worktree,
-                &[
-                    "--literal-pathspecs",
-                    "diff",
-                    "--numstat",
-                    "-z",
-                    &base_sha,
-                    &head_sha,
-                    "--",
-                    path,
-                ],
+                path,
+                &[&base_sha, &head_sha],
+                &mut added,
+                &mut binary,
             )?;
-            if numstat.starts_with(b"-\t-\t") {
-                binary.insert(path.to_string());
-                continue;
-            }
-            let diff = git_output(
-                worktree,
-                &[
-                    "--literal-pathspecs",
-                    "diff",
-                    "-U0",
-                    &base_sha,
-                    &head_sha,
-                    "--",
-                    path,
-                ],
-            )?;
-            if is_binary_diff_text(&diff) {
-                binary.insert(path.to_string());
-            } else {
-                added
-                    .entry(path.to_string())
-                    .or_default()
-                    .extend(added_lines_from_diff(&diff));
-            }
         }
     }
 
@@ -2953,9 +2923,14 @@ pub fn run_sanity(worktree: &Path, base: &str) -> Result<SanityReport, String> {
         .iter()
         .any(|ext| lower.ends_with(ext));
         let is_py = lower.ends_with(".py");
-        let full_text = fs::read(worktree.join(path))
-            .ok()
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+        let full_path = worktree.join(path);
+        let full_text = if regular_non_symlink(&full_path) {
+            fs::read(&full_path)
+                .ok()
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        } else {
+            None
+        };
         let shell_ext = lower.ends_with(".sh") || lower.ends_with(".bash");
         let shell_shebang = full_text.as_deref().is_some_and(|text| {
             text.lines()
@@ -2998,9 +2973,10 @@ pub fn run_sanity(worktree: &Path, base: &str) -> Result<SanityReport, String> {
             }
         }
         if has_mktemp {
-            let trapped = full_text
-                .as_deref()
-                .is_some_and(|text| text.lines().any(|line| line.contains("trap ")));
+            let trapped = full_text.as_deref().is_some_and(|text| {
+                text.lines()
+                    .any(|line| !is_comment_line(line.trim_start()) && line.contains("trap "))
+            });
             if !trapped {
                 push_unique(&mut report.warnings, format!("mktemp-without-trap {path}"));
             }
@@ -3169,8 +3145,17 @@ fn criteria_from_document(value: &Value) -> Option<String> {
     }
 }
 
+fn read_regular_capped(path: &Path, max: usize) -> Option<String> {
+    if !regular_non_symlink(path) {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    Some(clip_at(&String::from_utf8_lossy(&bytes), max))
+}
+
 fn active_plan_criteria(evid: &Path) -> Option<String> {
-    if let Ok(log) = fs::read_to_string(evid.join("gates.log")) {
+    const CAP: usize = 16 * 1024;
+    if let Some(log) = read_regular_capped(&evid.join("gates.log"), CAP) {
         for line in log.lines().rev() {
             let Some(row) = pytext::loads(line) else {
                 continue;
@@ -3180,7 +3165,7 @@ fn active_plan_criteria(evid: &Path) -> Option<String> {
             {
                 let name = file_name_of(&row);
                 if !name.is_empty()
-                    && let Ok(text) = fs::read_to_string(evid.join(name))
+                    && let Some(text) = read_regular_capped(&evid.join(name), CAP)
                     && let Some(doc) = pytext::loads(&text)
                     && let Some(criteria) = criteria_from_document(&doc)
                 {
@@ -3189,7 +3174,7 @@ fn active_plan_criteria(evid: &Path) -> Option<String> {
             }
         }
     }
-    if let Ok(text) = fs::read_to_string(evid.join("brief-low.json"))
+    if let Some(text) = read_regular_capped(&evid.join("brief-low.json"), CAP)
         && let Some(doc) = pytext::loads(&text)
         && let Some(criteria) = criteria_from_document(&doc)
     {
@@ -3203,7 +3188,7 @@ fn active_plan_criteria(evid: &Path) -> Option<String> {
         .collect();
     names.sort();
     for name in names.iter().rev() {
-        if let Ok(text) = fs::read_to_string(evid.join(name))
+        if let Some(text) = read_regular_capped(&evid.join(name), CAP)
             && let Some(doc) = pytext::loads(&text)
             && let Some(criteria) = criteria_from_document(&doc)
         {
@@ -3242,17 +3227,23 @@ fn atomic_write_no_symlink(out: &Path, bytes: &[u8]) -> Result<(), String> {
             return Err(format!("cannot read output {}: {error}", out.display()));
         }
     }
-    let name = format!(
-        ".audit-notes.{}.{}.tmp",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    );
-    let temp = parent.join(name);
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)
-        .map_err(|error| format!("cannot create {}: {error}", temp.display()))?;
+    let (temp, mut file) = loop {
+        let name = format!(
+            ".audit-notes.{}.{}.tmp",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let temp = parent.join(name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(file) => break (temp, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(format!("cannot create {}: {error}", temp.display())),
+        }
+    };
     if let Err(error) = file.write_all(bytes).and_then(|()| file.flush()) {
         let _ = fs::remove_file(&temp);
         return Err(format!("cannot write {}: {error}", temp.display()));
@@ -3406,10 +3397,11 @@ fn audit_notes_command(argv: &[String]) -> u8 {
     }
     let plan_md = evid_path.join("PLAN.md");
     let mut acceptance = String::new();
-    if regular_non_symlink(&plan_md)
-        && let Ok(bytes) = fs::read(&plan_md)
-    {
-        acceptance = clip_at(&String::from_utf8_lossy(&bytes), 16 * 1024);
+    if regular_non_symlink(&plan_md) {
+        match fs::read(&plan_md) {
+            Ok(bytes) => acceptance = clip_at(&String::from_utf8_lossy(&bytes), 16 * 1024),
+            Err(error) => fail!("cannot read {}: {error}", plan_md.display()),
+        }
     }
     if acceptance.trim().is_empty() {
         acceptance = active_plan_criteria(&evid_path)
@@ -3430,14 +3422,15 @@ fn audit_notes_command(argv: &[String]) -> u8 {
         .unwrap_or_else(|| wt.clone());
     let review_path = repo_root.join("REVIEW.md");
     let review = if regular_non_symlink(&review_path) {
-        fs::read(&review_path)
-            .map(|bytes| clip_at(&String::from_utf8_lossy(&bytes), 8192))
-            .unwrap_or_default()
+        match fs::read(&review_path) {
+            Ok(bytes) => clip_at(&String::from_utf8_lossy(&bytes), 8192),
+            Err(error) => fail!("cannot read {}: {error}", review_path.display()),
+        }
     } else {
         "(no REVIEW.md)".to_string()
     };
     let trail_raw = Command::new("trail")
-        .args(["--no-owners", "--base", &base_ref])
+        .args(["blast", "--no-owners", "--base", &base_ref])
         .current_dir(&wt)
         .output();
     let trail = match trail_raw {
@@ -3449,15 +3442,16 @@ fn audit_notes_command(argv: &[String]) -> u8 {
         _ => "(trail unavailable)".to_string(),
     };
     let extra_notes = match &notes_path {
-        Some(path) => fs::read(path)
-            .map(|bytes| clip_at(&String::from_utf8_lossy(&bytes), 8192))
-            .unwrap_or_default(),
+        Some(path) => match fs::read(path) {
+            Ok(bytes) => clip_at(&String::from_utf8_lossy(&bytes), 8192),
+            Err(error) => fail!("cannot read {}: {error}", path.display()),
+        },
         None => String::new(),
     };
 
     let mut assembled = String::new();
     assembled.push_str(
-        "## Pre-gate audit instructions\n\nYou are auditing the implementer round before any review gate. Read the diff, check every acceptance criterion, and report concrete `file:line` findings.\n\nPOL-34 nit checklist (resolve every nit, including minor, stylistic or optional ones):\n1. Docs and comments match behavior exactly (doc/comment-sync 20.5%).\n2. Error paths carry actionable messages and do not swallow failures.\n3. Tests cover the new behavior, the boundary, and the regression.\n4. Fail-closed validation rejects empty, malformed, or traversal input.\n5. Names and structure match surrounding conventions without duplication.\n6. No debug markers, temp files, merge markers, or unpaired cleanup.\n7. Contracts, types, and schemas stay synchronized across callers.\n8. Security and secret handling stay strict; no secrets in code or logs.\n9. Shell quoting and path handling are safe (shell-quoting/safety 1.3%).\n10. Diff stays minimal and within the plan's files.\n\n",
+        "## Pre-gate audit instructions\n\nAudit the implementer round before any review gate. Read the diff, check every acceptance criterion, and report concrete `file:line` findings.\n\nPOL-34 nit checklist (resolve every nit, including minor, stylistic or optional):\n1. Docs/comments match behavior (doc/comment-sync 20.5%).\n2. Errors actionable; none swallowed.\n3. Tests cover behavior, boundary, regression.\n4. Fail closed on empty, malformed or traversal input.\n5. Names/structure match conventions; no duplication.\n6. No debug markers, temp files, merge markers or unpaired cleanup.\n7. Contracts, types and schemas synchronized.\n8. Secrets strict; none in code or logs.\n9. Shell quoting and paths safe (shell-quoting/safety 1.3%).\n10. Diff minimal, within plan files.\n\n",
     );
     assembled.push_str("## Acceptance criteria\n\n");
     assembled.push_str(&acceptance);
@@ -3487,16 +3481,14 @@ fn audit_notes_command(argv: &[String]) -> u8 {
         assembled.push('\n');
     }
     assembled.push_str("\n## Git diff\n\n");
-    let reserve = AUDIT_DIFF_MARKER.len() + 2;
-    if assembled.len() + diff.len() + reserve > MAX_AUDIT_NOTES
-        || assembled.len() + diff.len() > MAX_AUDIT_NOTES
-    {
+    if assembled.len() + diff.len() > MAX_AUDIT_NOTES {
+        let reserve = AUDIT_DIFF_MARKER.len() + 2;
         let available = MAX_AUDIT_NOTES.saturating_sub(assembled.len() + reserve);
-        let cut = clip_lines(&diff, available);
-        assembled.push_str(&cut);
-        if !cut.is_empty() && !cut.ends_with('\n') && cut.len() < available {
-            assembled.push('\n');
+        let mut cut = clip_lines(&diff, available);
+        if !cut.is_empty() && !cut.ends_with('\n') {
+            cut.push('\n');
         }
+        assembled.push_str(&cut);
         assembled.push_str(AUDIT_DIFF_MARKER);
         assembled.push('\n');
     } else {

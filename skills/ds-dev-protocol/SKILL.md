@@ -117,7 +117,7 @@ The brief comes from the last logged plan (or a validated Low `brief-low.json`);
 
 ```sh
 SKILL=~/.agents/skills/ds-dev-protocol
-EVID=~/.local/state/dev-evidence/<task> "$SKILL/scripts/gate.sh" <plan|review|security|epoch> <low|medium|high> --record EVID/raw-<gate>-<key>.json --child-thread <id> --parent-thread <id> [--from-child] [--high-effort <tags>] [--ui] [--diff FILE] [--base REF]
+EVID=~/.local/state/dev-evidence/<task> "$SKILL/scripts/gate.sh" <plan|review|security|epoch> <low|medium|high> (--record EVID/raw-<gate>-<key>.json|--from-child) --child-thread <id> --parent-thread <id> [--high-effort <tags>] [--ui] [--diff FILE] [--base REF]
 ```
 
 `--record` verifies child thread, provenance and tree integrity and refuses a packet missing the key, `Gate: <gate>` or the exact diff; `--from-child` reads the completed child from T3; `--high-effort <tags>`, `--ui` and exit codes are in `reference.md`. Exit 0 pass or valid `plan`; 1 `fail`; 2 usage, precondition or provenance mismatch; 3 blocked; 4 round cap. Rounds: 3 per plan, 6 per gate/epoch.
