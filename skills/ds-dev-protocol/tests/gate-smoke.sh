@@ -102,7 +102,7 @@ rec_plan() { printf '{"gate":"plan","tier":"%s","acceptance_criteria":["a"],"des
 planenv() { export FAKE_OPTION="$NO" FAKE_MODEL="$NM" FAKE_INSTANCE="$NEON_ACCT" FAKE_EFFORT="$1"; }
 revenv() { export FAKE_OPTION="$OO" FAKE_MODEL="${2:-$OM}" FAKE_INSTANCE="${3:-$REV_ACCT}" FAKE_EFFORT="$1"; }
 # g EVID GATE TIER [args...]: a gate run with a fresh child thread id (children are never reused across ok rows).
-gaterun() { ( cd "$R" && EVID="$1" bash "$GATE" "$2" "$3" "${@:4}" >"$T/out" 2>&1 ); GRC=$?; }; g() { local e=$1; shift; gaterun "$e" "$1" "$2" --child-thread "$(nextid)" --parent-thread p1 "${@:3}"; }
+gaterun() { local e=$1 g=$2 t=$3; shift 3; ( cd "$R" && EVID="$e" bash "$GATE" "$g" "$t" "$@" >"$T/out" 2>&1 ); GRC=$?; }; g() { local e=$1 g=$2 t=$3; shift 3; gaterun "$e" "$g" "$t" --child-thread "$(nextid)" --parent-thread p1 "$@"; }
 # seed EVID JSON-lines rows: seed gate:tier:status:verdict:reason ... (unique child sessions per row)
 seed() { local p=$E/gates.log spec gate tier status verdict reason n i=1
   [ -f "$p" ] || : > "$p"; n=$(wc -l < "$p" | tr -d ' ')
