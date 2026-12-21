@@ -8,6 +8,7 @@
 set -uo pipefail
 usage() { cat <<'EOF'
 usage: EVID=<dir> implement.sh <low|medium|high> --bootstrap <cmd|none> [--step NAME] [--notes FILE]
+       EVID=<dir> implement.sh --audit <low|medium|high> --bootstrap <cmd|none> [--base REF] [--notes FILE]
        EVID=<dir> implement.sh --discard --bootstrap <cmd|none>   (reset a worktree a killed run left behind)
        EVID=<dir> implement.sh --check                             (validate that EVID/impl.log uses the pinned implementer route)
   run from the root of a clean, linked task worktree; the brief comes from the last plan gate.sh logged in EVID
@@ -32,13 +33,15 @@ if [ "${1:-}" = --help ]; then usage; exit 0; fi
 [ -d "$EVID" ] || die "EVID is not a directory: $EVID"
 EVID=$(cd "$EVID" && pwd -P)
 if [ "${1:-}" = --check ]; then [ $# -eq 1 ] || die "--check takes no other arguments"; if py check "$EVID"; then exit 0; else exit 1; fi; fi
-mode=run; tier=-; boot=""; hasboot=0; step=main; notes=-
+mode=run; tier=-; boot=""; hasboot=0; step=main; notes=-; audit_base=""; extra_notes=""
 if [ "${1:-}" = --discard ]; then mode=discard; shift
+elif [ "${1:-}" = --audit ]; then mode=audit; step=pre-gate-audit; shift; [ $# -ge 1 ] || { usage >&2; exit 2; }; tier=$1; shift; case $tier in low|medium|high) ;; *) die "bad tier: $tier" ;; esac
 else [ $# -ge 1 ] || { usage >&2; exit 2; }; tier=$1; shift; case $tier in low|medium|high) ;; *) die "bad tier: $tier" ;; esac; fi
 while [ $# -gt 0 ]; do case $1 in
   --bootstrap) shift; [ $# -gt 0 ] && [ -n "$1" ] || die "--bootstrap needs a command or none"; boot=$1; hasboot=1 ;;
-  --step) shift; [ $# -gt 0 ] || die "--step needs a name"; step=$1 ;;
-  --notes) shift; [ "$mode" = run ] && [ $# -gt 0 ] || die "--notes needs a file"; [ -f "$1" ] || die "missing notes file: $1"; notes=$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1") ;;
+  --step) [ "$mode" != audit ] || die "--step cannot be used with --audit"; shift; [ $# -gt 0 ] || die "--step needs a name"; step=$1 ;;
+  --base) shift; [ "$mode" = audit ] && [ $# -gt 0 ] && [ -n "$1" ] || die "--base needs a ref and applies only to --audit"; audit_base=$1 ;;
+  --notes) shift; { [ "$mode" = run ] || [ "$mode" = audit ]; } && [ $# -gt 0 ] || die "--notes needs a file"; [ -f "$1" ] || die "missing notes file: $1"; notes=$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1"); extra_notes=$notes ;;
   *) die "unknown argument: $1" ;; esac; shift; done
 [ "$hasboot" = 1 ] || die "--bootstrap <cmd|none> is required (the repo's setup command, from its AGENTS.md/CLAUDE.md/README)"
 printf '%s' "$step" | grep -Eq '^[A-Za-z0-9._-]+$' || die "bad step name: $step"
@@ -87,6 +90,9 @@ case ${round}${counted} in ''|*[!0-9]*) die "impl.log plan lookup printed no rou
 [ -n "$pf" ] && [ -n "$ps" ] || die "impl.log plan lookup printed no plan file; refusing to guess the brief"
 if [ "$counted" -ge 3 ]; then printf 'implement.sh: 3 rounds for step %s on this plan; re-plan through gate.sh plan\n' "$step" >&2; exit 4; fi
 tag=$step-r$round-${ps:0:8}; BASE=$(git rev-parse HEAD)
+if [ "$mode" = audit ]; then audit_notes=$EVID/audit-notes-$step.md; audit_args=(audit-notes --evid "$EVID" --worktree "$WT" --out "$audit_notes")
+  [ -z "$audit_base" ] || audit_args+=(--base "$audit_base"); [ -z "$extra_notes" ] || audit_args+=(--notes "$extra_notes")
+  py "${audit_args[@]}" || die "cannot build audit notes"; notes=$audit_notes; fi
 # Trusted state stays in this process and EVID; the brief and its result live under .impl/ in the worktree.
 py row "$EVID" "$step" "$round" "$ps" "$tier" "" "" "" start "" "" 0 0 0 || die "cannot append the start row to $EVID/impl.log"
 RUN=$(mktemp -d "${TMPDIR:-/tmp}/implement.XXXXXX"); RUN=$(cd "$RUN" && pwd -P); mkdir -p "$RUN/x"; RM=$DSM; SENTINEL=$RUN/reap-sentinel; : > "$SENTINEL"

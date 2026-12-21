@@ -53,12 +53,32 @@ enum Commands {
         )]
         args: Vec<String>,
     },
+    /// Composite conductor commands: verify, gate-prep and cleanup.
+    #[command(disable_help_flag = true, disable_version_flag = true)]
+    Verify(RawArgs),
+    /// Run build-packet, gate.sh --preflight and dispatch-args in one call.
+    #[command(disable_help_flag = true, disable_version_flag = true)]
+    GatePrep(RawArgs),
+    /// Safe Step 9 worktree and branch cleanup.
+    #[command(disable_help_flag = true, disable_version_flag = true)]
+    Cleanup(RawArgs),
     /// Development-only helpers; not part of the supported surface.
     #[command(hide = true)]
     Dev {
         #[command(subcommand)]
         command: DevCommands,
     },
+}
+
+#[derive(Debug, Args)]
+struct RawArgs {
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        num_args = 0..,
+        value_name = "ARGS"
+    )]
+    args: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -280,20 +300,26 @@ fn score_argv(parsed: &[String]) -> Vec<String> {
     parsed.to_vec()
 }
 
-/// Recover the raw arguments that followed `depup`.
+/// Recover the raw arguments that followed `depup`, `verify`, `gate-prep` or
+/// `cleanup`.
 ///
 /// clap consumes separators such as a bare `--` and can normalise values, but
-/// the argparse emulation must see the exact argv Python would, including a
-/// stray `--`, so the tail is read from the process arguments.
-fn depup_argv(fallback: &[String]) -> Vec<String> {
+/// the argparse emulation and raw argument parsers must see the exact argv
+/// Python would, including a stray `--`, so the tail is read from the process
+/// arguments.
+fn sub_argv(name: &str, fallback: &[String]) -> Vec<String> {
     let raw: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|argument| argument.to_string_lossy().into_owned())
         .collect();
-    if let Some(position) = raw.iter().position(|argument| argument == "depup") {
+    if let Some(position) = raw.iter().position(|argument| argument == name) {
         return raw[position + 1..].to_vec();
     }
     fallback.to_vec()
+}
+
+fn depup_argv(fallback: &[String]) -> Vec<String> {
+    sub_argv("depup", fallback)
 }
 
 fn main() -> ExitCode {
@@ -343,6 +369,18 @@ fn main() -> ExitCode {
             ExitCode::from(review_task::run(args) as u8)
         }
         Some(Commands::Depup { args }) => ds_skills::depup::run_argv(&depup_argv(&args)),
+        Some(Commands::Verify(args)) => {
+            let argv = sub_argv("verify", &args.args);
+            ExitCode::from(ds_skills::conductor::verify_cli(&argv))
+        }
+        Some(Commands::GatePrep(args)) => {
+            let argv = sub_argv("gate-prep", &args.args);
+            ExitCode::from(ds_skills::conductor::gate_prep_cli(&argv))
+        }
+        Some(Commands::Cleanup(args)) => {
+            let argv = sub_argv("cleanup", &args.args);
+            ExitCode::from(ds_skills::conductor::cleanup_cli(&argv))
+        }
         Some(Commands::Dev { command }) => match command {
             DevCommands::JsonDumps(args) => json_dumps(&args),
             DevCommands::Realpath { path } => ExitCode::from(evals::realpath_command(&path) as u8),

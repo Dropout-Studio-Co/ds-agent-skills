@@ -29,6 +29,7 @@
 /// with a usage or positional-shift error instead of a clean contract refusal.
 pub const CONTRACT: u32 = 8;
 
+pub mod conductor;
 pub mod depup;
 pub mod evals;
 pub mod gate;

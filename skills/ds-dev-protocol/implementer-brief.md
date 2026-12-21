@@ -16,3 +16,17 @@ Hard rules, no exceptions:
 - Escalate immediately, before any further work, when a blocker, ambiguity or mismatch appears: the plan is ambiguous or contradicts itself or the code, a change needs a path outside "Files" or a new dependency, a step needs network, credentials or outside paths, or a verification command cannot pass as written. Write {ESCALATION} saying exactly what, why and what you tried, then finish with status "escalate".
 - You run directly in the conductor's environment: stay inside {WORKTREE}, read no credentials (SSH, gh, Keychain), open no apps, start no launchd jobs or background services, and leave no process running.
 - Never mutate git (commit, push, branch, checkout, switch, reset, stash, rebase, merge, tag, worktree, remote, config); never run gh, gate.sh or premerge-and-merge.sh; no web access.
+
+## Pre-completion nit checklist (POL-34)
+
+The 694 extracted review nits concentrated in these classes (doc/comment-sync 20.5% through shell-quoting/safety 1.3%); resolve every match before writing .impl/result.json:
+1. Doc/comment-sync (20.5%): update every comment, docstring, doc and README touched by the change.
+2. Error handling: actionable messages, no swallowed errors, clean non-zero exits.
+3. Test coverage: keep regression and boundary tests; never delete, skip or weaken a test.
+4. Edge cases: empty, null, duplicate, traversal, boundary and concurrent inputs.
+5. Naming and clarity: match local conventions; remove misleading names and dead code.
+6. Duplication and structure: reuse existing helpers instead of copying logic.
+7. Types and contracts: keep signatures, schemas and callers synchronized.
+8. Input validation: fail closed on malformed, empty or unsafe arguments.
+9. Diff hygiene: no stray temp files, debug markers, conflict markers or unrelated edits.
+10. Shell-quoting/safety (1.3%): quote expansions, preserve exit codes and clean up temp files with a trap.

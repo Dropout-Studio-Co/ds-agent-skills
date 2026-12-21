@@ -22,6 +22,12 @@ cargo install --locked --path crates/ds-skills  # install the ds-skills CLI from
 bash skills/ds-dev-protocol/tests/smoke.sh  # ds-dev-protocol smoke tests (fake CLIs)
 ds-skills routing --skill-dir skills/ds-dev-protocol check  # routing.json vs its derived files: 0 in sync, 1 drifted
 ds-skills routing --skill-dir skills/ds-dev-protocol sync   # rewrite opencode/opencode.json + the SKILL.md routing block
+ds-skills verify --evid EVID --step NAME [--tail N] -- CMD...  # stream CMD stdout+stderr to EVID/verify-NAME.log and return its exit code
+ds-skills gate-prep --skill-dir SKILL --evid EVID GATE TIER [flags]  # chain clean-tree, gate build-packet, gate.sh --preflight and gate dispatch-args
+ds-skills cleanup --worktree PATH --branch BRANCH [--base DEFAULT]  # safe Step 9 worktree and branch cleanup
+ds-skills implement --skill-dir SKILL sanity WORKTREE BASE  # local hard/warn sanity scan over added lines
+ds-skills implement --skill-dir SKILL audit-notes --evid EVID --worktree WT --out OUT  # bounded pre-gate audit notes
+EVID=<dir> skills/ds-dev-protocol/scripts/implement.sh --audit <low|medium|high> --bootstrap <cmd|none> [--base REF] [--notes FILE]  # pre-gate audit round
 git config core.hooksPath .githooks  # once per clone: the pre-commit hook keeps routing.json and its derived files staged
 diff -rq -x __pycache__ -x graft skills/<name> ~/.agents/skills/<name>  # drift check: must print nothing
 rsync -a --exclude '__pycache__/' --exclude 'graft/.cache/' skills/<name>/ ~/.agents/skills/<name>/  # sync one skill
@@ -97,9 +103,11 @@ crates/ds-agent-docs/             Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs,
                           git.rs, redact.rs, repo.rs)
 crates/ds-skills/                Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, pyjson.rs, pytext.rs,
                           pyargparse.rs, wordtable.rs, routing.rs, task_protocol.rs, review_task.rs,
-                          depup.rs, depup/, gate.rs, implement.rs, premerge.rs, evals.rs),
+                          depup.rs, depup/, gate.rs, implement.rs, premerge.rs, evals.rs, conductor.rs),
                           tests/ (pyjson_tests.rs, evals_tests.rs,
-                          skill_contracts.rs, task_protocol_tests.rs, review_task_tests.rs, fixtures/,
+                          skill_contracts.rs, task_protocol_tests.rs, review_task_tests.rs,
+                          neon_quota_levers_tests.rs, neon_quota_levers_v2_gate_tests.rs,
+                          neon_quota_levers_v2_conductor_tests.rs, fixtures/,
                           depup_support/, depup_*.rs)
 ```
 
@@ -127,7 +135,12 @@ crates/ds-skills/                Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, 
   plus the frontmatter `description` and the single `<!-- routing:start -->..<!-- routing:end -->` block of
   `SKILL.md`. `scripts/ds-skills.sh` resolves the binary for the shell runners. The runtime helpers are
   Rust too: the runners call `ds-skills gate|implement|premerge`
-  (`crates/ds-skills/src/{gate,implement,premerge}.rs`).
+  (`crates/ds-skills/src/{gate,implement,premerge}.rs`), plus Contract 8 composite conductors
+  `ds-skills verify|gate-prep|cleanup` (`crates/ds-skills/src/conductor.rs`), `ds-skills gate
+  dispatch-args|build-packet`, `ds-skills implement audit-notes` and `ds-skills implement sanity`,
+  `gate.sh --from-child` and
+  `implement.sh --audit`. Contract 8 (`CONTRACT = 8`) keeps `routing.json`, `Cargo.toml` and
+  `Cargo.lock` unchanged across these additions.
   Never hand-edit those derived regions or hardcode a model, instance or driver kind in a runtime script: change
   `routing.json`, then run `ds-skills routing --skill-dir skills/ds-dev-protocol sync`.
   `.githooks/pre-commit` (0755) enforces the same sync and is enabled with `git config core.hooksPath .githooks`.
