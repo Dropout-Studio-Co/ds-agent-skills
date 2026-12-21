@@ -1495,7 +1495,7 @@ fn header_block_end(text: &str) -> usize {
 /// this runs, so a bare CR cannot hide a header either. A match inside the
 /// leading header block (with metadata headers still after it) is not the
 /// source, so it refuses instead of treating a header as the body.
-fn locate_body(ptext: &str, body: &str) -> Option<usize> {
+fn locate_body_span(ptext: &str, body: &str) -> Option<(usize, usize)> {
     if body.is_empty() {
         return None;
     }
@@ -1512,7 +1512,7 @@ fn locate_body(ptext: &str, body: &str) -> Option<usize> {
             && pytext::py_strip(&ptext[after..line_end]).is_empty()
         {
             return if next_line >= header_end {
-                Some(line_start)
+                Some((line_start, after))
             } else {
                 None
             };
@@ -1527,6 +1527,11 @@ fn locate_body(ptext: &str, body: &str) -> Option<usize> {
         }
     }
     None
+}
+
+#[cfg(test)]
+fn locate_body(ptext: &str, body: &str) -> Option<usize> {
+    locate_body_span(ptext, body).map(|(start, _)| start)
 }
 
 /// The refusal shared by the unlocatable body and a header block that does not
@@ -3214,18 +3219,14 @@ struct PacketVerify<'a> {
 
 fn outside_body_any(
     text: &str,
-    position: Option<usize>,
-    body: Option<&str>,
+    span: Option<(usize, usize)>,
     matches: impl Fn(&str) -> bool,
 ) -> bool {
-    match (position, body) {
-        (Some(pos), Some(body)) => {
-            let after = pos + body.len();
-            [&text[..pos], &text[after..]]
-                .iter()
-                .any(|area| area.split('\n').any(&matches))
-        }
-        _ => text.split('\n').any(&matches),
+    match span {
+        Some((start, end)) => [&text[..start], &text[end..]]
+            .iter()
+            .any(|area| area.split('\n').any(&matches)),
+        None => text.split('\n').any(&matches),
     }
 }
 
@@ -3366,15 +3367,18 @@ fn verify_and_locate_packet_body(verify: PacketVerify<'_>) -> Result<LocatedPack
         };
         let expected_body = expected_body.replace("\r\n", "\n").replace('\r', "\n");
         let body_trim = pytext::py_strip(&expected_body);
-        let Some(body_start) = locate_body(&text, body_trim) else {
+        let Some((body_start, body_end)) = locate_body_span(&text, body_trim) else {
             return Err(SOURCE_NOT_LOCATED.to_string());
         };
         reject_duplicate_metadata(&text[..body_start], false)?;
         let header_end = header_block_end(&text);
-        if header_end > body_start || !pytext::py_strip(&text[header_end..body_start]).is_empty() {
+        if header_end > body_start
+            || body_end - body_start > body_trim.len()
+            || !pytext::py_strip(&text[header_end..body_start]).is_empty()
+        {
             return Err("packet has unexpected content before the source body".to_string());
         }
-        let tail = &text[body_start + body_trim.len()..];
+        let tail = &text[body_end..];
         let mut rest = tail;
         if let Some(section) = &prior_section {
             let expected = pytext::py_strip(section);
@@ -3382,21 +3386,24 @@ fn verify_and_locate_packet_body(verify: PacketVerify<'_>) -> Result<LocatedPack
             rest = &rest[consumed..];
             let count = tail
                 .split('\n')
-                .filter(|line| pytext::py_strip(line).starts_with(PRIOR_FINDINGS_PREFIX))
+                .filter(|line| {
+                    pytext::py_rstrip(strip_header_prefix(line)).starts_with(PRIOR_FINDINGS_PREFIX)
+                })
                 .count();
             if count != 1 {
                 return Err("packet must hold exactly one prior findings section".to_string());
             }
-        } else if tail
-            .split('\n')
-            .any(|line| pytext::py_strip(line).starts_with(PRIOR_FINDINGS_PREFIX))
-        {
+        } else if tail.split('\n').any(|line| {
+            pytext::py_rstrip(strip_header_prefix(line)).starts_with(PRIOR_FINDINGS_PREFIX)
+        }) {
             return Err("packet has an unexpected prior findings section".to_string());
         }
         if gate == "security" {
             let header_count = tail
                 .split('\n')
-                .filter(|line| pytext::py_strip(line) == SECURITY_OMITTED_HEADER)
+                .filter(|line| {
+                    pytext::py_rstrip(strip_header_prefix(line)) == SECURITY_OMITTED_HEADER
+                })
                 .count();
             match &omitted_section {
                 Some(section) => {
@@ -3423,7 +3430,7 @@ fn verify_and_locate_packet_body(verify: PacketVerify<'_>) -> Result<LocatedPack
             }
         } else if tail
             .split('\n')
-            .any(|line| pytext::py_strip(line) == SECURITY_OMITTED_HEADER)
+            .any(|line| pytext::py_rstrip(strip_header_prefix(line)) == SECURITY_OMITTED_HEADER)
         {
             return Err("security omission section is allowed on security only".to_string());
         }
@@ -3438,15 +3445,15 @@ fn verify_and_locate_packet_body(verify: PacketVerify<'_>) -> Result<LocatedPack
     } else {
         None
     };
-    let position = match &body {
-        Some(body) if !body.is_empty() => locate_body(&text, body),
+    let span = match &body {
+        Some(body) if !body.is_empty() => locate_body_span(&text, body),
         _ => None,
     };
-    if source_present && position.is_none() {
+    if source_present && span.is_none() {
         return Err(SOURCE_NOT_LOCATED.to_string());
     }
-    let body_start = position.unwrap_or(text.len());
-    let header_area = if position.is_some() {
+    let body_start = span.map(|(start, _)| start).unwrap_or(text.len());
+    let header_area = if span.is_some() {
         &text[..body_start]
     } else {
         &text[..header_block_end(&text)]
@@ -3464,8 +3471,8 @@ fn verify_and_locate_packet_body(verify: PacketVerify<'_>) -> Result<LocatedPack
             "git diff metadata headers are not valid for this packet".to_string()
         });
     }
-    let omitted_outside_body = outside_body_any(&text, position, body.as_deref(), |line| {
-        pytext::py_strip(line) == SECURITY_OMITTED_HEADER
+    let omitted_outside_body = outside_body_any(&text, span, |line| {
+        pytext::py_rstrip(strip_header_prefix(line)) == SECURITY_OMITTED_HEADER
     });
     if omitted_outside_body {
         return Err(if is_git_gate {
@@ -3474,8 +3481,8 @@ fn verify_and_locate_packet_body(verify: PacketVerify<'_>) -> Result<LocatedPack
             "security omission section is not valid for this packet".to_string()
         });
     }
-    let prior_outside_body = outside_body_any(&text, position, body.as_deref(), |line| {
-        pytext::py_strip(line).starts_with(PRIOR_FINDINGS_PREFIX)
+    let prior_outside_body = outside_body_any(&text, span, |line| {
+        pytext::py_rstrip(strip_header_prefix(line)).starts_with(PRIOR_FINDINGS_PREFIX)
     });
     if prior_outside_body {
         return Err(if is_git_gate {

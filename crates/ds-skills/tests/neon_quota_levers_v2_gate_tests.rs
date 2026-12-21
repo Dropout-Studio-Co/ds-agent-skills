@@ -213,8 +213,18 @@ fn routing(gate: &str, tier: &str, second: bool) -> (String, String, String, Str
     )
 }
 fn caps(entries: &[(&str, &str, &str)]) -> String {
-    let providers:Vec<Value>=entries.iter().map(|(model,dk,inst)|{json!({"providerInstanceId":inst, "driverKind":dk, "canRunChildTask":true, "models":[{"id":model}]})}).collect();
-    serde_json::to_string(&json!({"providers":providers})).unwrap()
+    let providers: Vec<Value> = entries
+        .iter()
+        .map(|(model, dk, inst)| {
+            json!({
+                "providerInstanceId": inst,
+                "driverKind": dk,
+                "canRunChildTask": true,
+                "models": [{"id": model}]
+            })
+        })
+        .collect();
+    serde_json::to_string(&json!({"providers": providers})).unwrap()
 }
 fn node_script(t: &Temp) -> PathBuf {
     let p = t.j("acp");
@@ -860,8 +870,19 @@ fn build_packet_u8_u3_fallback_and_oversize_cap() {
 fn build_packet_security_omission_and_tamper_rejection() {
     let t = Temp::new("bpsec");
     let r = init_repo(&t, "repo");
-    let omitted:Vec<&str>= "snap.snap package-lock.json bun.lock bun.lockb pnpm-lock.yaml yarn.lock Cargo.lock styles.css docs/guide.md".split(' ').collect();
-    let kept:Vec<&str>= "AGENTS.md CLAUDE.md .claude/settings.md .agents/rules.md .opencode/agent.md .github/workflows/ci.md bin/tool.md link.md src/a.ts".split(' ').collect();
+    let omitted: Vec<&str> = concat!(
+        "snap.snap package-lock.json bun.lock bun.lockb pnpm-lock.yaml ",
+        "yarn.lock Cargo.lock styles.css docs/guide.md"
+    )
+    .split(' ')
+    .collect();
+    let kept: Vec<&str> = concat!(
+        "AGENTS.md CLAUDE.md .claude/settings.md .agents/rules.md ",
+        ".opencode/agent.md .github/workflows/ci.md bin/tool.md ",
+        "link.md src/a.ts"
+    )
+    .split(' ')
+    .collect();
     for path in omitted.iter().chain(kept.iter()) {
         if *path == "link.md" {
             continue;
@@ -1835,5 +1856,117 @@ fn split_header_scope_and_prior_findings_smuggling_rejected() {
             "{name}: {}",
             o.2
         );
+    }
+}
+#[test]
+fn indented_multibyte_and_bom_section_guards() {
+    let t = Temp::new("enc");
+    let zeros = "0".repeat(40);
+    let plan = |name: &str, facts: String| -> (PathBuf, String, PathBuf, PathBuf) {
+        let v = evdir(&t, name);
+        wr(&v.join("facts.md"), facts);
+        okb(&t, &t.p, &v, &["plan", "medium"]);
+        let k = sha_file(&v.join("facts.md"));
+        let src = v.join("facts.md");
+        let pp = v.join("packet-plan.md");
+        assert_eq!(
+            pk(
+                &t,
+                &t.p,
+                &pp,
+                ("plan", &k, "medium"),
+                (&src, "x", "", &v, "")
+            ),
+            0,
+            "{name} packet-check"
+        );
+        let o = ef(&t, &t.p, &pp, ("plan", "medium", &k), (&v, &src, ""));
+        assert_eq!(o.0, 0, "{name} effort-check: {}", both(&o));
+        (v, k, src, pp)
+    };
+    let (pv, k, src, pp) = plan("multi", "  item\nend —\n".to_string());
+    let _ = plan(
+        "inner",
+        format!("  note\n  ## Prior findings (plan at {zeros})\n"),
+    );
+    let pg = fs::read_to_string(&pp).unwrap();
+    for (name, suffix, msg) in [
+        (
+            "bom-prior-plan",
+            format!("\u{feff}## Prior findings (plan at {zeros})\n"),
+            "prior findings section is not valid for this packet",
+        ),
+        (
+            "bom-omit-plan",
+            "\u{feff}## Omitted non-security files\n- x\n".to_string(),
+            "security omission section is not valid for this packet",
+        ),
+    ] {
+        let q = t.j(name);
+        wr(&q, format!("{pg}{suffix}"));
+        assert_ne!(
+            pk(
+                &t,
+                &t.p,
+                &q,
+                ("plan", &k, "medium"),
+                (&src, "x", "", &pv, "")
+            ),
+            0,
+            "{name}"
+        );
+        let o = ef(&t, &t.p, &q, ("plan", "medium", &k), (&pv, &src, ""));
+        assert_ne!(o.0, 0, "{name}: {}", both(&o));
+        assert!(o.2.contains(msg), "{name}: {}", o.2);
+    }
+    let r = init_repo(&t, "repo");
+    let h = commit(&r, &[("src/u.txt", "one —\n")], "u");
+    let m = mb_of(&r);
+    let f = fullsha(&r, &m, &h);
+    let rv = evdir(&t, "rev");
+    okb(&t, &r, &rv, &["review", "medium", "--base", "origin/main"]);
+    let goodp = rv.join("packet-review.md");
+    let gp = fs::read_to_string(&goodp).unwrap();
+    let arb = t.j("arb.diff");
+    wr(&arb, "arbitrary\n");
+    let pc = |q: &Path| pk(&t, &r, q, ("review", &h, "medium"), (&arb, &m, &h, &rv, &f));
+    let ec = |q: &Path| ef(&t, &r, q, ("review", "medium", &h), (&rv, &arb, ""));
+    assert_eq!(pc(&goodp), 0);
+    assert_eq!(ec(&goodp).0, 0);
+    let lead = t.j("lead-space.md");
+    wr(
+        &lead,
+        format!(
+            "{}\n## Prior findings (review at {zeros})\n",
+            gp.replacen("\ndiff --git", "\n  diff --git", 1)
+        ),
+    );
+    assert_ne!(pc(&lead), 0, "leading-space diff packet-check");
+    let o = ec(&lead);
+    assert_ne!(o.0, 0, "leading-space diff effort-check: {}", both(&o));
+    assert!(!o.2.contains("panicked"), "{}", o.2);
+    assert!(
+        o.2.contains("packet has unexpected content before the source body"),
+        "{}",
+        o.2
+    );
+    for (name, suffix, msg) in [
+        (
+            "bom-prior-tail",
+            format!("\u{feff}## Prior findings (review at {zeros})\n"),
+            "packet has an unexpected prior findings section",
+        ),
+        (
+            "bom-omit-tail",
+            "\u{feff}## Omitted non-security files\n- x\n".to_string(),
+            "security omission section is allowed on security only",
+        ),
+    ] {
+        let q = t.j(name);
+        wr(&q, format!("{gp}{suffix}"));
+        assert_ne!(pc(&q), 0, "{name}");
+        let o = ec(&q);
+        assert_ne!(o.0, 0, "{name}: {}", both(&o));
+        assert!(o.2.contains(msg), "{name}: {}", o.2);
     }
 }
