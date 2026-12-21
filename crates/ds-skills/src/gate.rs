@@ -15,6 +15,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -111,12 +112,13 @@ fn atomic_write_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), String> {
     for _ in 0..128 {
         let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let temp = parent.join(format!(".tmp-{pid}-{counter}"));
-        let mut file = match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)
+        let mut open = OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            open.mode(0o600);
+        }
+        let mut file = match open.open(&temp) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(format!("cannot create {}: {error}", temp.display())),
@@ -248,6 +250,19 @@ fn take_value(
     args.get(*index)
         .cloned()
         .ok_or_else(|| format!("argument {name}: expected one argument"))
+}
+
+fn take_nonempty_value(
+    args: &[String],
+    index: &mut usize,
+    name: &str,
+    inline: &Option<String>,
+) -> Result<String, String> {
+    let value = take_value(args, index, name, inline)?;
+    if value.is_empty() {
+        return Err(format!("argument {name}: value must not be empty"));
+    }
+    Ok(value)
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -1196,6 +1211,8 @@ fn packet_check(argv: &[String]) -> u8 {
         source: Path::new(source),
         packet: Path::new(packet),
         gate,
+        tier,
+        ui: ui == "1",
         key,
         base_hint: base,
         head_hint: head,
@@ -1518,6 +1535,8 @@ struct PacketBinding<'a> {
     tier: &'a str,
     key: &'a str,
     ui: bool,
+    base_hint: &'a str,
+    head_hint: &'a str,
 }
 
 fn packet_binding<'a>(gate: &'a str, tier: &'a str, key: &'a str, ui: bool) -> PacketBinding<'a> {
@@ -1526,6 +1545,18 @@ fn packet_binding<'a>(gate: &'a str, tier: &'a str, key: &'a str, ui: bool) -> P
         tier,
         key,
         ui,
+        base_hint: "",
+        head_hint: "",
+    }
+}
+
+impl<'a> PacketBinding<'a> {
+    fn with_hints(self, base_hint: &'a str, head_hint: &'a str) -> Self {
+        Self {
+            base_hint,
+            head_hint,
+            ..self
+        }
     }
 }
 
@@ -1694,6 +1725,8 @@ fn effort_check_cli(skill_dir: &Path, argv: &[String]) -> u8 {
             source: source_path,
             packet: packet_path,
             gate,
+            tier,
+            ui,
             key,
             base_hint: "",
             head_hint: "",
@@ -1866,17 +1899,27 @@ fn leading_header_entries(text: &str) -> Vec<(&'static str, String)> {
 
 fn reject_duplicate_metadata(header_area: &str) -> Result<(), String> {
     let mut seen: Vec<(&'static str, usize)> = Vec::new();
+    let mut tiers: Vec<String> = Vec::new();
     for line in header_area.split('\n') {
-        let Some((prefix, _)) = header_prefix_key(line) else {
+        let Some((prefix, rest)) = header_prefix_key(line) else {
             continue;
         };
-        if prefix == "Tier:" || prefix == "Effort:" {
+        if prefix == "Effort:" {
             continue;
+        }
+        if prefix == "Tier:" {
+            tiers.push(pytext::py_strip(rest).to_string());
         }
         match seen.iter_mut().find(|(name, _)| *name == prefix) {
             Some((_, count)) => *count += 1,
             None => seen.push((prefix, 1)),
         }
+    }
+    if tiers.len() == 3
+        && tiers == ["low", "medium", "high"]
+        && let Some((_, count)) = seen.iter_mut().find(|(name, _)| *name == "Tier:")
+    {
+        *count = 1;
     }
     for (prefix, count) in seen {
         if count > 1 {
@@ -1930,6 +1973,8 @@ fn verified_delta_reference(
     gate: &str,
     delta_from: &str,
     base_sha: &str,
+    tier: &str,
+    ui: bool,
 ) -> Result<String, String> {
     if !is_hex40(delta_from) {
         return Err(format!(
@@ -1937,6 +1982,7 @@ fn verified_delta_reference(
         ));
     }
     let state = load_gate_state(evid, gate);
+    let tier_rank = rank(tier).unwrap_or(0);
     let matched = state
         .rows
         .get(state.plan_start..)
@@ -1949,6 +1995,13 @@ fn verified_delta_reference(
                 && row.get("key").and_then(Value::as_str) == Some(delta_from)
                 && row.get("head_sha").and_then(Value::as_str) == Some(delta_from)
                 && row.get("base_sha").and_then(Value::as_str) == Some(base_sha)
+                && row
+                    .get("tier")
+                    .and_then(Value::as_str)
+                    .and_then(rank)
+                    .is_some_and(|prior| prior >= tier_rank)
+                && (!ui || row.get("ui").and_then(Value::as_bool).unwrap_or(false))
+                && row.get("provenance_mode").and_then(Value::as_str) == Some("t3-verified")
         });
     let Some(row) = matched else {
         return Err(format!(
@@ -1963,13 +2016,13 @@ fn verified_delta_reference(
     if !file_regular_non_symlink(&path) {
         return Err(format!("{} is not a regular file", path.display()));
     }
-    let actual = pytext::sha256_file(&path);
+    let bytes =
+        fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let actual = crate::task_protocol::sha256_hex(&bytes);
     if actual != expected {
         return Err(format!("{} does not match file_sha256", path.display()));
     }
-    let Some(text) = pytext::read_text(&path) else {
-        return Err(format!("cannot read {}", path.display()));
-    };
+    let text = String::from_utf8_lossy(&bytes);
     let document = pytext::loads_message(&text)
         .map_err(|problem| format!("invalid prior gate output {}: {problem}", path.display()))?;
     render_prior_findings_section(gate, delta_from, &document)
@@ -1998,7 +2051,10 @@ fn parse_raw_entries(bytes: &[u8]) -> Result<Vec<RawEntry>, String> {
         let path = parts
             .next()
             .ok_or_else(|| "malformed git raw diff".to_string())?;
-        let header_text = String::from_utf8_lossy(header);
+        let path = std::str::from_utf8(path)
+            .map_err(|_| "security diff contains a non-UTF-8 path".to_string())?;
+        let header_text = std::str::from_utf8(header)
+            .map_err(|_| "security diff contains a malformed raw header".to_string())?;
         let rest = header_text
             .strip_prefix(':')
             .ok_or_else(|| "malformed git raw diff".to_string())?;
@@ -2010,7 +2066,7 @@ fn parse_raw_entries(bytes: &[u8]) -> Result<Vec<RawEntry>, String> {
             old_mode: fields[0].to_string(),
             new_mode: fields[1].to_string(),
             new_oid: fields[3].to_string(),
-            path: String::from_utf8_lossy(path).into_owned(),
+            path: path.to_string(),
         });
     }
     Ok(entries)
@@ -2048,9 +2104,11 @@ fn is_security_omittable(path: &str, old_mode: &str, new_mode: &str) -> bool {
         || name.ends_with(".md")
 }
 
-fn per_file_diff_sha(from: &str, path: &str) -> Result<String, String> {
+fn per_file_diff_sha(top: &str, from: &str, path: &str) -> Result<String, String> {
     let output = Command::new("git")
         .args([
+            "-C",
+            top,
             "--literal-pathspecs",
             "diff",
             "--no-color",
@@ -2075,7 +2133,12 @@ struct SecurityParts {
 }
 
 fn security_packet_parts(from: &str, ctx: &str) -> Result<SecurityParts, String> {
+    let top = git_trim(&["rev-parse", "--show-toplevel"])
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "cannot resolve the repository toplevel".to_string())?;
     let raw = git_output_bytes(&[
+        "-C",
+        &top,
         "-c",
         "core.quotePath=false",
         "diff",
@@ -2085,6 +2148,7 @@ fn security_packet_parts(from: &str, ctx: &str) -> Result<SecurityParts, String>
         "-z",
         from,
         "HEAD",
+        "--",
     ])
     .ok_or_else(|| "cannot enumerate the security diff".to_string())?;
     let entries = parse_raw_entries(&raw)?;
@@ -2095,7 +2159,7 @@ fn security_packet_parts(from: &str, ctx: &str) -> Result<SecurityParts, String>
     let mut omitted_lines: Vec<String> = Vec::new();
     for entry in &entries {
         if is_security_omittable(&entry.path, &entry.old_mode, &entry.new_mode) {
-            let sha = per_file_diff_sha(from, &entry.path)?;
+            let sha = per_file_diff_sha(&top, from, &entry.path)?;
             omitted_lines.push(format!(
                 "- {} blob={} diff_sha256={}",
                 entry.path, entry.new_oid, sha
@@ -2111,6 +2175,8 @@ fn security_packet_parts(from: &str, ctx: &str) -> Result<SecurityParts, String>
         for chunk in included.chunks(200) {
             let mut command = Command::new("git");
             command.args([
+                "-C",
+                &top,
                 "--literal-pathspecs",
                 "diff",
                 &format!("-U{ctx}"),
@@ -2161,7 +2227,20 @@ fn expect_section_after(tail: &str, expected_trimmed: &str, what: &str) -> Resul
     if expected_trimmed.is_empty() {
         return Err(format!("missing {what}"));
     }
-    let skipped = tail.bytes().take_while(|byte| *byte == b'\n').count();
+    let mut skipped = 0usize;
+    while skipped < tail.len() {
+        let line_end = tail[skipped..]
+            .find('\n')
+            .map_or(tail.len(), |index| skipped + index);
+        if !pytext::py_strip(&tail[skipped..line_end]).is_empty() {
+            break;
+        }
+        skipped = if line_end < tail.len() {
+            line_end + 1
+        } else {
+            tail.len()
+        };
+    }
     let rest = &tail[skipped..];
     if !rest.starts_with(expected_trimmed) {
         return Err(format!("packet {what} does not match the verified section"));
@@ -2182,6 +2261,8 @@ struct PacketVerify<'a> {
     source: &'a Path,
     packet: &'a Path,
     gate: &'a str,
+    tier: &'a str,
+    ui: bool,
     key: &'a str,
     base_hint: &'a str,
     head_hint: &'a str,
@@ -2195,6 +2276,8 @@ fn verify_and_locate_packet_body(verify: PacketVerify<'_>) -> Result<LocatedPack
         source,
         packet,
         gate,
+        tier,
+        ui,
         key,
         base_hint,
         head_hint,
@@ -2217,16 +2300,8 @@ fn verify_and_locate_packet_body(verify: PacketVerify<'_>) -> Result<LocatedPack
     let header_base_ref = header("base_ref:").unwrap_or("").to_string();
     let is_git_gate = (gate == "review" || gate == "security")
         && (!header_base.is_empty() || !base_hint.is_empty());
-    if !is_git_gate {
-        if has_git_header {
-            return Err("git diff metadata headers are not valid for this packet".to_string());
-        }
-        if text
-            .split('\n')
-            .any(|line| pytext::py_strip(line) == SECURITY_OMITTED_HEADER)
-        {
-            return Err("security omission section is not valid for this packet".to_string());
-        }
+    if !is_git_gate && has_git_header {
+        return Err("git diff metadata headers are not valid for this packet".to_string());
     }
     let has_context = header("diff_context:").is_some();
     let has_delta = header("delta_from:").is_some();
@@ -2238,6 +2313,14 @@ fn verify_and_locate_packet_body(verify: PacketVerify<'_>) -> Result<LocatedPack
         }
         let diff_sha_header = header("diff_sha256:")
             .ok_or_else(|| "new-format packet is missing diff_sha256".to_string())?;
+        if !is_hex40(&header_base) || !is_hex40(&header_head) {
+            return Err("packet base or head is not a 40-character hex commit".to_string());
+        }
+        if (!base_hint.is_empty() && !is_hex40(base_hint))
+            || (!head_hint.is_empty() && !is_hex40(head_hint))
+        {
+            return Err("packet base or head hint is not a 40-character hex commit".to_string());
+        }
         if !valid_base_ref(&header_base_ref) {
             return Err(format!("invalid base_ref in packet: {header_base_ref}"));
         }
@@ -2265,6 +2348,7 @@ fn verify_and_locate_packet_body(verify: PacketVerify<'_>) -> Result<LocatedPack
             "--full-index",
             live_mb.as_str(),
             "HEAD",
+            "--",
         ])
         .ok_or_else(|| "cannot hash the live diff".to_string())?;
         if pytext::py_strip(&String::from_utf8_lossy(&full_bytes)).is_empty() {
@@ -2306,7 +2390,9 @@ fn verify_and_locate_packet_body(verify: PacketVerify<'_>) -> Result<LocatedPack
             .or_else(|| packet.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| PathBuf::from("."));
         let prior_section = match &delta_opt {
-            Some(delta) => Some(verified_delta_reference(&evid, gate, delta, &live_mb)?),
+            Some(delta) => Some(verified_delta_reference(
+                &evid, gate, delta, &live_mb, tier, ui,
+            )?),
             None => None,
         };
         let (expected_body, omitted_section) = if gate == "security" {
@@ -2315,6 +2401,7 @@ fn verify_and_locate_packet_body(verify: PacketVerify<'_>) -> Result<LocatedPack
         } else {
             (review_packet_body(&from, ctx)?, None)
         };
+        let expected_body = expected_body.replace("\r\n", "\n").replace('\r', "\n");
         let body_trim = pytext::py_strip(&expected_body);
         let Some(body_start) = locate_body(&text, body_trim) else {
             return Err(SOURCE_NOT_LOCATED.to_string());
@@ -2387,15 +2474,30 @@ fn verify_and_locate_packet_body(verify: PacketVerify<'_>) -> Result<LocatedPack
         return Err(SOURCE_NOT_LOCATED.to_string());
     }
     let body_start = position.unwrap_or(text.len());
-    reject_duplicate_metadata(&text[..body_start])?;
-    if let Some(pos) = position {
-        let tail = &text[pos + body.as_ref().map_or(0, String::len)..];
-        if tail
-            .split('\n')
-            .any(|line| pytext::py_strip(line) == SECURITY_OMITTED_HEADER)
-        {
-            return Err("security omission section requires a new-format git packet".to_string());
+    let header_area = if position.is_some() {
+        &text[..body_start]
+    } else {
+        &text[..header_block_end(&text)]
+    };
+    reject_duplicate_metadata(header_area)?;
+    let omitted_outside_body = match (position, &body) {
+        (Some(pos), Some(body)) => {
+            let after = pos + body.len();
+            [&text[..pos], &text[after..]].iter().any(|area| {
+                area.split('\n')
+                    .any(|line| pytext::py_strip(line) == SECURITY_OMITTED_HEADER)
+            })
         }
+        _ => text
+            .split('\n')
+            .any(|line| pytext::py_strip(line) == SECURITY_OMITTED_HEADER),
+    };
+    if omitted_outside_body {
+        return Err(if is_git_gate {
+            "security omission section requires a new-format git packet".to_string()
+        } else {
+            "security omission section is not valid for this packet".to_string()
+        });
     }
     if let Some(diff_header) = header("diff_sha256:") {
         if !is_git_gate {
@@ -2413,10 +2515,12 @@ fn verify_and_locate_packet_body(verify: PacketVerify<'_>) -> Result<LocatedPack
         } else {
             git_trim(&["rev-parse", "HEAD"]).unwrap_or_default()
         };
-        if base.is_empty() || head.is_empty() {
-            return Err("packet diff_sha256 cannot be verified".to_string());
+        if !is_hex40(&base) || !is_hex40(&head) {
+            return Err(
+                "packet diff_sha256 base or head is not a 40-character hex commit".to_string(),
+            );
         }
-        let bytes = git_output_bytes(&["diff", "--no-color", "--full-index", &base, &head])
+        let bytes = git_output_bytes(&["diff", "--no-color", "--full-index", &base, &head, "--"])
             .ok_or_else(|| "cannot hash the live diff".to_string())?;
         let live = crate::task_protocol::sha256_hex(&bytes);
         if diff_header != live
@@ -2447,9 +2551,11 @@ fn verify_check_packet_effort(
         source,
         packet,
         gate: binding.gate,
+        tier: binding.tier,
+        ui: binding.ui,
         key: binding.key,
-        base_hint: "",
-        head_hint: "",
+        base_hint: binding.base_hint,
+        head_hint: binding.head_hint,
         evid,
         diff_sha,
     })?;
@@ -2485,7 +2591,7 @@ fn dispatch_args_cli(skill_dir: &Path, argv: &[String]) -> u8 {
             Some((name, value)) => (name.to_string(), Some(value.to_string())),
             None => (argument.clone(), None),
         };
-        let value = |index: &mut usize| take_value(argv, index, &name, &inline);
+        let value = |index: &mut usize| take_nonempty_value(argv, index, &name, &inline);
         match name.as_str() {
             "--evid" => {
                 evid = match value(&mut index) {
@@ -2521,7 +2627,12 @@ fn dispatch_args_cli(skill_dir: &Path, argv: &[String]) -> u8 {
                 }
                 high_effort.push_str(&tag);
             }
-            "--ui" => ui = true,
+            "--ui" => {
+                if inline.is_some() {
+                    die!("--ui does not take a value");
+                }
+                ui = true;
+            }
             "--parent-instance" => {
                 parent_instance = match value(&mut index) {
                     Ok(item) => item,
@@ -2599,16 +2710,12 @@ fn dispatch_args_cli(skill_dir: &Path, argv: &[String]) -> u8 {
             _ => {
                 let packet = evid_path.join(format!("packet-{gate}.md"));
                 let from_packet = pytext::read_text(&packet).and_then(|text| {
-                    text.replace("\r\n", "\n")
-                        .replace('\r', "\n")
-                        .lines()
-                        .find_map(|line| {
-                            let trimmed = strip_header_prefix(line);
-                            trimmed
-                                .strip_prefix("key:")
-                                .map(|rest| pytext::py_strip(rest).to_string())
-                                .filter(|value| !value.is_empty())
-                        })
+                    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                    leading_header_entries(&text)
+                        .into_iter()
+                        .find(|(prefix, _)| *prefix == "key:")
+                        .map(|(_, value)| value)
+                        .filter(|value| !value.is_empty())
                 });
                 match from_packet {
                     Some(value) => value,
@@ -2739,7 +2846,7 @@ fn dispatch_args_cli(skill_dir: &Path, argv: &[String]) -> u8 {
                 .collect(),
         ),
     );
-    out.insert("fallback".into(), Value::from(idx as u64));
+    out.insert("fallback".into(), Value::Bool(idx > 0));
     println!(
         "{}",
         pyjson::dumps(&Value::Object(out), &DumpOpts::default())
@@ -2781,7 +2888,7 @@ fn build_packet_cli(skill_dir: &Path, argv: &[String]) -> u8 {
             Some((name, value)) => (name.to_string(), Some(value.to_string())),
             None => (argument.clone(), None),
         };
-        let value = |index: &mut usize| take_value(argv, index, &name, &inline);
+        let value = |index: &mut usize| take_nonempty_value(argv, index, &name, &inline);
         match name.as_str() {
             "--evid" => {
                 evid = match value(&mut index) {
@@ -2799,7 +2906,12 @@ fn build_packet_cli(skill_dir: &Path, argv: &[String]) -> u8 {
                 }
                 high_effort.push_str(&tag);
             }
-            "--ui" => ui = true,
+            "--ui" => {
+                if inline.is_some() {
+                    fail!("--ui does not take a value");
+                }
+                ui = true;
+            }
             "--base" => {
                 base = match value(&mut index) {
                     Ok(item) => item,
@@ -2812,7 +2924,12 @@ fn build_packet_cli(skill_dir: &Path, argv: &[String]) -> u8 {
                     Err(problem) => fail!("{problem}"),
                 }
             }
-            "--delta" => delta = true,
+            "--delta" => {
+                if inline.is_some() {
+                    fail!("--delta does not take a value");
+                }
+                delta = true;
+            }
             "--delta-from" => {
                 delta_from = match value(&mut index) {
                     Ok(item) => item,
@@ -2962,12 +3079,22 @@ fn build_packet_cli(skill_dir: &Path, argv: &[String]) -> u8 {
         if delta || !delta_from.is_empty() {
             let state = load_gate_state(&evid_path, &gate);
             let window = state.rows.get(state.plan_start..).unwrap_or_default();
+            let tier_rank = rank(&tier).unwrap_or(0);
+            let eligible = |row: &Value| -> bool {
+                row.get("tier")
+                    .and_then(Value::as_str)
+                    .and_then(rank)
+                    .is_some_and(|prior| prior >= tier_rank)
+                    && (!ui || row.get("ui").and_then(Value::as_bool).unwrap_or(false))
+                    && row.get("provenance_mode").and_then(Value::as_str) == Some("t3-verified")
+            };
             let selected = if delta {
                 window
                     .iter()
                     .rev()
                     .find(|row| {
-                        row.get("gate").and_then(Value::as_str) == Some(gate.as_str())
+                        eligible(row)
+                            && row.get("gate").and_then(Value::as_str) == Some(gate.as_str())
                             && row.get("status").and_then(Value::as_str) == Some("ok")
                             && row.get("base_sha").and_then(Value::as_str) == Some(mb.as_str())
                             && row
@@ -2994,7 +3121,8 @@ fn build_packet_cli(skill_dir: &Path, argv: &[String]) -> u8 {
                     .iter()
                     .rev()
                     .find(|row| {
-                        row.get("gate").and_then(Value::as_str) == Some(gate.as_str())
+                        eligible(row)
+                            && row.get("gate").and_then(Value::as_str) == Some(gate.as_str())
                             && row.get("status").and_then(Value::as_str) == Some("ok")
                             && row.get("base_sha").and_then(Value::as_str) == Some(mb.as_str())
                             && row.get("key").and_then(Value::as_str) == Some(delta_from.as_str())
@@ -3027,10 +3155,11 @@ fn build_packet_cli(skill_dir: &Path, argv: &[String]) -> u8 {
             if pytext::py_strip(&String::from_utf8_lossy(&delta_bytes)).is_empty() {
                 fail!("empty delta diff from {delta_sha}");
             }
-            prior_section = match verified_delta_reference(&evid_path, &gate, &delta_sha, &mb) {
-                Ok(section) => Some(section),
-                Err(problem) => fail!("{problem}"),
-            };
+            prior_section =
+                match verified_delta_reference(&evid_path, &gate, &delta_sha, &mb, &tier, ui) {
+                    Ok(section) => Some(section),
+                    Err(problem) => fail!("{problem}"),
+                };
             delta_used = Some(delta_sha);
         }
     }
@@ -3229,6 +3358,13 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
         };
         stop!(2, "reason" => reason, "effort" => logged);
     }
+    if log.args.key.is_empty()
+        || log.args.key.contains('/')
+        || log.args.key.contains('\\')
+        || log.args.key.contains("..")
+    {
+        stop!(2, "reason" => "invalid raw output key".to_string());
+    }
     if ui && !matches!(gate.as_str(), "plan" | "review") {
         stop!(2, "reason" => "--ui is valid on plan and review only");
     }
@@ -3330,7 +3466,8 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
         Path::new(&log.args.source),
         Some(&evid),
         Some(&log.args.diff_sha),
-        &packet_binding(&gate, &tier, &log.args.key, ui),
+        &packet_binding(&gate, &tier, &log.args.key, ui)
+            .with_hints(&log.args.base_sha, &log.args.expected_head),
         &expected,
         &triggers,
     ) {
@@ -3470,7 +3607,8 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
             Path::new(&log.args.source),
             Some(&evid),
             Some(&log.args.diff_sha),
-            &packet_binding(&gate, &tier, &log.args.key, ui),
+            &packet_binding(&gate, &tier, &log.args.key, ui)
+                .with_hints(&log.args.base_sha, &log.args.expected_head),
             std::slice::from_ref(&effort),
             &triggers,
         )
@@ -3762,16 +3900,6 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
         else {
             return bad("child output is not a JSON object".to_string());
         };
-        if log.args.key.is_empty()
-            || log.args.key.contains('/')
-            || log.args.key.contains('\\')
-            || log.args.key.contains("..")
-        {
-            stop!(
-                2,
-                with_obs(vec![("reason", "invalid raw output key".to_string())])
-            );
-        }
         let raw_name = format!("raw-{}-{}.json", gate, log.args.key);
         let raw_path = evid.join(&raw_name);
         let raw_text = format!(
@@ -3827,9 +3955,13 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
             return bad("--record payload is not a JSON object".to_string());
         }
     };
-    let payload = match payload.get("structured_output") {
-        Some(inner) if inner.is_object() => inner.clone(),
-        _ => payload,
+    let payload = if log.args.from_child {
+        payload
+    } else {
+        match payload.get("structured_output") {
+            Some(inner) if inner.is_object() => inner.clone(),
+            _ => payload,
+        }
     };
     let schema_name = if gate == "plan" {
         "plan-schema.json"
@@ -3973,7 +4105,7 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
         },
     );
     let target = evid.join(&name);
-    if let Err(error) = fs::write(&target, format!("{rendered}\n")) {
+    if let Err(error) = atomic_write_no_symlink(&target, format!("{rendered}\n").as_bytes()) {
         // CPython's write raises before any row is logged.
         eprintln!("gate_lib.py: cannot write {}: {error}", target.display());
         return 1;
@@ -4045,6 +4177,8 @@ mod tests {
             source,
             packet,
             gate: binding.gate,
+            tier: binding.tier,
+            ui: binding.ui,
             key: binding.key,
             base_hint: "",
             head_hint: "",

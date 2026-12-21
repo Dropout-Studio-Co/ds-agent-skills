@@ -1034,3 +1034,693 @@ fn raised_from_low_requires_a_pre_raise_done_row_bound_to_brief() {
     grv(e, &v, M, &head, &json!([]), D10);
     has!(rj!(e, &v, &head, M), "code before plan");
 }
+
+mod neon_gate_review {
+    use std::fs;
+    use std::io::Write as _;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use serde_json::{Value, json};
+
+    use super::{TP, Temp, binary, git, run_command, sha_file, skill_dir};
+
+    type Out = (i32, String, String);
+
+    fn e(k: &str, v: &str) -> (String, String) {
+        (k.to_string(), v.to_string())
+    }
+    fn j(t: &Temp, name: &str) -> PathBuf {
+        t.join(name)
+    }
+    fn run(program: &str, args: &[&str], cwd: &Path, envs: &[(String, String)]) -> Out {
+        let refs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        run_command(program, args, cwd, &refs)
+    }
+    fn both(o: &Out) -> String {
+        format!("{}{}", o.1, o.2)
+    }
+    fn ck(o: &Out, code: i32) {
+        assert_eq!(o.0, code, "{}", both(o));
+    }
+    fn git_out(repo: &Path, args: &[&str]) -> Vec<u8> {
+        let o = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "git {args:?}");
+        o.stdout
+    }
+    fn fullsha(repo: &Path, mb: &str, head: &str) -> String {
+        super::sha_bytes(&git_out(
+            repo,
+            &["diff", "--no-color", "--full-index", mb, head],
+        ))
+    }
+    fn mb_of(repo: &Path) -> String {
+        git(repo, &["merge-base", "origin/main", "HEAD"])
+    }
+    fn evdir(t: &Temp, name: &str) -> PathBuf {
+        let p = j(t, name);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+    fn recp(evid: &Path, v: &Value) -> PathBuf {
+        let p = evid.join("rec.json");
+        fs::write(&p, format!("{}\n", serde_json::to_string(v).unwrap())).unwrap();
+        p
+    }
+    fn jout(o: &Out) -> Value {
+        serde_json::from_str(o.1.trim()).unwrap()
+    }
+    fn base_env(t: &Temp) -> Vec<(String, String)> {
+        let _ = fs::create_dir_all(j(t, "home"));
+        vec![
+            e("HOME", j(t, "home").to_str().unwrap()),
+            e("XDG_STATE_HOME", j(t, "state").to_str().unwrap()),
+            e("DS_SKILLS_BIN", binary()),
+            e("T3_ACP_MCP_ENTRYPOINT", ""),
+        ]
+    }
+    fn commit(repo: &Path, files: &[(&str, &str)], msg: &str) -> String {
+        super::commit(repo, files, TP, msg)
+    }
+    fn init_repo(t: &Temp, name: &str) -> PathBuf {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let origin = j(
+            t,
+            &format!("{name}-{}.git", N.fetch_add(1, Ordering::Relaxed)),
+        );
+        let repo = j(t, name);
+        git(&t.path, &["init", "-q", "--bare", origin.to_str().unwrap()]);
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.name", "T"]);
+        git(&repo, &["config", "user.email", "t@e"]);
+        git(&repo, &["config", "commit.gpgsign", "false"]);
+        git(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        commit(&repo, &[("src/base.txt", "base\n")], "base");
+        git(&repo, &["push", "-q", "origin", "main"]);
+        git(&repo, &["remote", "set-head", "origin", "main"]);
+        repo
+    }
+    fn routing(gate: &str, tier: &str, second: bool) -> (String, String, String, String, String) {
+        let text = fs::read_to_string(skill_dir().join("routing.json")).unwrap();
+        let cfg: Value = serde_json::from_str(&text).unwrap();
+        let arr = &cfg["gates"][gate];
+        let spec = if arr.is_array() {
+            &arr[if second { 1 } else { 0 }]
+        } else {
+            arr
+        };
+        let route = spec["route"].as_str().unwrap().to_string();
+        let r = &cfg["routes"][&route];
+        (
+            route,
+            r["model"].as_str().unwrap().to_string(),
+            r["option_key"].as_str().unwrap().to_string(),
+            r["driver_kind"].as_str().unwrap().to_string(),
+            spec["efforts"][tier].as_str().unwrap().to_string(),
+        )
+    }
+    fn caps(entries: &[(&str, &str, &str)]) -> String {
+        let providers: Vec<Value> = entries.iter().map(|(m, d, i)| json!({"providerInstanceId": i, "driverKind": d, "canRunChildTask": true, "models": [{"id": m}]})).collect();
+        serde_json::to_string(&json!({"providers": providers})).unwrap()
+    }
+    fn node_script(t: &Temp) -> PathBuf {
+        let p = j(t, "acp");
+        fs::write(&p, r#"#!/usr/bin/env bash
+set -uo pipefail
+[ "${1:-}" = acp-mcp-call ] && shift
+tool=${1:-}; [ -z "${ACP_CALLS:-}" ] || printf '%s\n' "$tool" >> "$ACP_CALLS"
+case $tool in
+orchestrator_capabilities) caps=${CAPS_JSON:-'{"providers":[]}'}; jq -cn --argjson c "$caps" '{structuredContent:$c}' ;;
+t3_thread_configure) jq -cn --arg inst "${INST:-}" --arg model "${MODEL:-}" --arg opt "${OPTION:-}" --arg eff "${EFF:-}" '{structuredContent:{modelSelection:{instanceId:$inst,model:$model,options:[{id:$opt,value:$eff}]}}}' ;;
+t3_thread_read) rec=$(jq -c . "${REC:-/dev/null}" 2>/dev/null || printf null); [ "$rec" = null ] && rec='{}'
+  jq -cn --arg rec "$rec" --arg inst "${INST:-}" --arg model "${MODEL:-}" --arg opt "${OPTION:-}" --arg eff "${EFF:-}" '{structuredContent:{thread:{status:"completed",parentThreadId:"p1",providerInstanceId:$inst,model:$model},recentRuns:[{status:"completed",providerInstanceId:$inst,model:$model}],items:[{type:"assistant_message",text:$rec}]}}' ;;
+*) printf '{"structuredContent":{}}\n' ;;
+esac
+"#).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    }
+    fn build(t: &Temp, repo: &Path, evid: &Path, args: &[&str]) -> Out {
+        let script = skill_dir().join("scripts/build-packet.sh");
+        let mut argv = vec![script.to_str().unwrap()];
+        argv.extend_from_slice(args);
+        let mut envs = base_env(t);
+        envs.push(e("EVID", evid.to_str().unwrap()));
+        run("bash", &argv, repo, &envs)
+    }
+    fn gate_run(
+        t: &Temp,
+        repo: &Path,
+        evid: &Path,
+        args: &[&str],
+        extra: &[(String, String)],
+    ) -> Out {
+        let script = skill_dir().join("scripts/gate.sh");
+        let mut argv = vec![script.to_str().unwrap()];
+        argv.extend_from_slice(args);
+        let mut envs = base_env(t);
+        envs.push(e("EVID", evid.to_str().unwrap()));
+        envs.extend(extra.iter().cloned());
+        run("bash", &argv, repo, &envs)
+    }
+    fn fc_env(
+        node: &Path,
+        rec: &Path,
+        inst: &str,
+        model: &str,
+        opt: &str,
+        eff: &str,
+        cap: &str,
+    ) -> Vec<(String, String)> {
+        vec![
+            e("T3_ACP_MCP_NODE", node.to_str().unwrap()),
+            e("REC", rec.to_str().unwrap()),
+            e("INST", inst),
+            e("MODEL", model),
+            e("OPTION", opt),
+            e("EFF", eff),
+            e("CAPS_JSON", cap),
+        ]
+    }
+    macro_rules! fc {
+        ($t:expr,$repo:expr,$evid:expr,$gate:expr,$tier:expr,$child:expr,$rec:expr,$node:expr,$inst:expr,$model:expr,$opt:expr,$eff:expr,$cap:expr) => {{
+            let ex = fc_env($node, $rec, $inst, $model, $opt, $eff, $cap);
+            let args = [
+                $gate,
+                $tier,
+                "--from-child",
+                "--child-thread",
+                $child,
+                "--parent-thread",
+                "p1",
+            ];
+            gate_run($t, $repo, $evid, &args, &ex)
+        }};
+    }
+    macro_rules! okb {
+        ($($a:expr),+ $(,)?) => {
+            ck(&build($($a),+), 0)
+        };
+    }
+    fn plan_rec(evid: &Path, files: &[&str]) -> PathBuf {
+        recp(
+            evid,
+            &json!({"gate":"plan","tier":"medium","acceptance_criteria":["a"],"design":"d","files":files,"tests":["t"],"risks":[],"rollback":"r"}),
+        )
+    }
+    fn helper_disp(
+        t: &Temp,
+        evid: &str,
+        before: bool,
+        extra: &[&str],
+        extra_env: &[(String, String)],
+    ) -> Out {
+        let sd = skill_dir();
+        let sds = sd.to_str().unwrap();
+        let mut args: Vec<&str> = vec!["gate"];
+        if before {
+            args.extend(["--skill-dir", sds]);
+        }
+        args.extend([
+            "dispatch-args",
+            "--evid",
+            evid,
+            "--gate",
+            "plan",
+            "--tier",
+            "medium",
+            "--key",
+            "k",
+        ]);
+        args.extend_from_slice(extra);
+        if !before {
+            args.extend(["--skill-dir", sds]);
+        }
+        let mut all = base_env(t);
+        all.extend(extra_env.iter().cloned());
+        run(binary(), &args, &t.path, &all)
+    }
+    fn append_row(evid: &Path, v: &Value) {
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(evid.join("gates.log"))
+            .unwrap();
+        writeln!(f, "{}", serde_json::to_string(v).unwrap()).unwrap();
+    }
+    fn last_row(evid: &Path) -> Value {
+        let text = fs::read_to_string(evid.join("gates.log")).unwrap();
+        serde_json::from_str(text.lines().last().unwrap()).unwrap()
+    }
+    fn gate_cli(t: &Temp, args: &[&str], cwd: &Path, extra: &[(String, String)]) -> Out {
+        let sd = skill_dir();
+        let mut envs = base_env(t);
+        envs.extend(extra.iter().cloned());
+        let mut full = vec!["gate", "--skill-dir", sd.to_str().unwrap()];
+        full.extend_from_slice(args);
+        run(binary(), &full, cwd, &envs)
+    }
+    fn gate_call(t: &Temp, cwd: &Path, line: &str, trailing_empty: bool) -> Out {
+        let mut args: Vec<&str> = line.split_whitespace().collect();
+        if trailing_empty {
+            args.push("");
+        }
+        gate_cli(t, &args, cwd, &[])
+    }
+    macro_rules! pk {
+        ($t:expr,$cwd:expr,$packet:expr,$gate:expr,$key:expr,$source:expr,$base:expr,$tier:expr,$head:expr,$evid:expr,$dsha:expr) => {{
+            let line = format!(
+                "packet-check {} {} {} {} {} {} {} 0 {} {}",
+                $packet.display(),
+                $gate,
+                $key,
+                $source.display(),
+                $base,
+                $tier,
+                $head,
+                $evid.display(),
+                $dsha
+            );
+            gate_call($t, $cwd, &line, false).0
+        }};
+    }
+    macro_rules! ef {
+        ($t:expr,$cwd:expr,$evid:expr,$packet:expr,$gate:expr,$tier:expr,$key:expr,$source:expr,$high:expr) => {{
+            let line = format!(
+                "effort-check {} {} {} {} {} {} 0 {}",
+                $evid.display(),
+                $packet.display(),
+                $gate,
+                $tier,
+                $key,
+                $source.display(),
+                $high
+            );
+            gate_call($t, $cwd, &line, $high.is_empty())
+        }};
+    }
+    fn mk_delta(t: &Temp, name: &str, delta: &str, mb: &str, tamper: bool) -> PathBuf {
+        let evid = evdir(t, name);
+        fs::write(evid.join("facts.md"), "facts\n").unwrap();
+        let doc = json!({"structured_output":{"gate":"review","head_sha":delta,"verdict":"fail","summary":"prior","findings":[{"severity":"important","location":"src/a.txt:1","failure_scenario":"boom","evidence":"proof"}]}});
+        let fname = format!("review-{delta}.json");
+        fs::write(
+            evid.join(&fname),
+            format!("{}\n", serde_json::to_string(&doc).unwrap()),
+        )
+        .unwrap();
+        let fsha = sha_file(&evid.join(&fname));
+        append_row(
+            &evid,
+            &json!({"gate":"plan","status":"ok","verdict":"pass","key":"plan-k","head_sha":"","base_sha":"","file_sha256":""}),
+        );
+        append_row(
+            &evid,
+            &json!({"gate":"review","tier":"medium","status":"ok","verdict":"fail","provenance_mode":"t3-verified","key":delta,"head_sha":delta,"base_sha":mb,"file":fname,"file_sha256":fsha}),
+        );
+        if tamper {
+            fs::write(evid.join(&fname), "{}\n").unwrap();
+        }
+        evid
+    }
+
+    fn git_os(r: &Path, a: &[&str], x: &std::ffi::OsStr) {
+        let o = Command::new("git")
+            .args(["-C", r.to_str().unwrap()])
+            .args(a)
+            .arg(x)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+    fn crlf_src(t: &Temp) -> PathBuf {
+        let p = j(t, "csrc");
+        fs::write(&p, "x\n").unwrap();
+        p
+    }
+
+    #[test]
+    fn review_injection_crlf() {
+        let t = Temp::new("inj");
+        let repo = init_repo(&t, "repo");
+        commit(&repo, &[("src/a.txt", "feature\n")], "feat");
+        let (head, mb, evid) = (
+            git(&repo, &["rev-parse", "HEAD"]),
+            mb_of(&repo),
+            evdir(&t, "ev"),
+        );
+        let (full, want, src) = (
+            fullsha(&repo, &mb, "HEAD"),
+            git_out(&repo, &["diff", "--no-color", &mb, &head]),
+            j(&t, "want"),
+        );
+        fs::write(&src, &want).unwrap();
+        let pwn = j(&t, "pwn");
+        let bad = format!("--output={}", pwn.display());
+        let body = String::from_utf8_lossy(&want);
+        for (n, e) in [
+            ("a", format!("diff_sha256: {full}\n")),
+            ("b", format!("diff_sha256: {full}\ndiff_context: 8\n")),
+        ] {
+            let p = j(&t, n);
+            fs::write(&p, format!("Gate: review\nTier: medium\nEffort: medium\nkey: {head}\nhead: {bad}\nbase_ref: origin/main\nbase: {bad}\n{e}{body}")).unwrap();
+            let args = [
+                "packet-check",
+                p.to_str().unwrap(),
+                "review",
+                &head,
+                src.to_str().unwrap(),
+                "",
+                "medium",
+                "",
+                "0",
+                evid.to_str().unwrap(),
+                "",
+            ];
+            assert_ne!(gate_cli(&t, &args, &repo, &[]).0, 0);
+            assert!(!pwn.exists(), "{n}");
+        }
+        let c = init_repo(&t, "c");
+        commit(&c, &[("x", "a\r\n\r\n")], "b");
+        git(&c, &["push", "-q", "origin", "main"]);
+        commit(&c, &[("x", "b\r\n\r\n")], "c");
+        let (ce, cp) = (evdir(&t, "ce"), crlf_src(&t));
+        okb!(&t, &c, &ce, &["review", "medium", "--base", "origin/main"]);
+        let (h, b) = (git(&c, &["rev-parse", "HEAD"]), mb_of(&c));
+        let (f, p) = (fullsha(&c, &b, "HEAD"), ce.join("packet-review.md"));
+        assert_eq!(
+            pk!(&t, &c, &p, "review", &h, &cp, &b, "medium", &h, &ce, &f),
+            0
+        );
+        assert_eq!(ef!(&t, &c, &ce, &p, "review", "medium", &h, &cp, "").0, 0);
+    }
+
+    #[test]
+    fn review_facts_subdir_nonutf8() {
+        let t = Temp::new("facts");
+        let evid = evdir(&t, "pev");
+        fs::write(
+            evid.join("facts.md"),
+            "facts\n## Omitted non-security files\n",
+        )
+        .unwrap();
+        okb!(&t, &t.path, &evid, &["plan", "medium"]);
+        let (pp, key, src) = (
+            evid.join("packet-plan.md"),
+            sha_file(&evid.join("facts.md")),
+            evid.join("facts.md"),
+        );
+        assert_eq!(
+            pk!(
+                &t, &t.path, &pp, "plan", &key, &src, "x", "medium", "", &evid, ""
+            ),
+            0
+        );
+        assert_eq!(
+            ef!(&t, &t.path, &evid, &pp, "plan", "medium", &key, &src, "").0,
+            0
+        );
+        let repo = init_repo(&t, "repo");
+        commit(
+            &repo,
+            &[("src/a.ts", "a\n"), ("docs/guide.md", "doc\n")],
+            "files",
+        );
+        let (sub, sev, ssrc) = (repo.join("sub dir"), evdir(&t, "sev"), crlf_src(&t));
+        fs::create_dir_all(&sub).unwrap();
+        ck(
+            &build(
+                &t,
+                &sub,
+                &sev,
+                &["security", "high", "--base", "origin/main"],
+            ),
+            0,
+        );
+        let (sp, sh, smb) = (
+            sev.join("packet-security.md"),
+            git(&repo, &["rev-parse", "HEAD"]),
+            mb_of(&repo),
+        );
+        let st = fs::read_to_string(&sp).unwrap();
+        assert!(
+            st.contains("- docs/guide.md blob=") && st.contains("diff --git a/src/a.ts"),
+            "{st}"
+        );
+        let sf = fullsha(&repo, &smb, &sh);
+        assert_eq!(
+            pk!(
+                &t, &sub, &sp, "security", &sh, &ssrc, &smb, "high", &sh, &sev, &sf
+            ),
+            0
+        );
+        assert_eq!(
+            ef!(&t, &sub, &sev, &sp, "security", "high", &sh, &ssrc, "").0,
+            0
+        );
+        let raw = init_repo(&t, "raw");
+        let bad = std::ffi::OsStr::from_bytes(b"bad-\xff.md");
+        let oid = git(&raw, &["hash-object", "-w", "src/base.txt"]);
+        let mut cache = std::ffi::OsString::from(format!("100644,{oid},"));
+        cache.push(bad);
+        git_os(&raw, &["update-index", "--add", "--cacheinfo"], &cache);
+        let (tree, base) = (
+            git(&raw, &["write-tree"]),
+            git(&raw, &["rev-parse", "HEAD"]),
+        );
+        let newer = git(&raw, &["commit-tree", &tree, "-p", &base, "-m", "x"]);
+        git(&raw, &["update-ref", "refs/heads/main", &newer]);
+        git_os(&raw, &["update-index", "--skip-worktree", "--"], bad);
+        let rev = evdir(&t, "rev");
+        let o = build(
+            &t,
+            &raw,
+            &rev,
+            &["security", "high", "--base", "origin/main"],
+        );
+        ck(&o, 2);
+        assert!(
+            !rev.join("packet-security.md").exists() && o.2.contains("non-UTF-8"),
+            "{o:?}"
+        );
+    }
+
+    fn rewrite_second_row(evid: &Path, edit: &dyn Fn(&mut Value)) {
+        let path = evid.join("gates.log");
+        let mut lines: Vec<String> = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let mut row: Value = serde_json::from_str(&lines[1]).unwrap();
+        edit(&mut row);
+        lines[1] = serde_json::to_string(&row).unwrap();
+        fs::write(&path, lines.join("\n") + "\n").unwrap();
+    }
+
+    #[test]
+    fn review_delta_anchor_from_child() {
+        let t = Temp::new("anchors");
+        let repo = init_repo(&t, "repo");
+        let a = commit(&repo, &[("src/a.txt", "alpha\n")], "a");
+        commit(&repo, &[("src/b.txt", "beta\n")], "b");
+        let mb = mb_of(&repo);
+        let dargs = |ev: &Path, extra: &[&str]| {
+            let mut args = vec!["review", "medium", "--delta-from", a.as_str()];
+            args.extend_from_slice(extra);
+            args.extend(["--base", "origin/main"]);
+            build(&t, &repo, ev, &args)
+        };
+        for name in ["tier", "prov", "ui"] {
+            let ev = mk_delta(&t, name, &a, &mb, false);
+            rewrite_second_row(&ev, &|row| match name {
+                "tier" => row["tier"] = json!("low"),
+                "prov" => row["provenance_mode"] = json!(""),
+                _ => row["ui"] = json!(false),
+            });
+            ck(&dargs(&ev, if name == "ui" { &["--ui"] } else { &[] }), 2);
+        }
+        let (node, evid) = (node_script(&t), evdir(&t, "fc"));
+        fs::write(evid.join("facts.md"), "facts\n").unwrap();
+        okb!(&t, &repo, &evid, &["plan", "medium"]);
+        let key = sha_file(&evid.join("facts.md"));
+        let (_, pm, po, pdk, pe) = routing("plan", "medium", false);
+        let cap = caps(&[(&pm, &pdk, "neon-a")]);
+        let valid = json!({"gate":"plan","tier":"medium","acceptance_criteria":["a"],"design":"d","files":["f"],"tests":["t"],"risks":[],"rollback":"r"});
+        let w = recp(&evid, &json!({"structured_output": valid, "extra": 1}));
+        ck(
+            &fc!(
+                &t, &repo, &evid, "plan", "medium", "cw", &w, &node, "neon-a", &pm, &po, &pe, &cap
+            ),
+            2,
+        );
+        assert!(
+            last_row(&evid)["reason"]
+                .as_str()
+                .unwrap()
+                .contains("invalid output")
+                && !evid.join(format!("plan-{key}.json")).exists()
+        );
+        let (target, sym) = (j(&t, "target"), evid.join(format!("plan-{key}.json")));
+        fs::write(&target, "keep\n").unwrap();
+        std::os::unix::fs::symlink(&target, &sym).unwrap();
+        let rec = plan_rec(&evid, &["f"]);
+        assert_ne!(
+            fc!(
+                &t, &repo, &evid, "plan", "medium", "cs", &rec, &node, "neon-a", &pm, &po, &pe,
+                &cap
+            )
+            .0,
+            0
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep\n");
+        fs::remove_file(&sym).unwrap();
+        let o = gate_cli(
+            &t,
+            &[
+                "--evid",
+                evid.to_str().unwrap(),
+                "--gate",
+                "plan",
+                "--tier",
+                "medium",
+                "--key",
+                "../evil",
+                "--from-child",
+                "--child-thread",
+                "c",
+                "--parent-thread",
+                "p1",
+            ],
+            &t.path,
+            &[],
+        );
+        ck(&o, 2);
+        assert_eq!(last_row(&evid)["reason"], "invalid raw output key");
+    }
+
+    #[test]
+    fn review_flags_tier_dispatch() {
+        let t = Temp::new("flags");
+        let evid = evdir(&t, "ev");
+        fs::write(evid.join("facts.md"), "body\nTier: low\nTier: high\n").unwrap();
+        okb!(&t, &t.path, &evid, &["plan", "medium"]);
+        let (key, src, pp) = (
+            sha_file(&evid.join("facts.md")),
+            evid.join("facts.md"),
+            evid.join("packet-plan.md"),
+        );
+        fs::write(
+            &pp,
+            format!("Tier: low\n{}", fs::read_to_string(&pp).unwrap()),
+        )
+        .unwrap();
+        assert_ne!(
+            pk!(
+                &t, &t.path, &pp, "plan", &key, &src, "x", "medium", "", &evid, ""
+            ),
+            0
+        );
+        assert_ne!(
+            ef!(&t, &t.path, &evid, &pp, "plan", "medium", &key, &src, "").0,
+            0
+        );
+        fs::write(
+        &pp,
+        format!(
+            "Gate: plan\nTier: medium\nEffort: medium\nkey: {key}\nbody\nTier: low\nTier: high\n"
+        ),
+    )
+    .unwrap();
+        ck(
+            &gate_cli(
+                &t,
+                &[
+                    "effort-check",
+                    evid.to_str().unwrap(),
+                    pp.to_str().unwrap(),
+                    "plan",
+                    "medium",
+                    &key,
+                    "",
+                    "0",
+                    "",
+                ],
+                &t.path,
+                &[],
+            ),
+            0,
+        );
+        let repo = init_repo(&t, "repo");
+        commit(&repo, &[("src/a.txt", "a\n")], "a");
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        let (dev, (route, model, _opt, dk, eff)) =
+            (evdir(&t, "dev"), routing("review", "medium", false));
+        let _ = route;
+        let cpath = j(&t, "caps.json");
+        fs::write(&cpath, caps(&[(&model, &dk, "p-a"), (&model, &dk, "p-b")])).unwrap();
+        fs::write(
+            dev.join("packet-review.md"),
+            "Gate: review\nTier: medium\n\ndiff\nkey: bodykey\n",
+        )
+        .unwrap();
+        append_row(
+            &dev,
+            &json!({"gate":"review","key":head,"status":"invalid","reason":"usage_limit","model":model,"account":"p-a"}),
+        );
+        let o = gate_cli(
+            &t,
+            &[
+                "dispatch-args",
+                "--evid",
+                dev.to_str().unwrap(),
+                "--gate",
+                "review",
+                "--tier",
+                "medium",
+                "--caps-file",
+                cpath.to_str().unwrap(),
+            ],
+            &repo,
+            &[],
+        );
+        ck(&o, 0);
+        assert_eq!(jout(&o)["target"]["providerInstanceId"], "p-b");
+        assert_eq!(jout(&o)["effort"], eff);
+        let (cf, cf_s) = (j(&t, "cf.json"), "");
+        let _ = cf_s;
+        fs::write(&cf, caps(&[(&model, &dk, "p-a")])).unwrap();
+        let cfs = cf.to_str().unwrap();
+        for e in [
+            vec!["--caps-file="],
+            vec!["--caps-file", cfs, "--ui=1"],
+            vec!["--caps-file", cfs, "--slot="],
+        ] {
+            ck(&helper_disp(&t, dev.to_str().unwrap(), true, &e, &[]), 2);
+        }
+        for a in [
+            vec!["review", "medium", "--base", "origin/main", "--ui=1"],
+            vec!["review", "medium", "--base", "origin/main", "--delta=1"],
+            vec!["review", "medium", "--base="],
+            vec!["review", "medium", "--delta-from=", "--base", "origin/main"],
+            vec!["review", "medium", "--base", "origin/main", "--diff="],
+        ] {
+            ck(&build(&t, &repo, &dev, &a), 2);
+        }
+    }
+}

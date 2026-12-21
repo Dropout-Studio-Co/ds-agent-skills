@@ -95,7 +95,7 @@ printf 'feat\n' > "$R/g.txt"; git -C "$R" add g.txt; git -C "$R" commit -qm feat
 H=$(git -C "$R" rev-parse HEAD); B=$(git -C "$R" merge-base origin/main "$H")
 new_ev() { E=$T/$1; rm -rf "$E"; mkdir -p "$E"; }
 # pkt GATE KEY [BASE]: packet with the gate, tier, key, HEAD, optional merge-base and the exact source body.
-pkt() { { printf 'Gate: %s\nTier: low\nTier: medium\nTier: high\n' "$1"; [ -z "${4:-}" ] || printf 'Effort: %s\n' "$4"; printf 'key: %s\nhead: %s\n' "$2" "$H"; [ -z "${3:-}" ] || printf 'base: %s\n' "$3"
+pkt() { { printf 'Gate: %s\nTier: medium\n' "$1"; [ -z "${4:-}" ] || printf 'Effort: %s\n' "$4"; printf 'key: %s\nhead: %s\n' "$2" "$H"; [ -z "${3:-}" ] || printf 'base: %s\n' "$3"; printf '# Tier: low Tier: medium Tier: high\n'
   if [ "$1" = plan ]; then cat "$E/facts.md"; elif [ "$1" = epoch ]; then cat "$E/epoch.md"; else git -C "$R" diff --no-color "$3" HEAD; fi; } > "$E/packet-$1.md"; }
 rec_review() { printf '{"gate":"%s","head_sha":"%s","verdict":"%s","summary":"ok","findings":%s}\n' "$1" "$2" "$3" "${4:-[]}" > "$E/rec.json"; }
 rec_plan() { printf '{"gate":"plan","tier":"%s","acceptance_criteria":["a"],"design":"d","files":["f"],"tests":["t"],"risks":[],"rollback":"r"}\n' "$1" > "$E/rec.json"; }
@@ -222,7 +222,7 @@ fresh; new_ev cap6; pkt review "$H" "$B"; rec_review review "$H" pass; revenv "$
 g "$E" review medium --record "$E/rec.json"; chk "6-round epoch cap exit3 blocked" bash -c "[ $GRC = 3 ] && tail -1 '$E/gates.log' | grep -q '\"status\": \"blocked\"' && tail -1 '$E/gates.log' | grep -q 'round cap after re-plan' && [ ! -s '$T/t3.calls' ]"
 fresh; new_ev cap6p; pkt review "$H" "$B"; rec_review review "$H" pass; revenv "$(rt effort review medium)"; export FAKE_RECORD=$E/rec.json; seed review:medium:ok:pass: review:medium:ok:pass: review:medium:ok:pass: review:medium:ok:pass: review:medium:ok:pass: review:medium:ok:pass: plan:medium:ok:pass:
 g "$E" review medium --record "$E/rec.json"; chk "6 ok rounds plus a later plan still exit3 blocked" bash -c "[ $GRC = 3 ] && tail -1 '$E/gates.log' | grep -q 'round cap after re-plan' && [ ! -s '$T/t3.calls' ]"
-epk() { printf 'request %s\n' "$1" > "$E/epoch.md"; K=$(shasum -a 256 "$E/epoch.md" | awk '{print $1}'); { printf 'Gate: epoch\nkey: %s\nhead: %s\nTier: low\nTier: medium\nTier: high\n' "$K" "$H"; cat "$E/epoch.md"; } > "$E/packet-epoch.md"; }
+epk() { printf 'request %s\n' "$1" > "$E/epoch.md"; K=$(shasum -a 256 "$E/epoch.md" | awk '{print $1}'); { printf 'Gate: epoch\nkey: %s\nhead: %s\nTier: high\n# Tier: low Tier: medium Tier: high\n' "$K" "$H"; cat "$E/epoch.md"; } > "$E/packet-epoch.md"; }
 blk() { seed review:"$1":ok:pass: review:"$1":ok:pass: review:"$1":ok:pass: plan:"$1":ok:pass: review:"$1":ok:pass: review:"$1":ok:pass: review:"$1":ok:pass: "review:$1:blocked::round cap after re-plan"; }
 fresh; new_ev e0; epk a; rec_review epoch "$K" pass; revenv "$EH"; export FAKE_RECORD=$E/rec.json; g "$E" epoch high --record "$E/rec.json"; chk "epoch without round-cap block exit2" bash -c "[ $GRC = 2 ] && tail -1 '$E/gates.log' | grep -q '\"status\": \"invalid\"' && [ ! -s '$T/t3.calls' ]"
 fresh; new_ev e1; blk high; epk a; rec_review epoch "$K" pass; revenv "$EH"; export FAKE_RECORD=$E/rec.json; g "$E" epoch high --record "$E/rec.json"; chk "epoch high pass exit0 file effort=$EH" bash -c "[ $GRC = 0 ] && test -s '$E/epoch-$K.json' && tail -1 '$E/gates.log' | grep -q '\"gate\": \"epoch\"' && tail -1 '$E/gates.log' | grep -q '\"effort\": \"$EH\"' && tail -1 '$E/gates.log' | grep -q '\"verdict\": \"pass\"'"
@@ -283,7 +283,7 @@ fresh; new_ev pd; printf 'facts body\n' > "$E/facts.md"; K=$(shasum -a 256 "$E/f
 g "$E" plan medium --record "$E/rec.json" --diff "$E/facts.md"; chk "plan --diff exit2" bash -c "[ $GRC = 2 ] && [ ! -s '$T/t3.calls' ] && grep -q 'no --diff or --base' '$T/out'"
 fresh; g "$E" plan medium --record "$E/rec.json" --base origin/main; chk "plan --base exit2" bash -c "[ $GRC = 2 ] && [ ! -s '$T/t3.calls' ]"; cp "$E/rec.json" "$E/review-out.json"; g "$E" plan medium --record "$E/review-out.json"; chk "--record naming a gate output exit2" bash -c "[ $GRC = 2 ] && grep -q 'must not be a gate output file' '$T/out'"
 fresh; new_ev nt; pkt review "$H" "$B"; rec_review review "$H" pass; revenv "$(rt effort review medium)"; export FAKE_RECORD=$E/rec.json
-grep -v '^Tier: ' "$E/packet-review.md" > "$T/p.md"; cp "$T/p.md" "$E/packet-review.md"; g "$E" review medium --record "$E/rec.json"; chk "packet without Tier line exit2" bash -c "[ $GRC = 2 ] && grep -q 'Tier:' '$T/out' && [ ! -s '$T/t3.calls' ]"
+grep -v 'Tier: ' "$E/packet-review.md" > "$T/p.md"; cp "$T/p.md" "$E/packet-review.md"; g "$E" review medium --record "$E/rec.json"; chk "packet without Tier line exit2" bash -c "[ $GRC = 2 ] && grep -q 'Tier:' '$T/out' && [ ! -s '$T/t3.calls' ]"
 fresh; new_ev nh; printf 'facts body\n' > "$E/facts.md"; K=$(shasum -a 256 "$E/facts.md" | awk '{print $1}'); pkt plan "$K"; grep -v "^head: " "$E/packet-plan.md" > "$E/p2"; mv "$E/p2" "$E/packet-plan.md"; rec_plan medium; planenv "$(rt effort plan medium)"; export FAKE_RECORD=$E/rec.json
 g "$E" plan medium --record "$E/rec.json"; chk "plan packet without HEAD exit2" bash -c "[ $GRC = 2 ] && [ ! -s '$T/t3.calls' ]"
 # --- HEAD regressions: agent-config paths, real binary, model output, T3 node ---

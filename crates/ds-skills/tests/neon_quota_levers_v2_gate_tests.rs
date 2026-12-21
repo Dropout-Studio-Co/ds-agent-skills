@@ -520,7 +520,9 @@ fn gate_from_child_rejects_flag_mix_and_symlink_raw() {
     let rec = plan_rec(&evid, &["f"]);
     let (_, pm, po, pdk, pe) = routing("plan", "medium", false);
     let cap = caps(&[(&pm, &pdk, "neon-a")]);
-    let ex = fc_env(&node, &rec, "neon-a", &pm, &po, &pe, &cap);
+    let calls = t.j("calls");
+    let mut ex = fc_env(&node, &rec, "neon-a", &pm, &po, &pe, &cap);
+    ex.push(e("ACP_CALLS", calls.to_str().unwrap()));
     let o = gate_run(
         &t,
         &repo,
@@ -556,6 +558,7 @@ fn gate_from_child_rejects_flag_mix_and_symlink_raw() {
         &ex,
     );
     ck(&o, 2);
+    assert!(!calls.exists() || fs::read_to_string(&calls).unwrap().is_empty());
     let target = t.j("target.json");
     fs::write(&target, "keep\n").unwrap();
     std::os::unix::fs::symlink(&target, evid.join(format!("raw-plan-{key}.json"))).unwrap();
@@ -663,7 +666,7 @@ fn dispatch_args_position_caps_live_parent_and_slots() {
     let o = disp(true, &["--caps-file", cf_s], &[]);
     ck(&o, 0);
     let v = jout(&o);
-    let mut exp = json!({"target":{"providerInstanceId":"p-a","model":model,"options":{}},"route":route,"driver_kind":dk,"effort":effort,"effort_triggers":[],"fallback":0});
+    let mut exp = json!({"target":{"providerInstanceId":"p-a","model":model,"options":{}},"route":route,"driver_kind":dk,"effort":effort,"effort_triggers":[],"fallback":false});
     exp["target"]["options"][&opt] = json!(effort);
     assert_eq!(v, exp);
     let o2 = disp(false, &["--caps-file", cf_s], &[]);
@@ -797,7 +800,7 @@ fn dispatch_args_last_resort_exhaustion_and_reactive_round() {
     let v = jout(&o);
     assert_eq!(v["route"], route);
     assert_eq!(v["target"]["providerInstanceId"], "p-b");
-    assert_eq!(v["fallback"], 0);
+    assert_eq!(v["fallback"], false);
     append_row(
         &evid,
         &json!({"gate":"plan","key":"k","status":"invalid","reason":"usage_limit","model":model,"account":"p-b"}),
@@ -810,7 +813,7 @@ fn dispatch_args_last_resort_exhaustion_and_reactive_round() {
     assert_eq!(v["target"]["providerInstanceId"], "op-a");
     assert_eq!(v["target"]["options"][&fopt], feff);
     assert_eq!(v["driver_kind"], fdk);
-    assert_eq!(v["fallback"], 1);
+    assert_eq!(v["fallback"], true);
     assert_eq!(v["effort"], effort);
     append_row(
         &evid,
@@ -1037,7 +1040,7 @@ fn mk_delta(t: &Temp, name: &str, delta: &str, mb: &str, tamper: bool) -> PathBu
     );
     append_row(
         &evid,
-        &json!({"gate":"review","tier":"medium","status":"ok","verdict":"fail","key":delta,"head_sha":delta,"base_sha":mb,"file":fname,"file_sha256":fsha}),
+        &json!({"gate":"review","tier":"medium","status":"ok","verdict":"fail","provenance_mode":"t3-verified","key":delta,"head_sha":delta,"base_sha":mb,"file":fname,"file_sha256":fsha}),
     );
     if tamper {
         fs::write(evid.join(&fname), "{}\n").unwrap();

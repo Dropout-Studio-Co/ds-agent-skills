@@ -128,9 +128,10 @@ struct GateArgs {
 fn gate_value_flag(name: &str, mode: &str) -> bool {
     match name {
         "--evid" | "--high-effort" | "--key" => true,
-        "--gate" | "--tier" | "--record" | "--child-thread" | "--parent-thread"
-        | "--expected-head" | "--facts-sha" | "--base-ref" | "--base-sha" | "--diff-sha"
-        | "--repo" | "--skill" | "--reason" | "--source" | "--effort" => mode == "run",
+        "--gate" | "--tier" => matches!(mode, "run" | "dispatch-args"),
+        "--record" | "--child-thread" | "--parent-thread" | "--expected-head" | "--facts-sha"
+        | "--base-ref" | "--base-sha" | "--diff-sha" | "--repo" | "--skill" | "--reason"
+        | "--source" | "--effort" => mode == "run",
         "--parent-instance" | "--slot" | "--caps-file" => mode == "dispatch-args",
         "--base" | "--diff" | "--delta-from" => mode == "build-packet",
         _ => false,
