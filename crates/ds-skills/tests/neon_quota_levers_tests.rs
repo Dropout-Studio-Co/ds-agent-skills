@@ -455,10 +455,10 @@ impl<'a> Env<'a> {
 }
 
 #[test]
-fn contract_is_seven_and_reference_documents_it() {
+fn contract_is_eight_and_reference_documents_it() {
     let (code, stdout, _) = run_command(binary(), &["--contract"], &repo_root(), &[]);
     assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "7");
+    assert_eq!(stdout.trim(), "8");
     let reference = fs::read_to_string(skill_dir().join("reference.md")).unwrap();
     for needle in [
         "over 15 files, 400 changed lines, or 1 package",
@@ -473,8 +473,8 @@ fn contract_is_seven_and_reference_documents_it() {
         );
     }
     let script = fs::read_to_string(skill_dir().join("scripts/ds-skills.sh")).unwrap();
-    assert!(script.contains("-lt 7"));
-    assert!(script.contains("older than contract 7"));
+    assert!(script.contains("-lt 8"));
+    assert!(script.contains("older than contract 8"));
     let temp = Temp::new("contract");
     let old = temp.join("old");
     fs::write(&old, "#!/bin/sh\necho 6\n").unwrap();
@@ -494,7 +494,7 @@ fn contract_is_seven_and_reference_documents_it() {
         &[("DS_SKILLS_BIN", old.to_str().unwrap())],
     );
     assert_eq!(code, 127);
-    assert!(stderr.contains("older than contract 7"), "{stderr}");
+    assert!(stderr.contains("older than contract 8"), "{stderr}");
 }
 
 #[test]

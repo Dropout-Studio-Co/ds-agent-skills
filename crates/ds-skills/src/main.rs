@@ -32,7 +32,7 @@ enum Commands {
     /// routing.json reader, validator and syncer (port of routing_lib.py).
     Routing(RoutingArgs),
     /// gate.sh evidence helper (port of gate_lib.py).
-    Gate(LibArgs),
+    Gate(GateArgs),
     /// implement.sh helper (port of implement_lib.py).
     Implement(LibArgs),
     /// premerge-and-merge.sh helper (port of premerge_lib.py).
@@ -108,6 +108,110 @@ struct LibArgs {
     /// Command and its positional arguments, forwarded to the port.
     #[arg(value_name = "CMD", allow_hyphen_values = true, num_args = 0..)]
     args: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct GateArgs {
+    /// Skill directory that holds routing.json and the gate schemas.
+    #[arg(long, value_name = "DIR")]
+    skill_dir: Option<PathBuf>,
+    /// Command and its positional arguments, forwarded to the port.
+    #[arg(
+        value_name = "CMD",
+        allow_hyphen_values = true,
+        num_args = 0..,
+        trailing_var_arg = true
+    )]
+    args: Vec<String>,
+}
+
+fn gate_value_flag(name: &str, mode: &str) -> bool {
+    match name {
+        "--evid" | "--high-effort" | "--key" => true,
+        "--gate" | "--tier" => matches!(mode, "run" | "dispatch-args"),
+        "--record" | "--child-thread" | "--parent-thread" | "--expected-head" | "--facts-sha"
+        | "--base-ref" | "--base-sha" | "--diff-sha" | "--repo" | "--skill" | "--reason"
+        | "--source" | "--effort" => mode == "run",
+        "--parent-instance" | "--slot" | "--caps-file" => mode == "dispatch-args",
+        "--base" | "--diff" | "--delta-from" => mode == "build-packet",
+        _ => false,
+    }
+}
+
+fn resolve_gate_skill_dir(raw: &[String]) -> Result<(PathBuf, Vec<String>), String> {
+    let mut skill_dir: Option<String> = None;
+    let mut args: Vec<String> = Vec::new();
+    let mut mode = "run";
+    let mut index = 0usize;
+    while index < raw.len() {
+        let token = raw[index].as_str();
+        if token == "--skill-dir" {
+            if skill_dir.is_some() {
+                return Err("duplicate --skill-dir".to_string());
+            }
+            let Some(value) = raw.get(index + 1) else {
+                return Err("--skill-dir needs a value".to_string());
+            };
+            if value.is_empty() {
+                return Err("--skill-dir must not be empty".to_string());
+            }
+            skill_dir = Some(value.clone());
+            index += 2;
+            continue;
+        }
+        if let Some(value) = token.strip_prefix("--skill-dir=") {
+            if skill_dir.is_some() {
+                return Err("duplicate --skill-dir".to_string());
+            }
+            if value.is_empty() {
+                return Err("--skill-dir must not be empty".to_string());
+            }
+            skill_dir = Some(value.to_string());
+            index += 1;
+            continue;
+        }
+        if matches!(token, "dispatch-args" | "build-packet") && args.is_empty() {
+            mode = token;
+        }
+        if token == "--ui" && mode == "run" {
+            args.push(token.to_string());
+            if let Some(value) = raw.get(index + 1) {
+                args.push(value.clone());
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        let name = token.split_once('=').map_or(token, |(name, _)| name);
+        if !token.contains('=') && gate_value_flag(name, mode) {
+            args.push(token.to_string());
+            if let Some(value) = raw.get(index + 1) {
+                args.push(value.clone());
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        args.push(token.to_string());
+        index += 1;
+    }
+    let Some(dir) = skill_dir else {
+        return Err("missing --skill-dir".to_string());
+    };
+    Ok((PathBuf::from(dir), args))
+}
+
+fn gate_argv() -> Vec<String> {
+    let raw: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .collect();
+    match raw.iter().position(|argument| argument == "gate") {
+        Some(position) => raw[position + 1..].to_vec(),
+        None => raw,
+    }
 }
 
 #[derive(Debug, Args)]
@@ -214,9 +318,13 @@ fn main() -> ExitCode {
         Some(Commands::Routing(args)) => {
             ExitCode::from(ds_skills::routing::cli(&args.skill_dir, &args.args))
         }
-        Some(Commands::Gate(args)) => {
-            ExitCode::from(ds_skills::gate::cli(&args.skill_dir, &args.args))
-        }
+        Some(Commands::Gate(_args)) => match resolve_gate_skill_dir(&gate_argv()) {
+            Ok((skill_dir, args)) => ExitCode::from(ds_skills::gate::cli(&skill_dir, &args)),
+            Err(problem) => {
+                eprintln!("ds-skills gate: {problem}");
+                ExitCode::from(2)
+            }
+        },
         Some(Commands::Implement(args)) => {
             ExitCode::from(ds_skills::implement::cli(&args.skill_dir, &args.args))
         }

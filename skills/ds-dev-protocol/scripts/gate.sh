@@ -5,9 +5,12 @@ usage() { cat <<'EOF'
 usage: EVID=<dir> gate.sh <plan|review|security|epoch> <low|medium|high>
          --record <json-file> --child-thread <id> --parent-thread <id>
          [--high-effort <tags>] [--ui] [--diff FILE] [--base REF]
+       EVID=<dir> gate.sh <plan|review|security|epoch> <low|medium|high> --from-child --child-thread <id> --parent-thread <id> [--high-effort <tags>] [--ui] [--diff FILE] [--base REF]
        EVID=<dir> gate.sh <plan|review|security|epoch> <low|medium|high> --preflight [--high-effort <tags>] [--ui] [--diff FILE] [--base REF]
   --preflight: local preconditions only (clean tree, base ref, merge-base, non-empty diff,
                agent-config guard, binary-as-text guard, packet binding); no --record, no T3 call, no gates.log row
+  --from-child: read the verified child output from t3_thread_read, atomically write EVID/raw-<gate>-<key>.json,
+                and validate it with the same provenance and schema rules as --record (no --record, no --preflight)
   plan: key = sha256(EVID/facts.md); base effort medium on every tier, high on --high-effort
   review: key = HEAD or sha256(--diff FILE); base effort medium on every tier, high on --high-effort
   security: key = HEAD or sha256(--diff FILE); high tier only; base effort medium, high on --high-effort
@@ -27,7 +30,7 @@ SKILL=${SKILL:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
 gate=$1; tier=$2; shift 2
 key=""
 refuse() { [ "$preflight" = 0 ] || die "$*"; ( ds_skills gate --skill-dir "$SKILL" --log-invalid --evid "$EVID" --gate "$gate" --tier "$tier" --key "${key:-}" --ui "${ui:-0}" --high-effort "${high_effort:-}" --effort "${effort:-}" --child-thread "${child:-}" --parent-thread "${parent:-}" --reason "$*" ) >/dev/null 2>&1 || true; die "$*"; }
-record=""; child=""; parent=""; ui=0; diff=""; base=""; preflight=0; effort=""; high_effort=""
+record=""; child=""; parent=""; ui=0; diff=""; base=""; preflight=0; from_child=0; effort=""; high_effort=""
 while [ $# -gt 0 ]; do case $1 in
   --record|--child-thread|--parent-thread|--diff|--base)
     [ $# -ge 2 ] && [ -n "$2" ] || die "$1 needs a value"
@@ -39,17 +42,22 @@ while [ $# -gt 0 ]; do case $1 in
     shift ;;
   --ui) ui=1 ;;
   --preflight) preflight=1 ;;
+  --from-child) from_child=1 ;;
   *) die "unknown argument: $1" ;;
 esac; shift; done
 case $gate in plan|review|security|epoch) ;; *) die "bad gate: $gate" ;; esac
 case $tier in low|medium|high) ;; *) die "bad tier: $tier" ;; esac
 if [ "$ui" = 1 ] && { [ "$gate" = security ] || [ "$gate" = epoch ]; }; then die "--ui is valid on plan and review only"; fi
+if [ "$from_child" = 1 ] && [ "$preflight" = 1 ]; then die "--from-child is not valid with --preflight"; fi
+if [ "$from_child" = 1 ] && [ -n "$record" ]; then die "--from-child is not valid with --record"; fi
 if [ "$preflight" = 1 ]; then
   [ -z "$record" ] || die "--preflight is not valid with --record"
 else
-  [ -n "$record" ] || die "--record is required"
-  [ -f "$record" ] || die "missing record file: $record"
-  if printf '%s' "$(basename "$record")" | grep -Eq '^(plan|review|security|epoch)-.*\.json$'; then die "--record must not be a gate output file: $(basename "$record")"; fi
+  if [ "$from_child" = 0 ]; then
+    [ -n "$record" ] || die "--record is required"
+    [ -f "$record" ] || die "missing record file: $record"
+    if printf '%s' "$(basename "$record")" | grep -Eq '^(plan|review|security|epoch)-.*\.json$'; then die "--record must not be a gate output file: $(basename "$record")"; fi
+  fi
   [ -n "$child" ] || die "--child-thread is required"
   [ -n "$parent" ] || die "--parent-thread is required"
 fi
@@ -101,7 +109,7 @@ packet=$EVID/packet-$gate.md
 [ -s "$packet" ] || refuse "missing $packet"
 pkt_reason="packet must bind the key, 'Gate: $gate', 'Tier: $tier', the merge-base, the HEAD and the exact gate source"
 [ "$ui" = 1 ] && pkt_reason="$pkt_reason plus 'Scope: ui'"
-ds_skills gate --skill-dir "$SKILL" packet-check "$packet" "$gate" "$key" "$want" "$mb" "$tier" "$head" "$ui" || refuse "$pkt_reason"
+ds_skills gate --skill-dir "$SKILL" packet-check "$packet" "$gate" "$key" "$want" "$mb" "$tier" "$head" "$ui" "$EVID" "$dsha" || refuse "$pkt_reason"
 if ! eff_reason=$(ds_skills gate --skill-dir "$SKILL" effort-check "$EVID" "$packet" "$gate" "$tier" "$key" "$want" "$ui" "$high_effort" 2>&1); then
   refuse "${eff_reason:-packet Effort header check failed}"
 fi
@@ -109,10 +117,17 @@ fi
 fsha=""
 if [ -f "$EVID/facts.md" ]; then fsha=$(sha "$EVID/facts.md"); fi
 rc=0
-gout=$(ds_skills gate --skill-dir "$SKILL" --evid "$EVID" --gate "$gate" --tier "$tier" \
-  --record "$record" --child-thread "$child" --parent-thread "$parent" --ui "$ui" --high-effort "$high_effort" \
-  --key "$key" --expected-head "$head" --facts-sha "$fsha" --base-ref "$base_ref" --base-sha "$mb" --source "$want" \
-  --diff-sha "$dsha" --repo "$reponame" --skill "$SKILL" --effort "$effort") || rc=$?
+if [ "$from_child" = 1 ]; then
+  gout=$(ds_skills gate --skill-dir "$SKILL" --evid "$EVID" --gate "$gate" --tier "$tier" \
+    --from-child --child-thread "$child" --parent-thread "$parent" --ui "$ui" --high-effort "$high_effort" \
+    --key "$key" --expected-head "$head" --facts-sha "$fsha" --base-ref "$base_ref" --base-sha "$mb" --source "$want" \
+    --diff-sha "$dsha" --repo "$reponame" --skill "$SKILL" --effort "$effort") || rc=$?
+else
+  gout=$(ds_skills gate --skill-dir "$SKILL" --evid "$EVID" --gate "$gate" --tier "$tier" \
+    --record "$record" --child-thread "$child" --parent-thread "$parent" --ui "$ui" --high-effort "$high_effort" \
+    --key "$key" --expected-head "$head" --facts-sha "$fsha" --base-ref "$base_ref" --base-sha "$mb" --source "$want" \
+    --diff-sha "$dsha" --repo "$reponame" --skill "$SKILL" --effort "$effort") || rc=$?
+fi
 [ -z "$gout" ] || printf '%s\n' "$gout"
 # A helper that exits 0 must also report the verified row it wrote; an empty or
 # unrelated answer is a refusal, never a pass.
