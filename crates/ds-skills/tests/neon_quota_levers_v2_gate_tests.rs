@@ -1885,9 +1885,10 @@ fn indented_multibyte_and_bom_section_guards() {
         (v, k, src, pp)
     };
     let (pv, k, src, pp) = plan("multi", "  item\nend —\n".to_string());
+    let pad = " ".repeat(80);
     let _ = plan(
         "inner",
-        format!("  note\n  ## Prior findings (plan at {zeros})\n"),
+        format!("{pad}note\n  ## Prior findings (plan at {zeros})\n"),
     );
     let pg = fs::read_to_string(&pp).unwrap();
     for (name, suffix, msg) in [
