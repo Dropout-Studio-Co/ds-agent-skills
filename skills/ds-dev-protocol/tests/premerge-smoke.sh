@@ -83,7 +83,7 @@ base_ev() { E=$T/$1; rm -rf "$E"; mkdir -p "$E"; local fs fname
   fname=$(gf "$E" review "$3" pass '[]' "$2"); rowb "$E" review "$3" "$2" ok pass "$fname"
   if [ "$2" = high ]; then fname=$(gf "$E" security "$3" pass '[]' high); rowb "$E" security "$3" high ok pass "$fname"; fi; }
 pm_reset() { : > "$T/body.txt"; echo "$H" > "$T/gh.head"; : > "$T/calls.log"; }
-pmrun() { ( cd "$2" && EVID="$1" bash "$PM" "${@:3}" >"$T/pm.out" 2>&1 ); PRC=$?; }
+pmrun() { local e=$1 d=$2; shift 2; ( cd "$d" && EVID="$e" bash "$PM" "$@" >"$T/pm.out" 2>&1 ); PRC=$?; }
 merged() { ! grep -qE 'pr (edit|merge)' "$T/calls.log"; }
 # --- happy paths: Low, Medium, High, --diff, --no-ci
 for tier in low medium high; do base_ev "happy-$tier" "$tier" "$H"; pm_reset; pmrun "$E" "$R" 1
