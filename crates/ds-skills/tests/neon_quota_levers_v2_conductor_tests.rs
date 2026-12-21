@@ -286,6 +286,22 @@ fn sanity_checks_hard_warnings_and_validation() {
 }
 
 #[test]
+fn sanity_does_not_follow_intermediate_symlink() {
+    let t = Temp::new("sanity-sym");
+    let repo = init_repo(&t, "repo");
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    commit(&repo, &[("d/target", "mktemp -d\n")], "add");
+    let outside = t.j("outside");
+    wr(&outside.join("target"), "#!/bin/sh\necho ok\n");
+    fs::remove_dir_all(repo.join("d")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, repo.join("d")).unwrap();
+    let o = impl_cli(&t, &["sanity", repo.to_str().unwrap(), &base], &repo);
+    ck(&o, 0);
+    assert!(!o.1.contains("d/target"), "{}", both(&o));
+}
+
+#[test]
 fn sanity_final_records_warnings_and_fails_on_hard() {
     let t = Temp::new("final");
     let repo = t.j("repo");
@@ -586,6 +602,20 @@ fn audit_notes_sections_bounds_and_fail_closed() {
     );
     #[cfg(unix)]
     std::os::unix::fs::symlink(&target_json, evid3.join("plan-link.json")).unwrap();
+    let evid4 = t.j("evid4");
+    fs::create_dir_all(&evid4).unwrap();
+    let big = json!({"structured_output":{"acceptance_criteria":["big criterion"],"design":"z".repeat(22000)}});
+    wr(
+        &evid4.join("plan-big.json"),
+        serde_json::to_string(&big).unwrap(),
+    );
+    let out4 = t.j("audit4.md");
+    let o = audit(&evid4, &out4, &[]);
+    ck(&o, 0);
+    assert!(
+        fs::read_to_string(&out4).unwrap().contains("big criterion"),
+        "large plan criteria missing"
+    );
     let out3 = t.j("audit3.md");
     let o = audit(&evid3, &out3, &[]);
     ck(&o, 0);
@@ -1108,10 +1138,11 @@ fn cleanup_safety_checks_and_idempotent_removal() {
     let o = cl(&repo, &["--worktree", wts, "--branch", "feature"], &[]);
     ck(&o, 1);
     fs::remove_file(wt.join(".env")).unwrap();
-    wr(&wt.join(".ENV"), "SECRET=1\n");
+    wr(&wt.join("node_modules/.ENV"), "SECRET=1\n");
     let o = cl(&repo, &["--worktree", wts, "--branch", "feature"], &[]);
     ck(&o, 1);
-    fs::remove_file(wt.join(".ENV")).unwrap();
+    assert!(o.2.contains("node_modules/.ENV"), "{}", both(&o));
+    fs::remove_file(wt.join("node_modules/.ENV")).unwrap();
     wr(&wt.join("node_modules/pkg/x.js"), "ok\n");
     let o = cl(&repo, &["--worktree", wts, "--branch", "feature"], &[]);
     ck(&o, 0);

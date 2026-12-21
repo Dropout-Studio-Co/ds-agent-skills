@@ -300,11 +300,13 @@ fn score_argv(parsed: &[String]) -> Vec<String> {
     parsed.to_vec()
 }
 
-/// Recover the raw arguments that followed `depup`.
+/// Recover the raw arguments that followed `depup`, `verify`, `gate-prep` or
+/// `cleanup`.
 ///
 /// clap consumes separators such as a bare `--` and can normalise values, but
-/// the argparse emulation must see the exact argv Python would, including a
-/// stray `--`, so the tail is read from the process arguments.
+/// the argparse emulation and raw argument parsers must see the exact argv
+/// Python would, including a stray `--`, so the tail is read from the process
+/// arguments.
 fn sub_argv(name: &str, fallback: &[String]) -> Vec<String> {
     let raw: Vec<String> = std::env::args_os()
         .skip(1)

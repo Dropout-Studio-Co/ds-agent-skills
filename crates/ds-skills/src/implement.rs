@@ -2519,12 +2519,16 @@ fn final_command(setup: &Setup, argv: &[String]) -> u8 {
     if why.is_empty() && !not_checked.is_array() {
         why = "not_checked in .impl/result.json is not a list".to_string();
     }
-    let sanity = match run_sanity(&worktree, base) {
-        Ok(report) => report,
-        Err(problem) => {
-            eprintln!("implement_lib.py: final: sanity check failed: {problem}");
-            return 1;
+    let sanity = if why.is_empty() {
+        match run_sanity(&worktree, base) {
+            Ok(report) => report,
+            Err(problem) => {
+                eprintln!("implement_lib.py: final: sanity check failed: {problem}");
+                return 1;
+            }
         }
+    } else {
+        SanityReport::default()
     };
     if why.is_empty() && !sanity.hard.is_empty() {
         why = format!("sanity check failed: {}", sanity.hard.join("; "));
@@ -2830,6 +2834,9 @@ pub fn run_sanity(worktree: &Path, base: &str) -> Result<SanityReport, String> {
             continue;
         }
         if code == "??" {
+            if !regular_non_symlink_under(worktree, path) {
+                continue;
+            }
             let bytes = match fs::read(&full) {
                 Ok(bytes) => bytes,
                 Err(_) => continue,
@@ -2923,9 +2930,8 @@ pub fn run_sanity(worktree: &Path, base: &str) -> Result<SanityReport, String> {
         .iter()
         .any(|ext| lower.ends_with(ext));
         let is_py = lower.ends_with(".py");
-        let full_path = worktree.join(path);
-        let full_text = if regular_non_symlink(&full_path) {
-            fs::read(&full_path)
+        let full_text = if regular_non_symlink_under(worktree, path) {
+            fs::read(worktree.join(path))
                 .ok()
                 .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         } else {
@@ -3084,6 +3090,37 @@ fn regular_non_symlink(path: &Path) -> bool {
     })
 }
 
+fn regular_non_symlink_under(root: &Path, rel: &str) -> bool {
+    const MAX_FILE: u64 = 2 * 1024 * 1024;
+    let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+    for component in Path::new(rel).components() {
+        match component {
+            std::path::Component::Normal(name) => parts.push(name),
+            _ => return false,
+        }
+    }
+    let Some((file_name, dirs)) = parts.split_last() else {
+        return false;
+    };
+    let mut current = root.to_path_buf();
+    for dir in dirs {
+        current.push(dir);
+        let meta = match fs::symlink_metadata(&current) {
+            Ok(meta) => meta,
+            Err(_) => return false,
+        };
+        let kind = meta.file_type();
+        if kind.is_symlink() || !kind.is_dir() {
+            return false;
+        }
+    }
+    current.push(file_name);
+    fs::symlink_metadata(&current).is_ok_and(|meta| {
+        let kind = meta.file_type();
+        kind.is_file() && !kind.is_symlink() && meta.len() <= MAX_FILE
+    })
+}
+
 fn flag_value(
     argv: &[String],
     index: &mut usize,
@@ -3145,17 +3182,20 @@ fn criteria_from_document(value: &Value) -> Option<String> {
     }
 }
 
-fn read_regular_capped(path: &Path, max: usize) -> Option<String> {
-    if !regular_non_symlink(path) {
+fn read_regular_bounded(path: &Path, max: u64) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    let kind = meta.file_type();
+    if !kind.is_file() || kind.is_symlink() || meta.len() > max {
         return None;
     }
     let bytes = fs::read(path).ok()?;
-    Some(clip_at(&String::from_utf8_lossy(&bytes), max))
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn active_plan_criteria(evid: &Path) -> Option<String> {
+    const MAX_READ: u64 = 2 * 1024 * 1024;
     const CAP: usize = 16 * 1024;
-    if let Some(log) = read_regular_capped(&evid.join("gates.log"), CAP) {
+    if let Some(log) = read_regular_bounded(&evid.join("gates.log"), MAX_READ) {
         for line in log.lines().rev() {
             let Some(row) = pytext::loads(line) else {
                 continue;
@@ -3165,20 +3205,20 @@ fn active_plan_criteria(evid: &Path) -> Option<String> {
             {
                 let name = file_name_of(&row);
                 if !name.is_empty()
-                    && let Some(text) = read_regular_capped(&evid.join(name), CAP)
+                    && let Some(text) = read_regular_bounded(&evid.join(name), MAX_READ)
                     && let Some(doc) = pytext::loads(&text)
                     && let Some(criteria) = criteria_from_document(&doc)
                 {
-                    return Some(criteria);
+                    return Some(clip_at(&criteria, CAP));
                 }
             }
         }
     }
-    if let Some(text) = read_regular_capped(&evid.join("brief-low.json"), CAP)
+    if let Some(text) = read_regular_bounded(&evid.join("brief-low.json"), MAX_READ)
         && let Some(doc) = pytext::loads(&text)
         && let Some(criteria) = criteria_from_document(&doc)
     {
-        return Some(criteria);
+        return Some(clip_at(&criteria, CAP));
     }
     let mut names: Vec<String> = fs::read_dir(evid)
         .ok()?
@@ -3188,11 +3228,11 @@ fn active_plan_criteria(evid: &Path) -> Option<String> {
         .collect();
     names.sort();
     for name in names.iter().rev() {
-        if let Some(text) = read_regular_capped(&evid.join(name), CAP)
+        if let Some(text) = read_regular_bounded(&evid.join(name), MAX_READ)
             && let Some(doc) = pytext::loads(&text)
             && let Some(criteria) = criteria_from_document(&doc)
         {
-            return Some(criteria);
+            return Some(clip_at(&criteria, CAP));
         }
     }
     None

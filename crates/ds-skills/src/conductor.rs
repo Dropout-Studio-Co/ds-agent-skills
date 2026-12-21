@@ -788,7 +788,7 @@ fn cleanup_run(argv: &[String]) -> Result<u8, Fail> {
                 return bad(1, "non-UTF-8 ignored path");
             };
             let ok = !sensitive_ignored(path) && allowed_cache_ignored(path);
-            guard!(ok, 1, "ignored file");
+            guard!(ok, 1, format!("ignored file {path}"));
         }
         let sha = need(
             git_text(wt_git, &["rev-parse", "HEAD"]).filter(|value| !value.is_empty()),
