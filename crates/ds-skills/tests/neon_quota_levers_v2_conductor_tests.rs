@@ -666,6 +666,13 @@ fn implement_sh_audit_pre_gate_and_fail_closed() {
     );
     #[cfg(unix)]
     fs::set_permissions(&oc, fs::Permissions::from_mode(0o755)).unwrap();
+    let tmo = ocbin.join("timeout");
+    wr(
+        &tmo,
+        "#!/bin/sh\nwhile [ \"${1:-}\" = -k ]; do [ $# -ge 2 ] || exit 125; shift 2; done\n[ $# -ge 2 ] || exit 125\nshift\nexec \"$@\"\n",
+    );
+    #[cfg(unix)]
+    fs::set_permissions(&tmo, fs::Permissions::from_mode(0o755)).unwrap();
     let path = format!("{}:{}", ocbin.to_str().unwrap(), env::var("PATH").unwrap());
     let im = skill().join("scripts/implement.sh");
     let ims = im.to_str().unwrap();
@@ -680,6 +687,7 @@ fn implement_sh_audit_pre_gate_and_fail_closed() {
     };
     let o = imrun(&["--audit", "medium", "--bootstrap", "none"], &wt);
     ck(&o, 2);
+    assert!(o.2.contains("cannot build audit notes"), "{}", both(&o));
     assert!(
         !evid.join("impl.log").exists()
             || !fs::read_to_string(evid.join("impl.log"))
@@ -705,6 +713,7 @@ fn implement_sh_audit_pre_gate_and_fail_closed() {
         &wt,
     );
     ck(&o, 2);
+    assert!(o.2.contains("cannot build audit notes"), "{}", both(&o));
     assert!(
         !calls.exists() || fs::read_to_string(&calls).unwrap().trim().is_empty(),
         "model call on non-origin base"
