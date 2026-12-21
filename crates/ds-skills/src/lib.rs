@@ -9,7 +9,10 @@
 
 /// Version of the CLI contract announced by `ds-skills --contract`.
 ///
-/// Bumped to 7 when `implement plan` gained a third positional `TIER` argument
+/// Bumped to 8 when `gate` gained `--from-child`, `dispatch-args`,
+/// `build-packet` (`-U8`/`-U3`, `--delta`, security omission) and legacy/new
+/// packet verification. Bumped to 7 when `implement plan` gained a third
+/// positional `TIER` argument
 /// and `gate`/`premerge` enforce the Round 3+ reactive rule, the Low-tier
 /// `brief-low.json` starting plan and the Conductor-verified `polish-nits`
 /// carry: a contract-6 binary silently ignores the extra argument and accepts
@@ -24,7 +27,7 @@
 /// `gate effort-check` eight. The shell runners refuse anything older, because
 /// a contract-3 binary still expects the extra TRIGGER argument and would fail
 /// with a usage or positional-shift error instead of a clean contract refusal.
-pub const CONTRACT: u32 = 7;
+pub const CONTRACT: u32 = 8;
 
 pub mod depup;
 pub mod evals;
