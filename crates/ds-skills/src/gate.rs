@@ -1223,11 +1223,16 @@ fn packet_check(argv: &[String]) -> u8 {
         Err(_) => return 1,
     };
     let text = &located.text;
-    let mut ok = text.contains(key.as_str())
-        && text.contains(&format!("Gate: {gate}"))
-        && text.contains(&format!("Tier: {tier}"));
-    if ui == "1" {
-        ok = ok && text.contains("Scope: ui");
+    let mut ok = text.contains(key.as_str());
+    if packet_is_new_format(text) {
+        ok = ok && strict_header_binding(text, gate, tier, ui == "1");
+    } else {
+        ok = ok
+            && text.contains(&format!("Gate: {gate}"))
+            && text.contains(&format!("Tier: {tier}"));
+        if ui == "1" {
+            ok = ok && text.contains("Scope: ui");
+        }
     }
     if (gate == "review" || gate == "security") && !base.is_empty() {
         ok = ok && text.contains(base.as_str());
@@ -1585,10 +1590,15 @@ fn check_packet_effort_at(
             return Err(SOURCE_NOT_LOCATED.to_string());
         };
         let header_area = &packet_text[..index];
-        let unbound = !header_area.contains(&format!("Gate: {}", binding.gate))
-            || !header_area.contains(&format!("Tier: {}", binding.tier))
-            || (!binding.key.is_empty() && !header_area.contains(binding.key))
-            || (binding.ui && !header_area.contains("Scope: ui"));
+        let unbound = if packet_is_new_format(packet_text) {
+            !strict_header_binding(packet_text, binding.gate, binding.tier, binding.ui)
+                || (!binding.key.is_empty() && !header_area.contains(binding.key))
+        } else {
+            !header_area.contains(&format!("Gate: {}", binding.gate))
+                || !header_area.contains(&format!("Tier: {}", binding.tier))
+                || (!binding.key.is_empty() && !header_area.contains(binding.key))
+                || (binding.ui && !header_area.contains("Scope: ui"))
+        };
         if unbound {
             return Err(SOURCE_NOT_LOCATED.to_string());
         }
@@ -1768,6 +1778,7 @@ fn binary_check(argv: &[String]) -> u8 {
         .args(["--no-pager", "diff", "--no-renames", "--numstat", "-z"])
         .arg(base)
         .arg("HEAD")
+        .arg("--")
         .output();
     let Ok(output) = output else { return 1 };
     if !output.status.success() {
@@ -1897,29 +1908,64 @@ fn leading_header_entries(text: &str) -> Vec<(&'static str, String)> {
     entries
 }
 
-fn reject_duplicate_metadata(header_area: &str) -> Result<(), String> {
+fn packet_is_new_format(text: &str) -> bool {
+    leading_header_entries(text)
+        .iter()
+        .any(|(prefix, _)| matches!(*prefix, "diff_context:" | "delta_from:"))
+}
+
+fn strict_header_binding(text: &str, gate: &str, tier: &str, ui: bool) -> bool {
+    let entries = leading_header_entries(text);
+    let values = |name: &str| -> Vec<&str> {
+        entries
+            .iter()
+            .filter(|(prefix, _)| *prefix == name)
+            .map(|(_, value)| value.as_str())
+            .collect()
+    };
+    let gate_values = values("Gate:");
+    let tier_values = values("Tier:");
+    if gate_values.len() != 1 || gate_values[0] != gate {
+        return false;
+    }
+    if tier_values.len() != 1 || tier_values[0] != tier {
+        return false;
+    }
+    if ui {
+        let scope = values("Scope:");
+        if scope.len() != 1 || scope[0] != "ui" {
+            return false;
+        }
+    }
+    true
+}
+
+/// The legacy all-tier packet layout written by older UI smoke fixtures:
+/// exactly one `Tier:` header for each of `low`, `medium`, and `high`.
+fn legacy_tier_list(header_area: &str) -> bool {
+    let tiers: Vec<String> = header_area
+        .split('\n')
+        .filter_map(|line| match header_prefix_key(line) {
+            Some(("Tier:", rest)) => Some(pytext::py_strip(rest).to_string()),
+            _ => None,
+        })
+        .collect();
+    tiers.len() == 3 && tiers == ["low", "medium", "high"]
+}
+
+fn reject_duplicate_metadata(header_area: &str, allow_duplicate_tier: bool) -> Result<(), String> {
     let mut seen: Vec<(&'static str, usize)> = Vec::new();
-    let mut tiers: Vec<String> = Vec::new();
     for line in header_area.split('\n') {
-        let Some((prefix, rest)) = header_prefix_key(line) else {
+        let Some((prefix, _)) = header_prefix_key(line) else {
             continue;
         };
-        if prefix == "Effort:" {
+        if prefix == "Effort:" || (allow_duplicate_tier && prefix == "Tier:") {
             continue;
-        }
-        if prefix == "Tier:" {
-            tiers.push(pytext::py_strip(rest).to_string());
         }
         match seen.iter_mut().find(|(name, _)| *name == prefix) {
             Some((_, count)) => *count += 1,
             None => seen.push((prefix, 1)),
         }
-    }
-    if tiers.len() == 3
-        && tiers == ["low", "medium", "high"]
-        && let Some((_, count)) = seen.iter_mut().find(|(name, _)| *name == "Tier:")
-    {
-        *count = 1;
     }
     for (prefix, count) in seen {
         if count > 1 {
@@ -1982,7 +2028,9 @@ fn verified_delta_reference(
         ));
     }
     let state = load_gate_state(evid, gate);
-    let tier_rank = rank(tier).unwrap_or(0);
+    let Some(tier_rank) = rank(tier) else {
+        return Err(format!("unrecognized tier for delta reference: {tier}"));
+    };
     let matched = state
         .rows
         .get(state.plan_start..)
@@ -2214,8 +2262,15 @@ fn security_packet_parts(from: &str, ctx: &str) -> Result<SecurityParts, String>
 }
 
 fn review_packet_body(from: &str, ctx: &str) -> Result<String, String> {
-    let bytes = git_output_bytes(&["diff", &format!("-U{ctx}"), "--no-color", from, "HEAD"])
-        .ok_or_else(|| "cannot diff the repository".to_string())?;
+    let bytes = git_output_bytes(&[
+        "diff",
+        &format!("-U{ctx}"),
+        "--no-color",
+        from,
+        "HEAD",
+        "--",
+    ])
+    .ok_or_else(|| "cannot diff the repository".to_string())?;
     let text = String::from_utf8_lossy(&bytes).into_owned();
     if pytext::py_strip(&text).is_empty() {
         return Err("empty diff against the base ref".to_string());
@@ -2306,6 +2361,9 @@ fn verify_and_locate_packet_body(verify: PacketVerify<'_>) -> Result<LocatedPack
     let has_context = header("diff_context:").is_some();
     let has_delta = header("delta_from:").is_some();
     if is_git_gate && (has_context || has_delta) {
+        if !strict_header_binding(&text, gate, tier, ui) {
+            return Err("packet metadata headers do not bind the gate".to_string());
+        }
         let ctx = header("diff_context:")
             .ok_or_else(|| "new-format packet is missing diff_context".to_string())?;
         if !matches!(ctx, "8" | "3") {
@@ -2376,8 +2434,9 @@ fn verify_and_locate_packet_body(verify: PacketVerify<'_>) -> Result<LocatedPack
                         "delta_from is not an ancestor of HEAD after the merge-base".to_string()
                     );
                 }
-                let delta_bytes = git_output_bytes(&["diff", "--no-color", delta.as_str(), "HEAD"])
-                    .ok_or_else(|| "cannot diff from delta_from".to_string())?;
+                let delta_bytes =
+                    git_output_bytes(&["diff", "--no-color", delta.as_str(), "HEAD", "--"])
+                        .ok_or_else(|| "cannot diff from delta_from".to_string())?;
                 if pytext::py_strip(&String::from_utf8_lossy(&delta_bytes)).is_empty() {
                     return Err("empty delta diff".to_string());
                 }
@@ -2406,7 +2465,11 @@ fn verify_and_locate_packet_body(verify: PacketVerify<'_>) -> Result<LocatedPack
         let Some(body_start) = locate_body(&text, body_trim) else {
             return Err(SOURCE_NOT_LOCATED.to_string());
         };
-        reject_duplicate_metadata(&text[..body_start])?;
+        reject_duplicate_metadata(&text[..body_start], false)?;
+        let header_end = header_block_end(&text);
+        if header_end > body_start || !pytext::py_strip(&text[header_end..body_start]).is_empty() {
+            return Err("packet has unexpected content before the source body".to_string());
+        }
         let tail = &text[body_start + body_trim.len()..];
         let mut rest = tail;
         if let Some(section) = &prior_section {
@@ -2420,6 +2483,11 @@ fn verify_and_locate_packet_body(verify: PacketVerify<'_>) -> Result<LocatedPack
             if count != 1 {
                 return Err("packet must hold exactly one prior findings section".to_string());
             }
+        } else if tail
+            .split('\n')
+            .any(|line| pytext::py_rstrip(line).starts_with("## Prior findings ("))
+        {
+            return Err("packet has an unexpected prior findings section".to_string());
         }
         if gate == "security" {
             let header_count = tail
@@ -2479,7 +2547,7 @@ fn verify_and_locate_packet_body(verify: PacketVerify<'_>) -> Result<LocatedPack
     } else {
         &text[..header_block_end(&text)]
     };
-    reject_duplicate_metadata(header_area)?;
+    reject_duplicate_metadata(header_area, legacy_tier_list(header_area))?;
     let omitted_outside_body = match (position, &body) {
         (Some(pos), Some(body)) => {
             let after = pos + body.len();
@@ -3066,11 +3134,17 @@ fn build_packet_cli(skill_dir: &Path, argv: &[String]) -> u8 {
             Some(value) if !value.is_empty() => value,
             _ => fail!("cannot resolve HEAD"),
         };
-        let full_bytes =
-            match git_output_bytes(&["diff", "--no-color", "--full-index", mb.as_str(), "HEAD"]) {
-                Some(bytes) => bytes,
-                None => fail!("cannot diff against {base_ref}"),
-            };
+        let full_bytes = match git_output_bytes(&[
+            "diff",
+            "--no-color",
+            "--full-index",
+            mb.as_str(),
+            "HEAD",
+            "--",
+        ]) {
+            Some(bytes) => bytes,
+            None => fail!("cannot diff against {base_ref}"),
+        };
         if pytext::py_strip(&String::from_utf8_lossy(&full_bytes)).is_empty() {
             fail!("empty diff against {base_ref}");
         }
@@ -3148,7 +3222,7 @@ fn build_packet_cli(skill_dir: &Path, argv: &[String]) -> u8 {
                 fail!("delta_from {delta_sha} is not an ancestor of HEAD after the merge-base");
             }
             let delta_bytes =
-                match git_output_bytes(&["diff", "--no-color", delta_sha.as_str(), "HEAD"]) {
+                match git_output_bytes(&["diff", "--no-color", delta_sha.as_str(), "HEAD", "--"]) {
                     Some(bytes) => bytes,
                     None => fail!("cannot diff from delta_from {delta_sha}"),
                 };
