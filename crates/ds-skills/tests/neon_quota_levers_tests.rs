@@ -251,6 +251,9 @@ struct Repo {
 
 impl Repo {
     fn new(temp: &Temp, name: &str) -> Self {
+        Self::with_base(temp, name, &[("src/base.txt", "base\n")])
+    }
+    fn with_base(temp: &Temp, name: &str, files: &[(&str, &str)]) -> Self {
         let origin = temp.join(&format!("{name}-origin.git"));
         let repo = temp.join(name);
         git(
@@ -263,12 +266,7 @@ impl Repo {
             &repo,
             &["remote", "add", "origin", origin.to_str().unwrap()],
         );
-        commit(
-            &repo,
-            &[("src/base.txt", "base\n")],
-            "2026-10-01T00:00:00Z",
-            "base",
-        );
+        commit(&repo, files, "2026-10-01T00:00:00Z", "base");
         git(&repo, &["push", "-q", "origin", "main"]);
         git(&repo, &["remote", "set-head", "origin", "main"]);
         Self { repo }
@@ -293,6 +291,247 @@ impl Repo {
         let diff_sha = self.diff_sha(&base_sha, key);
         ("origin/main".to_string(), base_sha, diff_sha)
     }
+}
+
+fn worktree_path(temp: &Temp, tag: &str) -> PathBuf {
+    temp.join(&format!(
+        "wt-{tag}-{}",
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+fn branch_commit(
+    temp: &Temp,
+    repo: &Repo,
+    branch: &str,
+    start: &str,
+    files: &[(&str, &str)],
+    date: &str,
+    message: &str,
+) -> String {
+    let wt = worktree_path(temp, branch);
+    git(
+        &repo.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            branch,
+            wt.to_str().unwrap(),
+            start,
+        ],
+    );
+    let sha = commit(&wt, files, date, message);
+    git(&repo.repo, &["worktree", "remove", wt.to_str().unwrap()]);
+    sha
+}
+
+fn branch_merge(
+    temp: &Temp,
+    repo: &Repo,
+    branch: &str,
+    start: &str,
+    other: &str,
+    date: &str,
+    message: &str,
+) -> String {
+    let wt = worktree_path(temp, branch);
+    git(
+        &repo.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            branch,
+            wt.to_str().unwrap(),
+            start,
+        ],
+    );
+    let args = [
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "merge",
+        "--no-ff",
+        "-m",
+        message,
+        other,
+    ];
+    let out = git_raw(&wt, &args, Some(date));
+    assert!(
+        out.status.success(),
+        "git merge: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sha = git(&wt, &["rev-parse", "HEAD"]);
+    git(&repo.repo, &["worktree", "remove", wt.to_str().unwrap()]);
+    sha
+}
+
+fn push_origin_main(repo: &Repo, rev: &str) -> String {
+    git(
+        &repo.repo,
+        &["push", "-q", "origin", &format!("{rev}:main")],
+    );
+    git(&repo.repo, &["fetch", "-q", "origin"]);
+    git(&repo.repo, &["rev-parse", "origin/main"])
+}
+
+fn advance_origin_main(
+    temp: &Temp,
+    repo: &Repo,
+    tag: &str,
+    files: &[(&str, &str)],
+    date: &str,
+    message: &str,
+) -> String {
+    let wt = worktree_path(temp, tag);
+    let start = git(&repo.repo, &["rev-parse", "origin/main"]);
+    git(
+        &repo.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            wt.to_str().unwrap(),
+            &start,
+        ],
+    );
+    let sha = commit(&wt, files, date, message);
+    git(&wt, &["push", "-q", "origin", "HEAD:main"]);
+    git(&repo.repo, &["fetch", "-q", "origin"]);
+    git(&repo.repo, &["worktree", "remove", wt.to_str().unwrap()]);
+    assert_eq!(git(&repo.repo, &["rev-parse", "origin/main"]), sha);
+    sha
+}
+
+fn advance_origin_merge(
+    temp: &Temp,
+    repo: &Repo,
+    tag: &str,
+    main_files: &[(&str, &str)],
+    side_files: &[(&str, &str)],
+    dates: (&str, &str, &str),
+) -> String {
+    let start = git(&repo.repo, &["rev-parse", "origin/main"]);
+    let side = branch_commit(
+        temp,
+        repo,
+        &format!("{tag}-side-branch"),
+        &start,
+        side_files,
+        dates.0,
+        "side",
+    );
+    let main = branch_commit(
+        temp,
+        repo,
+        &format!("{tag}-main-branch"),
+        &start,
+        main_files,
+        dates.1,
+        "main",
+    );
+    let merged = branch_merge(
+        temp,
+        repo,
+        &format!("{tag}-merged-branch"),
+        &main,
+        &side,
+        dates.2,
+        "merge side",
+    );
+    let tip = push_origin_main(repo, &merged);
+    assert_eq!(tip, merged);
+    merged
+}
+
+fn merge_at(repo: &Path, other: &str, strategy: &[&str], date: &str, message: &str) -> String {
+    let mut args = vec![
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "merge",
+        "--no-ff",
+    ];
+    args.extend_from_slice(strategy);
+    args.extend_from_slice(&["-m", message, other]);
+    let out = git_raw(repo, &args, Some(date));
+    assert!(
+        out.status.success(),
+        "git merge: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    git(repo, &["rev-parse", "HEAD"])
+}
+
+fn merge_with_edits(
+    repo: &Path,
+    other: &str,
+    date: &str,
+    message: &str,
+    edits: &[(&str, &str)],
+) -> String {
+    let args = [
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "merge",
+        "--no-commit",
+        "--no-ff",
+        other,
+    ];
+    let out = git_raw(repo, &args, Some(date));
+    let code = out.status.code().unwrap_or(-1);
+    assert!(
+        code == 0 || code == 1,
+        "git merge --no-commit: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for (path, content) in edits {
+        let target = repo.join(path);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&target, content).unwrap();
+    }
+    git(repo, &["add", "-A"]);
+    let out = git_raw(
+        repo,
+        &[
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            message,
+        ],
+        Some(date),
+    );
+    assert!(
+        out.status.success(),
+        "git commit merge: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    git(repo, &["rev-parse", "HEAD"])
 }
 
 fn rinfo(gate: &str, tier: &str) -> (String, String, String, String) {
@@ -1033,4 +1272,817 @@ fn raised_from_low_requires_a_pre_raise_done_row_bound_to_brief() {
     gp(e, &v, M, &f, D5);
     grv(e, &v, M, &head, &json!([]), D10);
     has!(rj!(e, &v, &head, M), "code before plan");
+}
+
+#[test]
+fn polish_nits_carry_accepts_polish_then_merge_on_moving_main() {
+    let temp = Temp::new("polish-then-merge");
+    let repo = Repo::new(&temp, "medium");
+    let g = repo.fc(&[(S, "v1\n")], D3, "g");
+    let _p1 = repo.fc(&[(S, "v2\n")], "2026-11-04T06:00:00Z", "polish");
+    let _b1 = advance_origin_main(
+        &temp,
+        &repo,
+        "m-b1",
+        &[("docs/main.txt", "main\n")],
+        "2026-10-05T00:00:00Z",
+        "main1",
+    );
+    let h = merge_at(&repo.repo, "origin/main", &[], D7, "merge main");
+    let e = Env::new(&temp, &repo);
+    let v = po!(e, "medium-evid", M, &g, &h, &nf("src/a.txt:1"), &[S]);
+    let out = ps!(e, &v, &h, M);
+    has!(out, &format!("CARRY review {g} -> {h} (polish-nits)"));
+    ps!(e, &v, &h, M);
+    let log = fs::read_to_string(v.join(G)).unwrap();
+    assert_eq!(
+        log.lines()
+            .filter(|l| l.contains("\"status\": \"carry\""))
+            .count(),
+        1,
+        "merge-aware carry is idempotent on retry"
+    );
+
+    let repo = Repo::new(&temp, "high");
+    let g = repo.fc(&[(S, "v1\n")], D3, "g");
+    let _p1 = repo.fc(&[(S, "v2\n")], "2026-11-04T06:00:00Z", "polish");
+    let b1 = advance_origin_merge(
+        &temp,
+        &repo,
+        "h-b1",
+        &[("docs/main.txt", "main\n")],
+        &[("docs/side.txt", "side\n")],
+        (
+            "2026-10-05T00:00:00Z",
+            "2026-10-06T00:00:00Z",
+            "2026-10-07T00:00:00Z",
+        ),
+    );
+    let h = merge_at(&repo.repo, "origin/main", &[], D7, "merge main");
+    let b2 = advance_origin_main(
+        &temp,
+        &repo,
+        "h-b2",
+        &[("docs/main2.txt", "main2\n")],
+        "2026-10-08T00:00:00Z",
+        "main2",
+    );
+    assert_eq!(
+        git(&repo.repo, &["merge-base", "origin/main", &h]),
+        b1,
+        "H stays based on B1 after origin/main advances to B2"
+    );
+    assert_eq!(git(&repo.repo, &["rev-parse", "origin/main"]), b2);
+    let e = Env::new(&temp, &repo);
+    let v = po!(e, "high-evid", H, &g, &h, &nf("src/a.txt:1"), &[S]);
+    let out = ps!(e, &v, &h, H);
+    has!(out, &format!("CARRY review {g} -> {h} (polish-nits)"));
+    has!(out, &format!("CARRY security {g} -> {h} (polish-nits)"));
+    ps!(e, &v, &h, H);
+    let log = fs::read_to_string(v.join(G)).unwrap();
+    assert_eq!(
+        log.lines()
+            .filter(|l| l.contains("\"status\": \"carry\""))
+            .count(),
+        2,
+        "one review and one security carry row on retry"
+    );
+}
+
+#[test]
+fn polish_nits_carry_accepts_merge_then_polish_and_repeated_merges() {
+    let temp = Temp::new("merge-then-polish");
+    let repo = Repo::new(&temp, "mtp");
+    let g = repo.fc(&[(S, "v1\n")], D3, "g");
+    let _b1 = advance_origin_main(
+        &temp,
+        &repo,
+        "mtp-b1",
+        &[("docs/main.txt", "main\n")],
+        "2026-10-05T00:00:00Z",
+        "main1",
+    );
+    let _m = merge_at(
+        &repo.repo,
+        "origin/main",
+        &[],
+        "2026-11-05T00:00:00Z",
+        "merge main",
+    );
+    let h = repo.fc(&[(S, "v2\n")], D7, "polish");
+    let e = Env::new(&temp, &repo);
+    let v = po!(e, "mtp-m", M, &g, &h, &nf("src/a.txt:1"), &[S]);
+    has!(
+        ps!(e, &v, &h, M),
+        &format!("CARRY review {g} -> {h} (polish-nits)")
+    );
+    let v = po!(e, "mtp-h", H, &g, &h, &nf("src/a.txt:1"), &[S]);
+    let out = ps!(e, &v, &h, H);
+    has!(out, &format!("CARRY review {g} -> {h} (polish-nits)"));
+    has!(out, &format!("CARRY security {g} -> {h} (polish-nits)"));
+
+    let repo = Repo::new(&temp, "interleaved");
+    let g = repo.fc(&[(S, "v1\n")], D3, "g");
+    let _b1 = advance_origin_main(
+        &temp,
+        &repo,
+        "inter-b1",
+        &[("docs/m1.txt", "m1\n")],
+        "2026-10-05T00:00:00Z",
+        "main1",
+    );
+    let _m1 = merge_at(
+        &repo.repo,
+        "origin/main",
+        &[],
+        "2026-11-04T00:00:00Z",
+        "merge main1",
+    );
+    let _p1 = repo.fc(&[(S, "v2\n")], "2026-11-05T00:00:00Z", "polish1");
+    let _b2 = advance_origin_main(
+        &temp,
+        &repo,
+        "inter-b2",
+        &[("docs/m2.txt", "m2\n")],
+        "2026-10-06T00:00:00Z",
+        "main2",
+    );
+    let _m2 = merge_at(
+        &repo.repo,
+        "origin/main",
+        &[],
+        "2026-11-06T00:00:00Z",
+        "merge main2",
+    );
+    let h = repo.fc(&[(S, "v3\n")], D7, "polish2");
+    let e = Env::new(&temp, &repo);
+    let v = po!(e, "inter-evid", M, &g, &h, &nf("src/a.txt:1"), &[S]);
+    has!(
+        ps!(e, &v, &h, M),
+        &format!("CARRY review {g} -> {h} (polish-nits)")
+    );
+
+    let repo = Repo::new(&temp, "pre-g");
+    let _b0 = advance_origin_main(
+        &temp,
+        &repo,
+        "pre-b0",
+        &[("docs/pre.txt", "pre\n")],
+        "2026-10-05T00:00:00Z",
+        "main0",
+    );
+    let _pre = merge_at(
+        &repo.repo,
+        "origin/main",
+        &[],
+        "2026-11-03T00:00:00Z",
+        "pre merge",
+    );
+    let g = repo.fc(&[(S, "v1\n")], "2026-11-03T06:00:00Z", "g");
+    let _p1 = repo.fc(&[(S, "v2\n")], "2026-11-04T06:00:00Z", "polish");
+    let _b1 = advance_origin_main(
+        &temp,
+        &repo,
+        "pre-b1",
+        &[("docs/post.txt", "post\n")],
+        "2026-10-06T00:00:00Z",
+        "main1",
+    );
+    let h = merge_at(&repo.repo, "origin/main", &[], D7, "post merge");
+    let e = Env::new(&temp, &repo);
+    let v = po!(e, "pre-evid", M, &g, &h, &nf("src/a.txt:1"), &[S]);
+    has!(
+        ps!(e, &v, &h, M),
+        &format!("CARRY review {g} -> {h} (polish-nits)")
+    );
+}
+
+#[test]
+fn polish_nits_carry_refuses_non_base_merges() {
+    let temp = Temp::new("non-base-merges");
+    let repo = Repo::new(&temp, "sibling");
+    let base = git(&repo.repo, &["rev-parse", "origin/main"]);
+    let g = repo.fc(&[(S, "v1\n")], D3, "g");
+    let _p1 = repo.fc(&[(S, "v2\n")], "2026-11-04T06:00:00Z", "polish");
+    let f = branch_commit(
+        &temp,
+        &repo,
+        "sibling-branch",
+        &base,
+        &[("docs/f.txt", "f\n")],
+        "2026-11-04T01:00:00Z",
+        "sibling",
+    );
+    assert_eq!(
+        git(&repo.repo, &["merge-base", &f, &g]),
+        base,
+        "sibling splits from origin/main before G"
+    );
+    let h = merge_at(&repo.repo, &f, &[], D7, "merge sibling");
+    let e = Env::new(&temp, &repo);
+    let v = po!(e, "sib-evid", M, &g, &h, &nf("src/a.txt:1"), &[S]);
+    xr!(e, &v, &h, M, "is not an ancestor of origin/main");
+
+    let repo = Repo::new(&temp, "side");
+    let g = repo.fc(&[(S, "v1\n")], D3, "g");
+    let s1 = branch_commit(
+        &temp,
+        &repo,
+        "side-branch",
+        &g,
+        &[("docs/s.txt", "s\n")],
+        "2026-11-04T01:00:00Z",
+        "side",
+    );
+    let _p1 = repo.fc(&[(S, "v2\n")], "2026-11-04T06:00:00Z", "polish");
+    let h = merge_at(&repo.repo, &s1, &[], D7, "merge side");
+    let e = Env::new(&temp, &repo);
+    let v = po!(e, "side-evid", M, &g, &h, &nf("src/a.txt:1"), &[S]);
+    xr!(e, &v, &h, M, "is not an ancestor of origin/main");
+
+    let repo = Repo::new(&temp, "octopus");
+    let start = git(&repo.repo, &["rev-parse", "HEAD"]);
+    let g = repo.fc(&[(S, "v1\n")], D3, "g");
+    let b1 = branch_commit(
+        &temp,
+        &repo,
+        "oct-b1",
+        &start,
+        &[("docs/b1.txt", "b1\n")],
+        "2026-11-04T01:00:00Z",
+        "b1",
+    );
+    let b2 = branch_commit(
+        &temp,
+        &repo,
+        "oct-b2",
+        &start,
+        &[("docs/b2.txt", "b2\n")],
+        "2026-11-04T02:00:00Z",
+        "b2",
+    );
+    let _p1 = repo.fc(&[(S, "v2\n")], "2026-11-04T06:00:00Z", "polish");
+    let out = git_raw(
+        &repo.repo,
+        &[
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "merge",
+            "--no-ff",
+            "-m",
+            "octopus",
+            &b1,
+            &b2,
+        ],
+        Some(D7),
+    );
+    assert!(
+        out.status.success(),
+        "git octopus merge: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let h = git(&repo.repo, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        git(&repo.repo, &["show", "-s", "--format=%P", &h])
+            .split_whitespace()
+            .count(),
+        3,
+        "octopus merge has three parents"
+    );
+    let e = Env::new(&temp, &repo);
+    let v = po!(e, "oct-evid", M, &g, &h, &nf("src/a.txt:1"), &[S]);
+    xr!(e, &v, &h, M, "octopus");
+
+    let repo = Repo::new(&temp, "flipped");
+    let g = repo.fc(&[(S, "v1\n")], D3, "g");
+    let p1 = repo.fc(&[(S, "v2\n")], "2026-11-04T06:00:00Z", "polish");
+    let b1 = advance_origin_main(
+        &temp,
+        &repo,
+        "flip-b1",
+        &[("docs/main.txt", "main\n")],
+        "2026-10-05T00:00:00Z",
+        "main1",
+    );
+    let h = branch_merge(
+        &temp,
+        &repo,
+        "flipped-branch",
+        &b1,
+        &p1,
+        D7,
+        "flipped merge",
+    );
+    let e = Env::new(&temp, &repo);
+    let v = po!(e, "flip-evid", M, &g, &h, &nf("src/a.txt:1"), &[S]);
+    xr!(e, &v, &h, M, "first parent");
+}
+
+#[test]
+fn polish_nits_carry_refuses_evil_merges_and_ours_merge() {
+    let temp = Temp::new("evil-merges");
+    type Files = Vec<(&'static str, &'static str)>;
+    let cases: Vec<(&str, Files, Files, Files, Files)> = vec![
+        (
+            "unrelated",
+            vec![(S, "v1\n")],
+            vec![("docs/main.txt", "main\n")],
+            vec![(S, "v2\n")],
+            vec![("docs/evil.txt", "evil\n")],
+        ),
+        (
+            "github",
+            vec![(S, "v1\n")],
+            vec![("docs/main.txt", "main\n")],
+            vec![(S, "v2\n")],
+            vec![(".github/workflows/ci.yml", "on: push\n")],
+        ),
+        (
+            "lockfile",
+            vec![(S, "v1\n")],
+            vec![("docs/main.txt", "main\n")],
+            vec![(S, "v2\n")],
+            vec![("bun.lock", "lock\n")],
+        ),
+        (
+            "manifest",
+            vec![(S, "v1\n")],
+            vec![("docs/main.txt", "main\n")],
+            vec![(S, "v2\n")],
+            vec![("package.json", "{\"name\":\"evil\"}\n")],
+        ),
+        (
+            "main-file",
+            vec![(S, "v1\n")],
+            vec![("docs/main.txt", "main\n")],
+            vec![(S, "v2\n")],
+            vec![("docs/main.txt", "evil\n")],
+        ),
+        (
+            "allowed-polish-file",
+            vec![(S, "v1\n")],
+            vec![("docs/main.txt", "main\n")],
+            vec![(S, "v2\n")],
+            vec![(S, "evil\n")],
+        ),
+    ];
+    for (name, g_files, main_files, p1_files, edits) in cases {
+        let repo = Repo::new(&temp, &format!("evil-{name}"));
+        let g = repo.fc(&g_files, D3, "g");
+        let _b1 = advance_origin_main(
+            &temp,
+            &repo,
+            &format!("evil-b1-{name}"),
+            &main_files,
+            "2026-10-05T00:00:00Z",
+            "main1",
+        );
+        let _p1 = repo.fc(&p1_files, "2026-11-04T06:00:00Z", "polish");
+        let h = merge_with_edits(&repo.repo, "origin/main", D7, "evil merge", &edits);
+        let e = Env::new(&temp, &repo);
+        let v = po!(
+            e,
+            &format!("evil-evid-{name}"),
+            M,
+            &g,
+            &h,
+            &nf("src/a.txt:1"),
+            &[S]
+        );
+        let out = xr!(e, &v, &h, M, "does not cleanly apply");
+        nhas!(out, "CARRY");
+    }
+
+    let repo = Repo::new(&temp, "ours");
+    let g = repo.fc(&[(S, "v1\n")], D3, "g");
+    let _b1 = advance_origin_main(
+        &temp,
+        &repo,
+        "ours-b1",
+        &[("docs/main.txt", "main\n")],
+        "2026-10-05T00:00:00Z",
+        "main1",
+    );
+    let _p1 = repo.fc(&[(S, "v2\n")], "2026-11-04T06:00:00Z", "polish");
+    let h = merge_at(&repo.repo, "origin/main", &["-s", "ours"], D7, "ours merge");
+    let e = Env::new(&temp, &repo);
+    let v = po!(e, "ours-evid", M, &g, &h, &nf("src/a.txt:1"), &[S]);
+    xr!(e, &v, &h, M, "does not cleanly apply");
+}
+
+#[test]
+fn polish_nits_carry_refuses_overlaps_and_post_merge_base_edits() {
+    let temp = Temp::new("merge-overlap");
+    let repo = Repo::with_base(
+        &temp,
+        "clean-overlap",
+        &[("src/a.txt", "l1\nl2\nl3\n"), ("src/base.txt", "base\n")],
+    );
+    let g = repo.fc(&[(S, "g1\nl2\nl3\n")], D3, "g");
+    let _p1 = repo.fc(&[(S, "p1\nl2\nl3\n")], "2026-11-04T06:00:00Z", "polish");
+    let _b1 = advance_origin_main(
+        &temp,
+        &repo,
+        "clean-b1",
+        &[(S, "l1\nl2\nb3\n")],
+        "2026-10-05T00:00:00Z",
+        "main",
+    );
+    let h = merge_at(&repo.repo, "origin/main", &[], D7, "clean overlap merge");
+    let merged = fs::read_to_string(repo.repo.join(S)).unwrap();
+    assert_eq!(merged, "p1\nl2\nb3\n", "clean 3-way merge kept both edits");
+    let e = Env::new(&temp, &repo);
+    let v = po!(e, "clean-evid", M, &g, &h, &nf("src/a.txt:1"), &[S]);
+    xr!(e, &v, &h, M, "does not cleanly apply");
+
+    let repo = Repo::with_base(
+        &temp,
+        "conflict-overlap",
+        &[("src/a.txt", "l1\nl2\nl3\n"), ("src/base.txt", "base\n")],
+    );
+    let g = repo.fc(&[(S, "l1\nl2\ng3\n")], D3, "g");
+    let _p1 = repo.fc(&[(S, "l1\np2\ng3\n")], "2026-11-04T06:00:00Z", "polish");
+    let _b1 = advance_origin_main(
+        &temp,
+        &repo,
+        "conflict-b1",
+        &[(S, "l1\nl2\nb3\n")],
+        "2026-10-05T00:00:00Z",
+        "main",
+    );
+    let h = merge_with_edits(
+        &repo.repo,
+        "origin/main",
+        D7,
+        "conflict overlap merge",
+        &[(S, "l1\np2\nresolved\n")],
+    );
+    let e = Env::new(&temp, &repo);
+    let v = po!(e, "conflict-evid", M, &g, &h, &nf("src/a.txt:1"), &[S]);
+    xr!(e, &v, &h, M, "does not cleanly apply");
+
+    let repo = Repo::new(&temp, "post-polish");
+    let g = repo.fc(&[(S, "v1\n")], D3, "g");
+    let _b1 = advance_origin_main(
+        &temp,
+        &repo,
+        "post-b1",
+        &[("docs/m.txt", "main\n")],
+        "2026-10-05T00:00:00Z",
+        "main",
+    );
+    let _m = merge_at(
+        &repo.repo,
+        "origin/main",
+        &[],
+        "2026-11-05T00:00:00Z",
+        "merge main",
+    );
+    let h = repo.fc(&[("docs/m.txt", "polish\n")], D7, "polish");
+    let e = Env::new(&temp, &repo);
+    let v = po!(
+        e,
+        "post-evid",
+        M,
+        &g,
+        &h,
+        &nf("docs/m.txt:1"),
+        &["docs/m.txt"]
+    );
+    xr!(e, &v, &h, M, "was also modified on origin/main");
+}
+
+#[test]
+fn polish_nits_carry_refuses_edge_boundaries() {
+    let temp = Temp::new("carry-boundaries");
+    let repo = Repo::new(&temp, "pure-merge");
+    let g = repo.fc(&[(S, "v1\n")], D3, "g");
+    let _b1 = advance_origin_main(
+        &temp,
+        &repo,
+        "pure-b1",
+        &[("docs/main.txt", "main\n")],
+        "2026-10-05T00:00:00Z",
+        "main1",
+    );
+    let h = merge_at(&repo.repo, "origin/main", &[], D7, "merge main");
+    let e = Env::new(&temp, &repo);
+    let v = po!(e, "pure-evid", M, &g, &h, &nf("src/a.txt:1"), &[S]);
+    let out = rj!(e, &v, &h, M);
+    has!(out, &format!("CARRY review {g} -> {h}"));
+    nhas!(out, "(polish-nits)");
+
+    let repo = Repo::new(&temp, "empty-merge");
+    let out = git_raw(
+        &repo.repo,
+        &[
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "g",
+        ],
+        Some(D3),
+    );
+    assert!(
+        out.status.success(),
+        "git empty commit: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let g = git(&repo.repo, &["rev-parse", "HEAD"]);
+    let _b1 = advance_origin_main(
+        &temp,
+        &repo,
+        "empty-b1",
+        &[("docs/main.txt", "main\n")],
+        "2026-10-05T00:00:00Z",
+        "main1",
+    );
+    let h = merge_at(&repo.repo, "origin/main", &[], D7, "merge main");
+    let e = Env::new(&temp, &repo);
+    let v = po!(e, "empty-evid", M, &g, &h, &nf("src/a.txt:1"), &[S]);
+    xr!(e, &v, &h, M, "polish diff between");
+
+    let repo = Repo::new(&temp, "identical-carry");
+    let g = repo.fc(&[(S, "v1\n")], D3, "g");
+    let _b1 = advance_origin_main(
+        &temp,
+        &repo,
+        "id-b1",
+        &[("docs/main.txt", "main\n")],
+        "2026-10-05T00:00:00Z",
+        "main1",
+    );
+    let h = merge_at(&repo.repo, "origin/main", &[], D7, "merge main");
+    let e = Env::new(&temp, &repo);
+    let v = e.evid("id-evid");
+    let f = e.facts(&v);
+    let sha = psha(&gp(e, &v, M, &f, TP));
+    ir(&v, "main", "done", &sha, TI, &[S]);
+    grv(e, &v, M, &g, &json!([]), TR);
+    let out = ps!(e, &v, &h, M);
+    has!(out, &format!("CARRY review {g} -> {h}"));
+    nhas!(out, "(polish-nits)");
+
+    let repo = Repo::new(&temp, "rebase");
+    let g = repo.fc(&[(S, "v1\n")], D3, "g");
+    let b1 = advance_origin_main(
+        &temp,
+        &repo,
+        "reb-b1",
+        &[("docs/main.txt", "main\n")],
+        "2026-10-05T00:00:00Z",
+        "main1",
+    );
+    let h = branch_commit(
+        &temp,
+        &repo,
+        "rebased-branch",
+        &b1,
+        &[(S, "v2\n")],
+        D7,
+        "rebased",
+    );
+    let e = Env::new(&temp, &repo);
+    let v = po!(e, "reb-evid", M, &g, &h, &nf("src/a.txt:1"), &[S]);
+    xr!(e, &v, &h, M, "is not an ancestor of");
+
+    let repo = Repo::new(&temp, "criss-cross");
+    let start = git(&repo.repo, &["rev-parse", "HEAD"]);
+    let a1 = branch_commit(
+        &temp,
+        &repo,
+        "cc-side-a",
+        &start,
+        &[("docs/a.txt", "a\n")],
+        "2026-10-05T00:00:00Z",
+        "a1",
+    );
+    let b1 = branch_commit(
+        &temp,
+        &repo,
+        "cc-side-b",
+        &start,
+        &[("docs/b.txt", "b\n")],
+        "2026-10-06T00:00:00Z",
+        "b1",
+    );
+    let ma = branch_merge(
+        &temp,
+        &repo,
+        "cc-main-a",
+        &b1,
+        &a1,
+        "2026-10-07T00:00:00Z",
+        "ma",
+    );
+    let mb = branch_merge(
+        &temp,
+        &repo,
+        "cc-main-b",
+        &a1,
+        &b1,
+        "2026-10-08T00:00:00Z",
+        "mb",
+    );
+    assert_eq!(push_origin_main(&repo, &ma), ma);
+    let e = Env::new(&temp, &repo);
+    let v = po!(e, "cc-evid", M, &a1, &mb, &nf("src/a.txt:1"), &[S]);
+    xr!(e, &v, &mb, M, "multiple merge bases");
+
+    let repo = Repo::new(&temp, "already-main");
+    let g = repo.fc(&[(S, "v1\n")], D3, "g");
+    assert_eq!(push_origin_main(&repo, &g), g);
+    let h = advance_origin_main(
+        &temp,
+        &repo,
+        "already-b1",
+        &[("docs/main.txt", "main\n")],
+        "2026-10-05T00:00:00Z",
+        "main1",
+    );
+    let e = Env::new(&temp, &repo);
+    let v = po!(e, "already-evid", M, &g, &h, &nf("src/a.txt:1"), &[S]);
+    xr!(e, &v, &h, M, "is already an ancestor of origin/main");
+}
+
+#[test]
+fn polish_nits_carry_merge_aware_keeps_path_guards() {
+    let temp = Temp::new("carry-guards");
+    let repo = Repo::new(&temp, "guard-lock");
+    let g = repo.fc(&[("bun.lock", "lock-v1\n"), (S, "v1\n")], D3, "g");
+    let _p1 = repo.fc(
+        &[("bun.lock", "lock-v2\n")],
+        "2026-11-04T06:00:00Z",
+        "polish",
+    );
+    let _b1 = advance_origin_main(
+        &temp,
+        &repo,
+        "lock-b1",
+        &[("docs/main.txt", "main\n")],
+        "2026-10-05T00:00:00Z",
+        "main1",
+    );
+    let h = merge_at(&repo.repo, "origin/main", &[], D7, "merge main");
+    let e = Env::new(&temp, &repo);
+    let v = po!(e, "lock-evid", M, &g, &h, &nf("src/a.txt:1"), &["bun.lock"]);
+    xr!(e, &v, &h, M, "bun.lock is a lockfile");
+
+    let repo = Repo::new(&temp, "guard-manifest");
+    let g = repo.fc(
+        &[("package.json", "{\"name\":\"a\"}\n"), (S, "v1\n")],
+        D3,
+        "g",
+    );
+    let _p1 = repo.fc(
+        &[("package.json", "{\"name\":\"b\"}\n")],
+        "2026-11-04T06:00:00Z",
+        "polish",
+    );
+    let _b1 = advance_origin_main(
+        &temp,
+        &repo,
+        "manifest-b1",
+        &[("docs/main.txt", "main\n")],
+        "2026-10-05T00:00:00Z",
+        "main1",
+    );
+    let h = merge_at(&repo.repo, "origin/main", &[], D7, "merge main");
+    let e = Env::new(&temp, &repo);
+    let v = po!(
+        e,
+        "manifest-evid",
+        M,
+        &g,
+        &h,
+        &nf("src/a.txt:1"),
+        &["package.json"]
+    );
+    xr!(e, &v, &h, M, "package.json is a package manifest");
+
+    let repo = Repo::new(&temp, "guard-agents");
+    let g = repo.fc(&[("AGENTS.md", "a\n"), (S, "v1\n")], D3, "g");
+    let _p1 = repo.fc(&[("AGENTS.md", "b\n")], "2026-11-04T06:00:00Z", "polish");
+    let _b1 = advance_origin_main(
+        &temp,
+        &repo,
+        "agents-b1",
+        &[("docs/main.txt", "main\n")],
+        "2026-10-05T00:00:00Z",
+        "main1",
+    );
+    let h = merge_at(&repo.repo, "origin/main", &[], D7, "merge main");
+    let e = Env::new(&temp, &repo);
+    let v = po!(
+        e,
+        "agents-evid",
+        L,
+        &g,
+        &h,
+        &nf("src/a.txt:1"),
+        &["AGENTS.md"]
+    );
+    xr!(
+        e,
+        &v,
+        &h,
+        L,
+        "AGENTS.md is agent config or .github/ on the low tier"
+    );
+
+    let repo = Repo::new(&temp, "guard-github");
+    let ci = ".github/workflows/ci.yml";
+    let g = repo.fc(&[(ci, "on: push\n"), (S, "v1\n")], D3, "g");
+    let _p1 = repo.fc(
+        &[(ci, "on: pull_request\n")],
+        "2026-11-04T06:00:00Z",
+        "polish",
+    );
+    let _b1 = advance_origin_main(
+        &temp,
+        &repo,
+        "gh-b1",
+        &[("docs/main.txt", "main\n")],
+        "2026-10-05T00:00:00Z",
+        "main1",
+    );
+    let h = merge_at(&repo.repo, "origin/main", &[], D7, "merge main");
+    let e = Env::new(&temp, &repo);
+    let v = po!(e, "gh-evid", M, &g, &h, &nf("src/a.txt:1"), &[ci]);
+    xr!(
+        e,
+        &v,
+        &h,
+        M,
+        "is agent config or .github/ on the medium tier"
+    );
+
+    let repo = Repo::new(&temp, "guard-renamelock");
+    let g = repo.fc(&[("bun.lock", "lock-content\n"), (S, "v1\n")], D3, "g");
+    fs::remove_file(repo.repo.join("bun.lock")).unwrap();
+    let _p1 = repo.fc(
+        &[("src/new.txt", "lock-content\n")],
+        "2026-11-04T06:00:00Z",
+        "polish",
+    );
+    let _b1 = advance_origin_main(
+        &temp,
+        &repo,
+        "rl-b1",
+        &[("docs/main.txt", "main\n")],
+        "2026-10-05T00:00:00Z",
+        "main1",
+    );
+    let h = merge_at(&repo.repo, "origin/main", &[], D7, "merge main");
+    let e = Env::new(&temp, &repo);
+    let v = po!(
+        e,
+        "rl-evid",
+        M,
+        &g,
+        &h,
+        &nf("src/new.txt:1"),
+        &["src/new.txt", "bun.lock"]
+    );
+    xr!(e, &v, &h, M, "bun.lock is a lockfile");
+
+    let repo = Repo::new(&temp, "guard-renameout");
+    let g = repo.fc(&[(S, "v1\n")], D3, "g");
+    fs::remove_file(repo.repo.join("src/base.txt")).unwrap();
+    let _p1 = repo.fc(
+        &[("src/out.txt", "base\n")],
+        "2026-11-04T06:00:00Z",
+        "polish",
+    );
+    let _b1 = advance_origin_main(
+        &temp,
+        &repo,
+        "ro-b1",
+        &[("docs/main.txt", "main\n")],
+        "2026-10-05T00:00:00Z",
+        "main1",
+    );
+    let h = merge_at(&repo.repo, "origin/main", &[], D7, "merge main");
+    let e = Env::new(&temp, &repo);
+    let v = po!(
+        e,
+        "ro-evid",
+        M,
+        &g,
+        &h,
+        &nf("src/out.txt:1"),
+        &["src/out.txt", "src/base.txt"]
+    );
+    xr!(e, &v, &h, M, "src/base.txt is outside the gated diff");
 }
