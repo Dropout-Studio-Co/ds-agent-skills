@@ -208,7 +208,23 @@ fn is_lower_hex(value: &str) -> bool {
 }
 
 fn is_valid_base_name(base: &str) -> bool {
-    !base.is_empty() && !base.contains("..") && !base.bytes().any(|byte| byte <= 0x20)
+    if base.is_empty()
+        || base.starts_with('/')
+        || base.ends_with('/')
+        || base.contains("//")
+        || base.contains("..")
+        || base.contains(".lock")
+        || base.contains("@{")
+        || base.bytes().any(|byte| byte <= 0x20 || byte == 0x7f)
+        || base
+            .bytes()
+            .any(|byte| matches!(byte, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\'))
+    {
+        return false;
+    }
+    base.split('/').all(|component| {
+        !component.is_empty() && !component.starts_with('.') && !component.ends_with('.')
+    })
 }
 
 fn is_octal_mode(value: &str) -> bool {
@@ -2593,6 +2609,39 @@ mod tests {
             epoch.is_reactive(3, "review"),
             "after an authorized epoch stays reactive"
         );
+    }
+
+    #[test]
+    fn base_name_validation_rejects_git_revision_metacharacters() {
+        for bad in [
+            "main~1",
+            "main^",
+            "main:ref",
+            "@{",
+            "main?",
+            "main*",
+            "main[1",
+            "main\\x",
+            "/main",
+            "main/",
+            "a//b",
+            "main.lock",
+            "a/.hidden",
+            ".hidden",
+            "main.",
+            "a.b/c.",
+            "",
+            "main\x7f",
+            "main\tbranch",
+            "main branch",
+            "..",
+            "a/b..c",
+        ] {
+            assert!(!is_valid_base_name(bad), "{bad:?} must be rejected");
+        }
+        for good in ["main", "release/v1.0"] {
+            assert!(is_valid_base_name(good), "{good:?} must be accepted");
+        }
     }
 
     #[test]

@@ -1306,7 +1306,7 @@ fn polish_nits_carry_accepts_polish_then_merge_on_moving_main() {
     let repo = Repo::new(&temp, "high");
     let g = repo.fc(&[(S, "v1\n")], D3, "g");
     let _p1 = repo.fc(&[(S, "v2\n")], "2026-11-04T06:00:00Z", "polish");
-    let _b1 = advance_origin_merge(
+    let b1 = advance_origin_merge(
         &temp,
         &repo,
         "h-b1",
@@ -1318,7 +1318,8 @@ fn polish_nits_carry_accepts_polish_then_merge_on_moving_main() {
             "2026-10-07T00:00:00Z",
         ),
     );
-    let _b2 = advance_origin_main(
+    let h = merge_at(&repo.repo, "origin/main", &[], D7, "merge main");
+    let b2 = advance_origin_main(
         &temp,
         &repo,
         "h-b2",
@@ -1326,7 +1327,12 @@ fn polish_nits_carry_accepts_polish_then_merge_on_moving_main() {
         "2026-10-08T00:00:00Z",
         "main2",
     );
-    let h = merge_at(&repo.repo, "origin/main", &[], D7, "merge main");
+    assert_eq!(
+        git(&repo.repo, &["merge-base", "origin/main", &h]),
+        b1,
+        "H stays based on B1 after origin/main advances to B2"
+    );
+    assert_eq!(git(&repo.repo, &["rev-parse", "origin/main"]), b2);
     let e = Env::new(&temp, &repo);
     let v = po!(e, "high-evid", H, &g, &h, &nf("src/a.txt:1"), &[S]);
     let out = ps!(e, &v, &h, H);
@@ -1455,16 +1461,22 @@ fn polish_nits_carry_accepts_merge_then_polish_and_repeated_merges() {
 fn polish_nits_carry_refuses_non_base_merges() {
     let temp = Temp::new("non-base-merges");
     let repo = Repo::new(&temp, "sibling");
+    let base = git(&repo.repo, &["rev-parse", "origin/main"]);
     let g = repo.fc(&[(S, "v1\n")], D3, "g");
     let _p1 = repo.fc(&[(S, "v2\n")], "2026-11-04T06:00:00Z", "polish");
     let f = branch_commit(
         &temp,
         &repo,
         "sibling-branch",
-        &g,
+        &base,
         &[("docs/f.txt", "f\n")],
         "2026-11-04T01:00:00Z",
         "sibling",
+    );
+    assert_eq!(
+        git(&repo.repo, &["merge-base", &f, &g]),
+        base,
+        "sibling splits from origin/main before G"
     );
     let h = merge_at(&repo.repo, &f, &[], D7, "merge sibling");
     let e = Env::new(&temp, &repo);
