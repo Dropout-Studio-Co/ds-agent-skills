@@ -212,6 +212,10 @@ fn payload(
         "docs_coverage".to_string(),
         checks::docs_coverage(&info.root, items, sources),
     );
+    root.insert(
+        "docs_health".to_string(),
+        checks::docs_health(info, items, sources),
+    );
     Value::Object(root)
 }
 
