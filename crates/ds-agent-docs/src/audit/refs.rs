@@ -8,6 +8,7 @@
 //! per candidate. Tracked-file lookups go through a suffix index so a reference
 //! never costs a scan over every tracked path.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
@@ -424,6 +425,93 @@ fn make_pattern() -> &'static Regex {
     PATTERN.get_or_init(|| Regex::new(r"^\s*make\s+([^\s;&|]+)").expect("make pattern"))
 }
 
+fn just_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| Regex::new(r"^\s*just\s+([^\s;&|]+)").expect("just pattern"))
+}
+
+fn heading_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| Regex::new(r"^#{1,6}\s+(.+?)\s*#*\s*$").expect("heading pattern"))
+}
+
+fn explicit_anchor_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(r#"(?i)(?:\bid\s*=\s*["']([^"']+)["']|\bname\s*=\s*["']([^"']+)["']|\{#([A-Za-z0-9._-]+)\})"#)
+            .expect("explicit anchor pattern")
+    })
+}
+
+fn md_link_inline_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| Regex::new(r"\[([^\]]+)\]\([^)]*\)").expect("inline md link pattern"))
+}
+
+fn html_tag_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| Regex::new(r"<[^>]+>").expect("html tag pattern"))
+}
+
+fn line_anchor_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| Regex::new(r"^[Ll]\d+(?:-[Ll]\d+)?$").expect("line anchor pattern"))
+}
+
+/// Convert a Markdown heading into a GitHub-flavored anchor slug.
+pub(crate) fn github_slug(heading: &str) -> String {
+    let without_custom = heading.split("{#").next().unwrap_or(heading).trim();
+    let without_links = md_link_inline_pattern().replace_all(without_custom, "$1");
+    let without_html = html_tag_pattern().replace_all(&without_links, "");
+    let mut out = String::new();
+    for ch in without_html.trim().chars() {
+        let lower = ch.to_lowercase();
+        for c in lower {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                out.push(c);
+            } else if c == ' ' {
+                out.push('-');
+            }
+        }
+    }
+    out
+}
+
+/// Extract all valid heading and explicit HTML/`{#id}` anchors from a Markdown document.
+pub(crate) fn extract_anchors(text: &str) -> HashSet<String> {
+    let mut anchors = HashSet::new();
+    let mut seen_counts: HashMap<String, usize> = HashMap::new();
+    for line in outside_fences(text) {
+        if line.fence.is_some() {
+            continue;
+        }
+        for cap in explicit_anchor_pattern().captures_iter(line.stripped) {
+            if let Some(m) = cap.get(1).or_else(|| cap.get(2)).or_else(|| cap.get(3)) {
+                anchors.insert(m.as_str().to_lowercase());
+            }
+        }
+        if let Some(cap) = heading_pattern().captures(line.stripped) {
+            let slug = github_slug(&cap[1]);
+            if slug.is_empty() {
+                continue;
+            }
+            let count = seen_counts.entry(slug.clone()).or_insert(0);
+            if *count == 0 {
+                anchors.insert(slug);
+            } else {
+                anchors.insert(format!("{slug}-{}", *count));
+            }
+            *count += 1;
+        }
+    }
+    anchors
+}
+
+fn is_markdown_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".mdx")
+}
+
 /// Absolute-URL pattern shared with the structure check.
 pub(crate) fn url_pattern() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
@@ -451,18 +539,79 @@ struct Classify<'a> {
     root: &'a Path,
     tracked: &'a Tracked,
     sources: &'a Sources,
+    anchors: RefCell<HashMap<String, HashSet<String>>>,
 }
 
 impl Classify<'_> {
+    fn has_anchor(&self, rel: &str, fragment: &str) -> bool {
+        let mut cache = self.anchors.borrow_mut();
+        let set = cache.entry(rel.to_string()).or_insert_with(|| {
+            self.sources
+                .load(rel)
+                .map(|data| extract_anchors(&data.text))
+                .unwrap_or_default()
+        });
+        let decoded = percent_encoding::percent_decode_str(fragment)
+            .decode_utf8_lossy()
+            .to_lowercase();
+        let needle = decoded.trim_start_matches('#');
+        set.contains(needle)
+    }
+
+    fn resolve_in_repo(&self, file_rel: &str, value: &str) -> Option<String> {
+        let mut bases: Vec<std::path::PathBuf> = vec![self.root.to_path_buf()];
+        if !file_rel.is_empty()
+            && let Some(parent) = self.root.join(file_rel).parent()
+        {
+            bases.push(parent.to_path_buf());
+        }
+        let real_root = crate::repo::resolve_lenient(self.root);
+        for base in bases {
+            let candidate = join_python(&base, value);
+            if candidate.exists() && crate::repo::inside(&candidate, self.root) {
+                let resolved = crate::repo::resolve_lenient(&candidate);
+                if let Ok(rel) = resolved.strip_prefix(&real_root) {
+                    return Some(
+                        rel.to_string_lossy()
+                            .replace(std::path::MAIN_SEPARATOR, "/"),
+                    );
+                }
+                return Some(value.to_string());
+            }
+        }
+        None
+    }
+
     fn classify(
         &self,
-        value: &str,
+        raw: &str,
         file_rel: &str,
         kind: RefKind,
         cache: &mut RefCache,
         shell: bool,
     ) -> Option<&'static str> {
-        let value = strip_ref(value);
+        let trimmed = raw.trim();
+        let fragment = if kind == RefKind::Link && !shell {
+            trimmed
+                .split_once('#')
+                .map(|(_, frag)| frag.trim())
+                .filter(|frag| !frag.is_empty() && !line_anchor_pattern().is_match(frag))
+        } else {
+            None
+        };
+        if kind == RefKind::Link && !shell && trimmed.starts_with('#') {
+            if let Some(frag) = fragment
+                && is_markdown_path(file_rel)
+            {
+                return Some(if self.has_anchor(file_rel, frag) {
+                    "ok"
+                } else {
+                    "stale"
+                });
+            }
+            return None;
+        }
+        let value = strip_ref(trimmed);
         if value.is_empty() || value.starts_with('#') || value.starts_with('-') {
             return None;
         }
@@ -480,17 +629,17 @@ impl Classify<'_> {
         if placeholder_pattern().is_match(&value) {
             return Some("scoped");
         }
-        let mut bases: Vec<std::path::PathBuf> = vec![self.root.to_path_buf()];
-        if !file_rel.is_empty()
-            && let Some(parent) = self.root.join(file_rel).parent()
-        {
-            bases.push(parent.to_path_buf());
-        }
-        for base in bases {
-            let candidate = join_python(&base, &value);
-            if candidate.exists() && crate::repo::inside(&candidate, self.root) {
-                return Some("ok");
+        if let Some(resolved_rel) = self.resolve_in_repo(file_rel, &value) {
+            if let Some(frag) = fragment
+                && is_markdown_path(&resolved_rel)
+            {
+                return Some(if self.has_anchor(&resolved_rel, frag) {
+                    "ok"
+                } else {
+                    "stale"
+                });
             }
+            return Some("ok");
         }
         if cache.ignored(&value) {
             return Some("ignored");
@@ -549,7 +698,24 @@ impl Classify<'_> {
                 self.make(token)
             });
         }
+        if let Some(hit) = just_pattern().captures(value) {
+            let token = &hit[1];
+            if token.starts_with('-') {
+                return None;
+            }
+            return Some(if placeholder_pattern().is_match(token) {
+                "scoped"
+            } else {
+                self.just(token)
+            });
+        }
         let parts: Vec<&str> = value.split_whitespace().collect();
+        if let Some(first) = parts.first()
+            && first.starts_with("./")
+            && !placeholder_pattern().is_match(first)
+        {
+            return self.classify(first, file_rel, kind, cache, false);
+        }
         if parts.len() >= 2 && SCRIPT_RUNNERS.contains(&parts[0]) {
             for raw in parts.iter().skip(1) {
                 if ["-m", "-c", "-e", "--eval"].contains(raw) {
@@ -635,6 +801,23 @@ impl Classify<'_> {
             _ => "stale",
         }
     }
+
+    fn just(&self, recipe: &str) -> &'static str {
+        let justfile = ["justfile", "Justfile", ".justfile"]
+            .into_iter()
+            .find(|name| self.root.join(name).is_file());
+        let Some(name) = justfile else {
+            return "unverified";
+        };
+        let Some(data) = self.sources.load(name) else {
+            return "unverified";
+        };
+        let pattern = format!(r"(?m)^(?:@)?{}\b[^=\n]*:", regex::escape(recipe));
+        match Regex::new(&pattern) {
+            Ok(compiled) if compiled.is_match(&data.text) => "ok",
+            _ => "stale",
+        }
+    }
 }
 
 fn reference(file_rel: &str, line: usize, value: &str, class: &'static str) -> RefItem {
@@ -704,6 +887,7 @@ pub(crate) fn collect_references(
         root,
         tracked: &tracked,
         sources,
+        anchors: RefCell::new(HashMap::new()),
     };
     let mut probe = RefCache::collecting();
     let found = scan(&classify, items, &mut probe);
@@ -713,6 +897,60 @@ pub(crate) fn collect_references(
     }
     let mut deciding = RefCache::deciding(ignored);
     scan(&classify, items, &mut deciding)
+}
+
+/// Repository-relative paths targeted by any Markdown link from another discovered item.
+pub(crate) fn linked_doc_targets(
+    root: &Path,
+    sources: &Sources,
+    items: &[super::discover::Item],
+) -> HashSet<String> {
+    let real_root = crate::repo::resolve_lenient(root);
+    let mut targets = HashSet::new();
+    for item in items {
+        if item.link.is_some() {
+            continue;
+        }
+        let Some(data) = sources.load(&item.path) else {
+            continue;
+        };
+        let parent = root.join(&item.path).parent().map(Path::to_path_buf);
+        for line in outside_fences(&data.text) {
+            if line.fence.is_some() {
+                continue;
+            }
+            for hit in link_pattern().captures_iter(line.stripped) {
+                let cleaned = strip_ref(&hit[1]);
+                if cleaned.is_empty()
+                    || cleaned.starts_with('#')
+                    || url_pattern().is_match(&cleaned)
+                    || cleaned.starts_with("mailto:")
+                {
+                    continue;
+                }
+                let mut bases = vec![root.to_path_buf()];
+                if let Some(p) = &parent {
+                    bases.push(p.clone());
+                }
+                for base in bases {
+                    let candidate = join_python(&base, &cleaned);
+                    if candidate.exists() && crate::repo::inside(&candidate, root) {
+                        let resolved = crate::repo::resolve_lenient(&candidate);
+                        if let Ok(rel) = resolved.strip_prefix(&real_root) {
+                            let rel_str = rel
+                                .to_string_lossy()
+                                .replace(std::path::MAIN_SEPARATOR, "/");
+                            if rel_str != item.path {
+                                targets.insert(rel_str);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    targets
 }
 
 #[cfg(test)]

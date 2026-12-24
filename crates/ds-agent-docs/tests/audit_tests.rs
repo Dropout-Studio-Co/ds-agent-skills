@@ -1569,3 +1569,214 @@ fn plain_directory_and_invalid_inputs_audit_without_python() {
         assert_eq!(invalid["error"], error);
     }
 }
+
+#[test]
+fn dynamic_doc_discovery_classifies_roles_and_excludes_noise() {
+    let fixture = Fixture::new();
+    fixture.write(".gitignore", "generated-site/\n");
+    fixture.write("SECURITY.md", "# Security\n");
+    fixture.write("packages/api/README.md", "# API Package\n");
+    fixture.write("guides/setup.mdx", "# Setup\n");
+    fixture.write("doc/manual.rst", "Manual\n======\n");
+    fixture.write("CHANGELOG.md", "# Changelog\n");
+    fixture.write("docs/adr/001-choice.md", "# ADR 1\n");
+    fixture.write(
+        "docs/generated-api.md",
+        "<!-- DO NOT EDIT: auto-generated -->\n# API\n",
+    );
+    fixture.write("generated-site/index.md", "# Ignored site\n");
+    fixture.write("tests/fixtures/sample.md", "# Fixture\n");
+    fixture.write("testdata/example.md", "# Testdata\n");
+    fixture.write(".github/ISSUE_TEMPLATE/bug.md", "# Bug\n");
+    fixture.commit();
+
+    let data = fixture.ok_audit(&[]);
+    let found = by_path(&data);
+
+    assert_eq!(found["README.md"]["doc_role"], "primary");
+    assert!(found["README.md"].get("readonly").is_none());
+    assert_eq!(found["SECURITY.md"]["doc_role"], "primary");
+    assert_eq!(found["packages/api/README.md"]["doc_role"], "primary");
+    assert_eq!(found["guides/setup.mdx"]["doc_role"], "guide");
+    assert_eq!(found["doc/manual.rst"]["doc_role"], "guide");
+    assert_eq!(found["CHANGELOG.md"]["doc_role"], "archival");
+    assert_eq!(found["CHANGELOG.md"]["readonly"], true);
+    assert_eq!(found["docs/adr/001-choice.md"]["doc_role"], "archival");
+    assert_eq!(found["docs/adr/001-choice.md"]["readonly"], true);
+    assert_eq!(found["docs/generated-api.md"]["readonly"], true);
+
+    for excluded in [
+        "generated-site/index.md",
+        "tests/fixtures/sample.md",
+        "testdata/example.md",
+        ".github/ISSUE_TEMPLATE/bug.md",
+    ] {
+        assert!(!found.contains_key(excluded), "should exclude {excluded}");
+    }
+
+    let health = &data["docs_health"];
+    assert_eq!(
+        health["nested_readmes"],
+        serde_json::json!(["packages/api/README.md"])
+    );
+    assert!(
+        health["counts"]["primary"].as_u64().unwrap() >= 3,
+        "{health}"
+    );
+    assert!(
+        health["counts"]["archival"].as_u64().unwrap() >= 2,
+        "{health}"
+    );
+    assert!(
+        health["counts"]["readonly"].as_u64().unwrap() >= 3,
+        "{health}"
+    );
+    assert!(health["tokens_total"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn docs_hygiene_and_cross_surface_duplicates_are_detected() {
+    let fixture = Fixture::new();
+    let home = format!("/{}/alice/local-dev-path", "Users");
+    let shared = "Always run the end-to-end verification suite before tagging a release.";
+    fixture.write("AGENTS.md", &format!("{DEFAULT_AGENTS}\n{shared}\n"));
+    fixture.write(
+        "README.md",
+        &format!("# Project\n\n{shared}\n\nLocal path: {home}\n"),
+    );
+    fixture.write("CHANGELOG.md", &format!("# Changelog\n\n{shared}\n"));
+    fixture.commit();
+
+    let data = fixture.ok_audit(&[]);
+    let hits = data["hygiene"]["redaction_hits"]
+        .as_array()
+        .expect("hygiene hits");
+    assert!(
+        hits.iter().any(|hit| hit["file"] == "README.md"),
+        "README home path should be flagged: {hits:?}"
+    );
+
+    let dups = data["structure"]["duplicates"]
+        .as_array()
+        .expect("duplicates");
+    assert_eq!(dups.len(), 1, "{dups:?}");
+    let files: Vec<&str> = dups[0]["locations"]
+        .as_array()
+        .expect("locations")
+        .iter()
+        .map(|spot| spot["file"].as_str().expect("file"))
+        .collect();
+    assert!(files.contains(&"AGENTS.md"), "{files:?}");
+    assert!(files.contains(&"README.md"), "{files:?}");
+    assert!(
+        !files.contains(&"CHANGELOG.md"),
+        "archival docs must not trigger duplicate noise: {files:?}"
+    );
+}
+
+#[test]
+fn markdown_anchors_just_recipes_and_local_scripts_are_verified() {
+    let fixture = Fixture::new();
+    fixture.write("justfile", "test:\n  echo ok\n");
+    fixture.write("scripts/ok.sh", "#!/bin/sh\necho ok\n");
+    fixture.write(
+        "docs/guide.md",
+        "# Setup Guide\n\n## Details\n\n## Details\n\n<a id=\"custom-id\"></a>\n",
+    );
+    fixture.write(
+        "README.md",
+        concat!(
+            "# Project\n\n",
+            "## Quick Start\n\n",
+            "- [ok local](#quick-start)\n",
+            "- [bad local](#does-not-exist)\n",
+            "- [ok cross](docs/guide.md#setup-guide)\n",
+            "- [ok dup](docs/guide.md#details-1)\n",
+            "- [ok html](docs/guide.md#custom-id)\n",
+            "- [ok line](docs/guide.md#L1-L3)\n",
+            "- [bad cross](docs/guide.md#missing-anchor)\n\n",
+            "```sh\n",
+            "just test\n",
+            "just missing-recipe\n",
+            "./scripts/ok.sh\n",
+            "./scripts/missing.sh\n",
+            "```\n",
+        ),
+    );
+    fixture.commit();
+
+    let data = fixture.ok_audit(&[]);
+    let stale = stale_refs(&data);
+    assert!(stale.contains(&"#does-not-exist".to_string()), "{stale:?}");
+    assert!(
+        stale.contains(&"docs/guide.md#missing-anchor".to_string()),
+        "{stale:?}"
+    );
+    assert!(
+        stale.contains(&"just missing-recipe".to_string()),
+        "{stale:?}"
+    );
+    assert!(
+        stale.contains(&"./scripts/missing.sh".to_string()),
+        "{stale:?}"
+    );
+    for valid in [
+        "#quick-start",
+        "docs/guide.md#setup-guide",
+        "docs/guide.md#details-1",
+        "docs/guide.md#custom-id",
+        "docs/guide.md#L1-L3",
+        "just test",
+        "./scripts/ok.sh",
+    ] {
+        assert!(
+            !stale.contains(&valid.to_string()),
+            "false stale {valid}: {stale:?}"
+        );
+    }
+}
+
+#[test]
+fn docs_health_detects_orphans_churn_staleness_and_dirty_doc_reason() {
+    let fixture = Fixture::new();
+    fixture.write("README.md", "# Project\n\nSee [linked](docs/linked.md).\n");
+    fixture.write("docs/linked.md", "# Linked\n");
+    fixture.write("docs/orphan.md", "# Orphan\n");
+    fixture.write("packages/core/README.md", "# Core\n");
+    fixture.write("packages/core/lib.rs", "pub fn v() -> u32 { 0 }\n");
+    fixture.commit();
+
+    for i in 1..=5 {
+        fixture.write(
+            "packages/core/lib.rs",
+            &format!("pub fn v() -> u32 {{ {i} }}\n"),
+        );
+        fixture.commit();
+    }
+
+    let data = fixture.ok_audit(&[]);
+    let orphans: Vec<&str> = data["docs_health"]["orphaned_docs"]
+        .as_array()
+        .expect("orphaned_docs")
+        .iter()
+        .map(|v| v.as_str().expect("str"))
+        .collect();
+    assert_eq!(orphans, vec!["docs/orphan.md"]);
+
+    let stale_docs = data["docs_health"]["stale_candidates"]
+        .as_array()
+        .expect("stale_candidates");
+    assert!(
+        stale_docs
+            .iter()
+            .any(|item| item["path"] == "packages/core/README.md"
+                && item["code_commits_since_update"].as_u64().unwrap() >= 5),
+        "{stale_docs:?}"
+    );
+
+    // Dirty doc without dirty memory file reports "dirty doc file".
+    fixture.write("docs/linked.md", "# Linked\n\nDirty edit.\n");
+    let dirty_data = fixture.ok_audit(&[]);
+    assert_eq!(dirty_data["delivery"]["action"], "patch_only");
+    assert_eq!(dirty_data["delivery"]["reason"], "dirty doc file");
+}

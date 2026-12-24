@@ -19,7 +19,7 @@ use crate::repo::{self, RepoInfo};
 use super::discover::{
     FileData, INSTRUCTION, Item, Sources, frontmatter, join_python, lexical_norm, splitlines, tok,
 };
-use super::refs::{outside_fences, url_pattern};
+use super::refs::{linked_doc_targets, outside_fences, url_pattern};
 
 /// Root files that can carry a written pull-request rule.
 const PR_RULE_FILES: [&str; 3] = ["AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md"];
@@ -147,11 +147,6 @@ fn command_fence() -> &'static Regex {
     })
 }
 
-/// Paths whose working-tree state the delivery check refuses to mix with.
-fn is_surface(category: &str) -> bool {
-    INSTRUCTION.contains(&category) || category == "output_styles" || category == "docs"
-}
-
 /// Paths reported by `git status --porcelain`, stripped to repository paths.
 fn status_paths(root: &Path) -> HashSet<String> {
     let mut paths = HashSet::new();
@@ -248,17 +243,31 @@ fn has_pr_rule(sources: &Sources) -> bool {
 
 /// How the audit's changes should be delivered for this checkout.
 pub(crate) fn delivery(info: &RepoInfo, items: &[Item], sources: &Sources) -> Value {
-    let surfaces: HashSet<&str> = items
+    let instruction_surfaces: HashSet<&str> = items
         .iter()
-        .filter(|item| is_surface(&item.category))
+        .filter(|item| {
+            INSTRUCTION.contains(&item.category.as_str()) || item.category == "output_styles"
+        })
         .map(|item| item.path.as_str())
         .collect();
-    let dirty = status_paths(&info.root)
+    let doc_surfaces: HashSet<&str> = items
         .iter()
-        .any(|path| surfaces.contains(path.as_str()));
+        .filter(|item| item.category == "docs")
+        .map(|item| item.path.as_str())
+        .collect();
+    let dirty_paths = status_paths(&info.root);
+    let dirty_instruction = dirty_paths
+        .iter()
+        .any(|path| instruction_surfaces.contains(path.as_str()));
+    let dirty_doc = dirty_paths
+        .iter()
+        .any(|path| doc_surfaces.contains(path.as_str()));
+    let dirty = dirty_instruction || dirty_doc;
     let mut commands: Vec<String> = Vec::new();
-    let (action, reason) = if dirty {
+    let (action, reason) = if dirty_instruction {
         ("patch_only", "dirty memory file")
+    } else if dirty_doc {
+        ("patch_only", "dirty doc file")
     } else if !info.is_git {
         ("in_place", "not a git repository")
     } else if info.default.is_none() {
@@ -544,9 +553,10 @@ pub(crate) fn structure(root: &Path, items: &[Item], sources: &Sources) -> Value
     let mut seen: HashSet<FileId> = HashSet::new();
     let mut locations: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for item in items {
-        if item.link.is_some()
-            || !matches!(item.category.as_str(), "memory" | "rules" | "ide_rules")
-        {
+        let is_duplicate_surface =
+            matches!(item.category.as_str(), "memory" | "rules" | "ide_rules")
+                || (item.category == "docs" && !item.readonly);
+        if item.link.is_some() || !is_duplicate_surface {
             continue;
         }
         let path = root.join(&item.path);
@@ -616,11 +626,13 @@ pub(crate) fn structure(root: &Path, items: &[Item], sources: &Sources) -> Value
     })
 }
 
-/// Instruction files that carry home paths or secret-shaped strings.
+/// Instruction and documentation files that carry home paths or secret-shaped strings.
 pub(crate) fn hygiene(items: &[Item], sources: &Sources) -> Value {
     let mut hits: Vec<Value> = Vec::new();
     for item in items {
-        if item.link.is_some() || !INSTRUCTION.contains(&item.category.as_str()) {
+        if item.link.is_some()
+            || !(INSTRUCTION.contains(&item.category.as_str()) || item.category == "docs")
+        {
             continue;
         }
         let Some(data) = sources.load(&item.path) else {
@@ -677,6 +689,175 @@ pub(crate) fn docs_coverage(root: &Path, items: &[Item], sources: &Sources) -> V
         "missing_recommended_docs": missing,
         "has_command_examples": has_commands,
         "docs_file_count": items.iter().filter(|item| item.category == "docs").count(),
+    })
+}
+
+/// Minimum code commits touching a subtree after a doc's last update before
+/// flagging it as a staleness candidate.
+const STALE_DOC_MIN_COMMITS: usize = 5;
+
+/// Minimum repository-wide code commits since root README was touched.
+const STALE_ROOT_README_MIN_COMMITS: usize = 10;
+
+/// Maximum number of staleness candidates reported.
+const STALE_CANDIDATES_CAP: usize = 20;
+
+/// Compute recent code-commit churn since each editable doc was last updated.
+fn stale_doc_candidates(root: &Path, items: &[Item]) -> Vec<Value> {
+    let doc_paths: HashSet<&str> = items
+        .iter()
+        .filter(|item| item.category == "docs")
+        .map(|item| item.path.as_str())
+        .collect();
+    let editable_docs: Vec<&Item> = items
+        .iter()
+        .filter(|item| item.category == "docs" && !item.readonly && item.link.is_none())
+        .collect();
+    if editable_docs.is_empty() {
+        return Vec::new();
+    }
+    let Some(output) = run_git(
+        &[
+            "log",
+            "--format=format:__COMMIT__",
+            "--name-only",
+            "-n",
+            "200",
+        ],
+        root,
+        None,
+    ) else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut commits: Vec<Vec<String>> = Vec::new();
+    for line in splitlines(&text) {
+        let trimmed = line.trim();
+        if trimmed == "__COMMIT__" {
+            commits.push(Vec::new());
+        } else if !trimmed.is_empty()
+            && let Some(current) = commits.last_mut()
+        {
+            current.push(trimmed.to_string());
+        }
+    }
+    let mut candidates: Vec<(usize, String)> = Vec::new();
+    for doc in editable_docs {
+        let last_touch = commits
+            .iter()
+            .position(|files| files.iter().any(|f| f == &doc.path));
+        let limit = last_touch.unwrap_or(commits.len());
+        if limit == 0 {
+            continue;
+        }
+        let parent = doc.path.rsplit_once('/').map(|(dir, _)| dir);
+        let is_root_readme =
+            parent.is_none() && doc.path.to_ascii_lowercase().starts_with("readme");
+        let threshold = if is_root_readme {
+            STALE_ROOT_README_MIN_COMMITS
+        } else {
+            STALE_DOC_MIN_COMMITS
+        };
+        let mut code_commits = 0usize;
+        for files in commits.iter().take(limit) {
+            let touched_code = files.iter().any(|file| {
+                if doc_paths.contains(file.as_str()) {
+                    return false;
+                }
+                match parent {
+                    Some(dir) => file.starts_with(&format!("{dir}/")),
+                    None => is_root_readme,
+                }
+            });
+            if touched_code {
+                code_commits += 1;
+            }
+        }
+        if code_commits >= threshold {
+            candidates.push((code_commits, doc.path.clone()));
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    candidates.truncate(STALE_CANDIDATES_CAP);
+    candidates
+        .into_iter()
+        .map(|(count, path)| {
+            json!({
+                "path": path,
+                "code_commits_since_update": count,
+            })
+        })
+        .collect()
+}
+
+/// Human documentation inventory breakdown, orphan detection, and churn-based staleness hints.
+pub(crate) fn docs_health(info: &RepoInfo, items: &[Item], sources: &Sources) -> Value {
+    let mut total = 0usize;
+    let mut primary = 0usize;
+    let mut guide = 0usize;
+    let mut archival = 0usize;
+    let mut readonly = 0usize;
+    let mut bytes_total = 0u64;
+    let mut tokens_total = 0u64;
+    let mut nested_readmes: Vec<String> = Vec::new();
+    for item in items.iter().filter(|item| item.category == "docs") {
+        total += 1;
+        bytes_total += item.bytes;
+        tokens_total += item.tokens;
+        if item.readonly {
+            readonly += 1;
+        }
+        match item.doc_role {
+            Some("primary") => primary += 1,
+            Some("archival") => archival += 1,
+            _ => guide += 1,
+        }
+        if item.path.contains('/') {
+            let leaf = item
+                .path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&item.path)
+                .to_ascii_lowercase();
+            let stem = leaf.rsplit_once('.').map(|(s, _)| s).unwrap_or(&leaf);
+            if stem == "readme" {
+                nested_readmes.push(item.path.clone());
+            }
+        }
+    }
+    let linked = linked_doc_targets(&info.root, sources, items);
+    let orphaned_docs: Vec<String> = items
+        .iter()
+        .filter(|item| {
+            item.category == "docs"
+                && item.doc_role == Some("guide")
+                && !item.readonly
+                && item.link.is_none()
+                && !linked.contains(&item.path)
+        })
+        .map(|item| item.path.clone())
+        .collect();
+    let stale_candidates = if info.is_git {
+        stale_doc_candidates(&info.root, items)
+    } else {
+        Vec::new()
+    };
+    json!({
+        "counts": {
+            "total": total,
+            "primary": primary,
+            "guide": guide,
+            "archival": archival,
+            "readonly": readonly,
+        },
+        "bytes_total": bytes_total,
+        "tokens_total": tokens_total,
+        "nested_readmes": nested_readmes,
+        "orphaned_docs": orphaned_docs,
+        "stale_candidates": stale_candidates,
     })
 }
 
