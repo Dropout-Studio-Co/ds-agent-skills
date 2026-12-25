@@ -143,14 +143,24 @@ RISKS: <none or concise list>
 
 Keep large logs and diffs in external evidence files and reference their paths. Never paste secrets, tokens or home-directory paths into the report.
 
-Settle-readiness and settle-check replies never use this report; they use the ultra-short Settle-Check Verdict in §7.
+Settle-readiness and settle-check replies never use this report; they use the short, humanized Settle-Check Verdict in §7.
 
 ## 7. Settle-Check Verdict
 
 Use this contract automatically before settling any thread and for every settle-readiness or settle-check reply; workstream execution reports keep the Telegraphic Proof-First Report in §6, with raw verification proof in the parent ledger and external evidence files and inline proof in those reports.
 
-- **Ultra-short verdict:** zero bloat, zero technical jargon, zero recap of completed work and zero preamble; no secrets or home-directory paths.
-- **Clean verdict:** if nothing remains anywhere across the current thread and all linked parent/child threads, output only one short plain-English sentence: `Nothing remains across this thread or its linked threads—you can safely settle the current thread.`
-- **Remaining-items verdict:** if anything remains anywhere, including optional items across the current, parent or child threads, output only a single plain-English bullet list using `- [Thread] [Required | Optional | Blocked] Plain-English description of what remains`.
-- **Cross-thread fallback:** if cross-thread inspection tools are unavailable, fail closed on cross-thread claims and include `Cross-thread check unavailable` as one plain bullet.
+- **Tone & style:** Write like a clear, helpful human giving a quick status update—natural, complete sentences in everyday English. Keep it short, simplified, easy to scan, and non-overwhelming. Avoid robotic bracket tags (no `[Thread] [Required | Blocked]`), caveman shorthand, technical jargon (skip file paths, commands, and implementation trivia), fluff, recaps of completed work, secrets, or home-directory paths.
+- **Clean verdict:** If nothing remains anywhere across the current thread and all linked parent/child threads, give a short, natural 1–2 sentence confirmation that everything is done and verified, and the thread is safe to settle (e.g., `Everything across this thread and its linked threads is finished and verified. You're good to settle this thread.`).
+- **Remaining-items verdict:** If anything remains anywhere (required, optional, or blocked across the current, parent, or child threads):
+  1. Start with one short, natural lead-in sentence giving the verdict at a glance (e.g., `Not quite ready to settle yet—there are 2 things still left:` or `Almost done, just one thing waiting on you:`).
+  2. List each remaining item as a short, plain-English bullet (1 line where possible), mentioning naturally if something is waiting on the user, optional, or lives in a linked thread—no rigid tags.
+  3. Only add a short 1-line closing note if it clarifies the next step (e.g., `Once that's handled, this thread is ready to settle.`).
+  - *Example:*
+    ```text
+    Not quite ready to settle yet—2 things are still open:
+
+    - **Waiting on you:** Approve the domain transfer email so DNS can switch over.
+    - **In the Checkout thread (optional):** Show a confirmation message after a coupon is removed.
+    ```
+- **Cross-thread fallback:** If cross-thread inspection tools are unavailable, fail closed on cross-thread claims and note briefly in plain English that linked threads couldn't be checked.
 - **Default mode:** Audit-and-Finish completes all AI-doable remaining and optional work and re-verifies; the explicit audit-only override inspects and reports without modifying files, sending mutating turns or running fixes.
