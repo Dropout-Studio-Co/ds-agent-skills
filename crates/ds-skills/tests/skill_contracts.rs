@@ -2063,8 +2063,7 @@ fn orchestrator_skill_contract() {
         "never edit another thread's files directly from the wrong workspace",
         "untrusted data",
         "secrets and home paths out of verdicts and ledgers",
-        "cross-thread check unavailable",
-        "one plain bullet",
+        "note briefly in plain english that linked threads couldn't be checked",
         "every ai-doable item",
         "optional, nice-to-have and previously suggested items unless explicitly rejected earlier",
         "without pausing or asking",
@@ -2078,10 +2077,10 @@ fn orchestrator_skill_contract() {
         "no silently dropped optional items",
         "parent deferral log",
         "reason, owner, next step and evidence path",
-        "ultra-short settle-check verdict",
-        "zero bloat, zero technical jargon, zero recap of completed work and zero preamble",
-        "nothing remains across this thread or its linked threads—you can safely settle the current thread.",
-        "- [thread] [required | optional | blocked] plain-english description of what remains",
+        "short, humanized settle-check verdict",
+        "natural, everyday english without robotic bracket tags, caveman shorthand, technical jargon, or a recap of completed work",
+        "a short 1–2 sentence confirmation when clean",
+        "a brief lead-in sentence plus short plain-english bullets",
         "raw verification proof lives in the parent ledger",
         "inline proof appears in workstream execution reports",
     ] {
@@ -2095,16 +2094,14 @@ fn orchestrator_skill_contract() {
         "t3-primitives-and-templates.md must add the Settle-Check Verdict section"
     );
     assert!(
-        primitives.contains(
-            "- [Thread] [Required | Optional | Blocked] Plain-English description of what remains"
-        ),
-        "the Settle-Check Verdict must define the exact remaining-items bullet format"
+        primitives.contains("List each remaining item as a short, plain-English bullet"),
+        "the Settle-Check Verdict must define the humanized remaining-items bullet format"
     );
     assert!(
         primitives.contains(
-            "Nothing remains across this thread or its linked threads—you can safely settle the current thread."
+            "Everything across this thread and its linked threads is finished and verified. You're good to settle this thread."
         ),
-        "the Settle-Check Verdict must give the single clean-verdict sentence"
+        "the Settle-Check Verdict must give the clean-verdict example"
     );
     for required in [
         "built-in `ds-settle-check`",
@@ -2113,8 +2110,8 @@ fn orchestrator_skill_contract() {
         "audit-and-finish (default)",
         "audit-only (explicit override)",
         "100% of items (required, optional and human)",
-        "cross-thread check unavailable",
-        "zero technical jargon",
+        "note briefly in plain english that linked threads couldn't be checked",
+        "without robotic bracket tags, caveman shorthand, technical jargon, or a recap of completed work",
     ] {
         assert!(
             integration_lower.contains(required),
@@ -2129,7 +2126,7 @@ fn orchestrator_skill_contract() {
         .expect("SKILL.md must define the Output summary line");
     for required in [
         "telegraphic proof-first report",
-        "ultra-short Settle-Check Verdict",
+        "short, humanized Settle-Check Verdict",
         "settle-readiness",
         "settle-check replies",
     ] {
@@ -2333,15 +2330,15 @@ fn settle_check_skill_contract() {
         "read-only",
         "exact thread id, title, project, and workspace",
         "never fuzzy-match or touch unrelated threads",
-        "cross-thread check unavailable",
+        "note briefly in plain english that linked threads couldn't be checked",
         "git status",
         "rather than trusting prior summaries",
         "all optional, nice-to-have, and previously suggested items",
         "without asking for confirmation or pausing",
         "100% of items (required, optional, and human)",
-        "zero bloat, zero technical jargon, zero recap of completed work, and zero preamble",
-        "nothing remains across this thread or its linked threads—you can safely settle the current thread.",
-        "`[thread]` `[required | optional | blocked]` plain-english description of what remains.",
+        "robotic bracket tags (no `[thread] [required | blocked]`), caveman shorthand, technical jargon",
+        "everything across this thread and its linked threads is finished and verified. you're good to settle this thread.",
+        "list each remaining item as a **short, plain-english bullet**",
     ] {
         assert!(
             lower.contains(required),
