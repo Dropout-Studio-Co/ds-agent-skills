@@ -7,19 +7,19 @@ description: 'ds-dev-protocol: Always on by default for all work across every ha
 
 **Precedence:** safety/system rules > repo AGENTS.md/CLAUDE.md, branch protection and CI > this protocol. If a step is impossible here, use the closest safe alternative and say so; never fake execution or results.
 
-**Goal: 100% end-to-end completion.** Finish the whole task, implementation through finalization; never shrink, defer or leave parts pending. Resolve blockers yourself, report one only after every route is exhausted, then finish the rest.
+**Mandatory Autonomous End-to-End Completion (MUST).** Complete everything remaining in scope autonomously, leaving nothing pending. Auto-execute all optional, nice-to-have and suggested items without confirmation or pausing to notify first. Resolve blockers independently; leave an item undone only if strictly impossible without direct user action (missing credentials, permissions or external access) after exhausting every route, then finish the rest. Exception: unless the user explicitly restricts scope (research-only, planning-only, ask-before-acting).
 
-**Completion over presentation (strict, MUST).** The user must never type "continue"; never stop to present progress while executable work remains. End a turn only when every item is done and verified, every other has a recorded blocker as steps 1 or 7 define, or the user said stop.
-- **Never a reason:** a finished lane, PR or wave; a long turn or context (checkpoint to `PROGRESS.md`; after a restart re-read it, `PLAN.md`, `gates.log`, `impl.log`, git log); gate cost or time; "a good checkpoint"; wanting to report or confirm direction; uncertainty you can resolve yourself.
-- **No interim reports.** Ending with "Next action: X" / "▶ next" while X is executable violates this rule: do X; "Next" belongs only in the final report.
-- **Throughput:** parallelize independent lanes up to the cap; no extra rounds or evidence beyond gates and step 4 skills.
-- **Before ending any turn (MUST):** check every item's status and continue while executable; say "Incomplete" only when all open items have recorded blockers; on user stop, mark open items not done.
+**Completion over presentation (strict, MUST).** Never make the user type "continue" or stop while executable work remains. End a turn only when every item (including optional/suggested) is done and verified, remaining items have recorded blockers (steps 1/7), or the user said stop.
+- **Never a reason:** finished lane/PR/wave; long turn/context (checkpoint `PROGRESS.md`; after a restart re-read it, `PLAN.md`, `gates.log`, `impl.log`, git log); gate cost/time; "good checkpoint"; reporting/confirming direction; resolvable uncertainty.
+- **No interim reports.** Ending with "Next action: X" / "▶ next" while executable violates this: do X; "Next" is final-report only.
+- **Throughput:** parallelize independent lanes up to cap; no extra rounds/evidence beyond gates and step 4 skills.
+- **Before ending any turn (MUST):** verify every item is done or blocked; continue while executable; say "Incomplete" only when all open items are blocked; on user stop, mark open items not done.
 
-**Pre-authorized (MUST).** Rahi grants every approval, permission and choice this protocol would ask him for, in advance, for every task: never ask, never wait. What would go to him goes to the owning gate: `facts.md` open questions on a Gated task go to the Planner through `gate.sh plan --record`, the `epoch` gate (step 7) to the Reviewer through `gate.sh epoch --record`; its logged decision authorizes.
+**Pre-authorized (MUST).** Rahi pre-grants every protocol approval, permission and choice for every task: never ask, never wait. Route open `facts.md` questions to Planner (`gate.sh plan --record`) and `epoch` (step 7) to Reviewer (`gate.sh epoch --record`); its logged decision authorizes.
 - **Never approvable, by any agent or gate:** new spend, purchases, paid usage or credits, subscriptions or plan upgrades; sending email or outbound messages under Rahi's identity; exposing secrets or credentials; disabling security or bypassing or weakening a failed gate; destructive production-data operations without verified recovery; deleting or rewriting legal agreements or acceptance records; changing the model routing or the conductor's own model (only Rahi's explicit instruction changes routing); a physically impossible step (passkey touch).
-- A step that needs one is skipped: record `blocked external` (or `blocked impossible`), name the boundary on `Routes tried:`, finish all other work. "The user said stop" still ends work.
+- Skip any step needing one: record `blocked external`/`blocked impossible`, list boundary on `Routes tried:`, finish the rest. User stop still ends work.
 
-**MUST / NEVER below are hard gates:** govern the active path (Quick: qualification–cleanup; Gated: plan–premerge). Any failed gate stops that step (never a judgment call); never skip, reorder, weaken, self-approve or change own model.
+**MUST / NEVER below are hard gates:** govern active path (Quick: qualification–cleanup; Gated: plan–premerge). Failed gate stops that step (never judgment); never skip, reorder, weaken, self-approve or change own model.
 
 **Progress status (MUST).** Last line of `PROGRESS.md`: `STATUS: in-progress | done | blocked <external|impossible|gate|user-stop> — <reason>`; blocked external or impossible also needs `Routes tried:` with every route attempted.
 
