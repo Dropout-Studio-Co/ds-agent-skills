@@ -1786,6 +1786,8 @@ fn orchestrator_skill_contract() {
     for required in [
         "Rename a thread",
         "action: \"rename\"",
+        "title: \"ORCHESTRATOR\"",
+        "action: \"pin\"",
         "action: \"regenerate_title\"",
         "never organization actions",
         "organization actions (`pin`, `snooze`, `settle`, `archive`, `mark_unread`)",
@@ -1801,6 +1803,10 @@ fn orchestrator_skill_contract() {
             "t3-primitives-and-templates.md must describe the live primitive semantics: {required}"
         );
     }
+    assert!(
+        body.contains("title: \"ORCHESTRATOR\"") && body.contains("action: \"pin\""),
+        "SKILL.md must rename the parent thread to ORCHESTRATOR and pin it"
+    );
     assert!(
         body.contains(
             "organization actions (`pin`, `snooze`, `settle`, `archive`, `mark_unread`) belong to `t3_thread_organize`"

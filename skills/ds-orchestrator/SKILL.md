@@ -18,11 +18,12 @@ Consult [`references/t3-primitives-and-templates.md`](references/t3-primitives-a
 ## 1. Parent Orchestrator Initialization
 
 - **Single parent:** only the active initialized thread acts as parent orchestrator. If another parent is already active for this conversation, stand down and report it. Children never spawn siblings, adopt threads or settle the parent.
+- **Fixed parent name & pin:** immediately rename this parent thread to `ORCHESTRATOR` (exact all-caps fixed name) using `t3_thread_update` (`action: "rename"`, `title: "ORCHESTRATOR"`, omitting `threadId`) and pin it at the top of T3 Code using `t3_thread_organize` (`action: "pin"`, omitting `threadId`). Keep the title fixed as `ORCHESTRATOR` (never call `regenerate_title` on the parent), and never give any child thread the reserved `ORCHESTRATOR` title.
 - **Read live capabilities:** call `orchestrator_capabilities` once before the first child dispatch or `delegate_task`, and again only after a provider error or a user-named change. Use only live provider instance IDs; never hardcode a model or provider.
 - **Idempotent launch and send:** pass `clientRequestId` on every `t3_thread_launch` and `t3_thread_send` so retries never duplicate a turn or a child.
 - **Resume/compaction:** before dispatching any new turn after a resume or context compaction, re-read live thread states with `t3_thread_list` + `t3_thread_read` and re-read git worktree/branch state. Reconcile the parent ledger against that live state so no child receives duplicate work.
 - **Bounded parent context:** keep only thread IDs, links, ownership, status and evidence paths in the parent ledger. Store large logs and diffs as external evidence files instead of pasting them into parent context.
-- **Completion criteria:** parent initialized, live capabilities read, ledger seeded and any prior state reconciled before the first dispatch.
+- **Completion criteria:** parent renamed to `ORCHESTRATOR`, pinned, initialized, live capabilities read, ledger seeded and any prior state reconciled before the first dispatch.
 
 ## 2. Deterministic Per-Prompt Lifecycle
 
@@ -36,7 +37,7 @@ On every subsequent user prompt, run this ordered cycle and skip no step:
 
 ## 3. The Ten Orchestration Rules
 
-1. **Single parent orchestrator.** Invoking the skill initializes the active T3 Code thread as the only parent orchestrator; every subsequent prompt runs the deterministic lifecycle above.
+1. **Single parent orchestrator.** Invoking the skill initializes the active T3 Code thread as the only parent orchestrator, renames it to the fixed all-caps title `ORCHESTRATOR` (`t3_thread_update`, `action: "rename"`), and pins it (`t3_thread_organize`, `action: "pin"`); every subsequent prompt runs the deterministic lifecycle above.
 2. **Automatic project resolution.** Resolve the target local project with `t3_project_list`; never hardcode a repository and ask only if genuinely ambiguous.
 3. **On-demand thread adoption.** Detect user-mentioned existing T3 Code threads not yet enrolled, verify exact title, `threadId`, `projectId` and workspace/branch before enrolling, cite the link verbatim, and never touch unmentioned threads.
 4. **Frozen base and bounded workstreams.** Cap active child writers at 3–5 from one frozen base commit with disjoint write ownership and hotspot locks for shared files; default to single-threaded writes for tightly coupled edits and parallelize read-only exploration, research and review freely. Verify exact thread title, ID, project and workspace so unmentioned or unrelated threads stay untouched.
