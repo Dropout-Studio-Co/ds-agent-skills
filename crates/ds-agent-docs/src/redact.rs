@@ -48,6 +48,13 @@ fn pem_end() -> String {
     ["-----", "END "].concat()
 }
 
+/// Candidate `bearer <value>` / `bearer: <value>` assignment pattern.
+const BEARER_ASSIGNMENT_PATTERN: &str = r"(?i)\b(bearer)(\s*[:=]\s*|\s+)(\S{6,})";
+
+/// Candidate `key: <value>` / `key=<value>` assignment pattern.
+const KEY_ASSIGNMENT_PATTERN: &str =
+    r"(?i)\b(token|password|passwd|secret|api[_-]?key)\b(\s*[:=]\s*)(\S{6,})";
+
 /// Every pattern family used for redaction and hygiene checks.
 ///
 /// `secrets` holds the two Python secret patterns in their original order; the
@@ -65,7 +72,10 @@ pub struct HygienePatterns {
     pub url_credentials: Regex,
     /// Email address.
     pub email: Regex,
-    /// Token-shaped secrets and real `bearer`/`key: value` assignments.
+    /// Candidate secret regexes: token prefixes and candidate `bearer`/`key: value`
+    /// assignments. The regexes match candidate assignments only; `has_hygiene_hit`
+    /// and `redact` filter bearer prose and repo-path false positives before
+    /// flagging or replacing them.
     pub secrets: [Regex; 2],
 }
 
@@ -82,11 +92,10 @@ impl HygienePatterns {
         alternatives.push("AKIA[0-9A-Z]{16}".to_string());
         alternatives.push("AIza[0-9A-Za-z_-]{30,}".to_string());
         let secrets_primary = format!("(^|[^A-Za-z0-9_-])({})", alternatives.join("|"));
-        let secrets_assignment = concat!(
-            r"(?i)(?:\b(bearer)(\s*[:=]\s*|\s+)(\S{6,})",
-            r"|\b(token|password|passwd|secret|api[_-]?key)\b(\s*[:=]\s*)(\S{6,}))"
-        )
-        .to_string();
+        let secrets_assignment = format!(
+            "(?:{})|(?:{})",
+            BEARER_ASSIGNMENT_PATTERN, KEY_ASSIGNMENT_PATTERN
+        );
         let pem_key = format!(
             r"(?s){}[A-Z0-9 ]*PRIVATE KEY-----.*?(?:{}[A-Z0-9 ]*PRIVATE KEY-----|\z)",
             pem_begin(),
@@ -214,6 +223,18 @@ fn repo_line_suffix() -> &'static Regex {
     })
 }
 
+/// Candidate bearer assignment pattern, compiled once.
+fn bearer_assignment_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| compile(BEARER_ASSIGNMENT_PATTERN))
+}
+
+/// Candidate key assignment pattern, compiled once.
+fn key_assignment_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| compile(KEY_ASSIGNMENT_PATTERN))
+}
+
 /// True when `value` is a common English prose word after a bare `bearer`.
 fn is_bearer_prose_word(value: &str) -> bool {
     let trimmed = value.trim_matches(|character| BEARER_PROSE_PUNCTUATION.contains(&character));
@@ -264,14 +285,14 @@ fn is_repo_file_path(value: &str) -> bool {
     let lower = leaf.to_ascii_lowercase();
     REPO_FILE_EXTENSIONS
         .iter()
-        .any(|extension| lower.ends_with(extension))
+        .any(|extension| lower.len() > extension.len() && lower.ends_with(extension))
 }
 
-/// Single source of truth for whether an assignment match is a real secret.
+/// True when a bearer assignment match is a real secret.
 ///
-/// Exempts bare `bearer` prose nouns and `key: path` repo file citations;
-/// everything else, including malformed captures, fails closed as a secret.
-fn is_real_assignment_secret(caps: &regex::Captures<'_>) -> bool {
+/// Exempts only a bare `bearer` followed by a prose word with a separator that
+/// is neither `:` nor `=`; malformed or missing captures fail closed as secrets.
+fn is_real_bearer_secret(caps: &regex::Captures<'_>) -> bool {
     if let (Some(_bearer), Some(sep), Some(value)) = (caps.get(1), caps.get(2), caps.get(3)) {
         let sep = sep.as_str();
         if !sep.contains(':') && !sep.contains('=') && is_bearer_prose_word(value.as_str()) {
@@ -279,7 +300,15 @@ fn is_real_assignment_secret(caps: &regex::Captures<'_>) -> bool {
         }
         return true;
     }
-    if let (Some(_key), Some(sep), Some(value)) = (caps.get(4), caps.get(5), caps.get(6)) {
+    true
+}
+
+/// True when a key assignment match is a real secret.
+///
+/// Exempts only a `key: path` repo file citation with a `:` separator and no
+/// `=`; malformed or missing captures fail closed as secrets.
+fn is_real_key_assignment_secret(caps: &regex::Captures<'_>) -> bool {
+    if let (Some(_key), Some(sep), Some(value)) = (caps.get(1), caps.get(2), caps.get(3)) {
         let sep = sep.as_str();
         if sep.contains(':') && !sep.contains('=') && is_repo_file_path(value.as_str()) {
             return false;
@@ -291,16 +320,33 @@ fn is_real_assignment_secret(caps: &regex::Captures<'_>) -> bool {
 
 /// True when `line` carries a real assignment secret.
 fn has_assignment_secret(line: &str) -> bool {
-    patterns().secrets[1]
+    bearer_assignment_pattern()
         .captures_iter(line)
-        .any(|caps| is_real_assignment_secret(&caps))
+        .any(|caps| is_real_bearer_secret(&caps))
+        || key_assignment_pattern()
+            .captures_iter(line)
+            .any(|caps| is_real_key_assignment_secret(&caps))
 }
 
 /// Redact only real assignment secrets in `text`.
+///
+/// The bearer pass runs before the key-assignment pass so exempt bearer prose
+/// leaves the trailing `token:`/`secret` key visible to the key pass, while a
+/// nested `token: Bearer <value>` is redacted as a bearer secret first and then
+/// collapsed by the key pass.
 fn redact_assignments(text: &str) -> String {
-    patterns().secrets[1]
+    let after_bearer = bearer_assignment_pattern()
         .replace_all(text, |caps: &regex::Captures<'_>| {
-            if is_real_assignment_secret(caps) {
+            if is_real_bearer_secret(caps) {
+                "[REDACTED]".to_string()
+            } else {
+                caps[0].to_string()
+            }
+        })
+        .into_owned();
+    key_assignment_pattern()
+        .replace_all(&after_bearer, |caps: &regex::Captures<'_>| {
+            if is_real_key_assignment_secret(caps) {
                 "[REDACTED]".to_string()
             } else {
                 caps[0].to_string()
@@ -589,6 +635,7 @@ mod tests {
             "Bearer token;",
             "bearer webhook",
             "Use bearer tokens in the header",
+            "bearer token: src/lib/server/db/schema.ts:710-778",
             "token: src/lib/server/db/schema.ts:710-778",
             "token: src/lib/server/db/schema.ts:710",
             "token: src/lib/server/db/schema.ts#L710-L778",
@@ -608,6 +655,11 @@ mod tests {
             ("Bearer <token>", "<token>"),
             ("bearer: tokens", "tokens"),
             ("token: abcdef123", "abcdef123"),
+            ("bearer token: abcdef123", "abcdef123"),
+            ("Bearer secret: supersecret1", "supersecret1"),
+            ("bearer secret = supersecret1", "supersecret1"),
+            ("token: Bearer abcdefgh", "abcdefgh"),
+            ("token: src/.ts", "src/.ts"),
             ("token=src/lib/server/db/schema.ts", "schema.ts"),
             ("token: keys/prod.pem", "prod.pem"),
             ("token: /Users/alice/schema.ts", "alice"),

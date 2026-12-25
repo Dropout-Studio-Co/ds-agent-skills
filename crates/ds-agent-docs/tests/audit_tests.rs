@@ -1158,11 +1158,16 @@ fn bun_fmt_and_check_builtins_are_not_stale() {
     );
     fixture.write(
         "AGENTS.md",
-        "# Notes\n\n```sh\nbun fmt\nbun fmt --check\nbun check\nbun run fmt\nbun run check\nbun nope\npnpm fmt\nyarn check\n```\n\nRun `bun fmt` before merging.\n",
+        "# Notes\n\n```sh\nbun fmt\nbun fmt --check\nbun check\nbun check --no-script\nbun run fmt\nbun run check\nbun nope\npnpm fmt\nyarn check\n```\n\nRun `bun fmt` and `bun check` before merging.\n",
     );
     fixture.commit();
     let stale = stale_refs(&fixture.ok_audit(&[]));
-    for good in ["bun fmt", "bun fmt --check", "bun check"] {
+    for good in [
+        "bun fmt",
+        "bun fmt --check",
+        "bun check",
+        "bun check --no-script",
+    ] {
         assert!(!stale.contains(&good.to_string()), "{good} in {stale:?}");
     }
     for bad in [
@@ -1188,7 +1193,7 @@ fn hygiene_ignores_bearer_prose_and_source_citations() {
     );
     fixture.write(
         ".claude/rules/real.md",
-        "Authorization: Bearer abcdefgh\ntoken: abcdef123\n",
+        "Authorization: Bearer abcdefgh\ntoken: abcdef123\nbearer token: abcdef123\nBearer secret: supersecret1\nbearer secret = supersecret1\ntoken: src/.ts\n",
     );
     fixture.commit();
     let hits = fixture.ok_audit(&[])["hygiene"]["redaction_hits"].clone();
@@ -1203,10 +1208,13 @@ fn hygiene_ignores_bearer_prose_and_source_citations() {
         .iter()
         .filter(|hit| hit["file"] == ".claude/rules/real.md")
         .collect();
-    assert_eq!(real.len(), 2, "{hits}");
+    assert_eq!(real.len(), 6, "{hits}");
     for hit in real {
         let text = hit["redacted"].as_str().expect("redacted text");
         assert!(text.contains("[REDACTED]"), "{text}");
+        for literal in ["abcdefgh", "abcdef123", "supersecret1", "src/.ts"] {
+            assert!(!text.contains(literal), "{text} leaked {literal}");
+        }
     }
 }
 
