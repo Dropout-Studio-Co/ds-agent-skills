@@ -161,3 +161,25 @@ Contract 8 adds `gate.sh --from-child` (reads a completed child from T3 Code), `
 ## Gate eval set
 
 The review and plan gate eval set lives in `skills/ds-dev-protocol/evals/` (`README.md` there: fixtures, staging, recording, scoring). It stays off the gate path: `scripts/`, the briefs and the schemas never read it. `evals/fixture-check.sh` proves all eight fixtures and runs their suites; `ds-skills evals --evals-dir skills/ds-dev-protocol/evals build-fixtures --check` with `evals/inputs.sha256` binds the fixture bytes; `evals/run.sh` stages a fixture outside the repository, records through `gate.sh --record` and scores through `ds-skills evals score` against `evals/rubric.json`. Rescore after any change to `review-gate-brief.md`, `plan-gate-brief.md`, `plan-schema.json` or `review-schema.json`, and record one row per run in `~/.local/state/review-metrics/evals.jsonl`.
+
+## Blast-Radius & Risk-Tiered Verification Matrix
+
+Choose local verification from the exact changed surface and risk tier—never run cold full-repo suites, builds, or E2E locally when targeted/changed-scope checks prove the diff and PR CI owns full verification.
+
+| Change class | Exact minimum-sufficient local checks | Explicit skip rules (when PR CI covers full suite) | Escalation triggers (force broader check) |
+| --- | --- | --- | --- |
+| Docs / Markdown / comments / `.trail/learnings/` | Formatter on changed files only (`check:changed` or `fmt --check`) | Skip `svelte-check`, `eslint`, `oxlint`, `vitest`, `build`, E2E, `cf-typegen` | Any executable code block, hook, or `routing.json` edit |
+| Styles / CSS-only (`.css`, `.scss`) | Formatter on changed files; visual/contrast check if layout/tokens touched | Skip `svelte-check`, `oxlint`, `vitest`, `build`, `test:types` | Token/theme/DS manifest edit -> run DS parity + contrast check |
+| Test-only (`tests/`, `e2e/`, `*.test.*`) | Formatter + cached lint on changed files + `test:types` + targeted run of changed test files | Skip `svelte-check` (app), `build`, unrelated test suites | Test helper/stub/config (`vitest.config.*`, `tests/stubs/`) -> run affected suite |
+| Isolated unit / single module | `check:changed` (fmt + cached lint + `svelte-check` if `.svelte`/types + `vitest related --run --bail=1`) | Skip full `vitest run`, `vite build`, full Playwright E2E | Shared utility with wide callers (`trail callers`) -> run full unit suite |
+| App / UI component / route | `check:changed` + targeted component/route tests + affected responsive/a11y check | Skip unrelated worker/DB tests and full E2E when PR CI runs them | Route add/remove/rename -> route inventory test; UI overhaul -> Lighthouse/browser check |
+| Shared lib / API / schema / config / build | `check:changed` + affected unit/worker tests + `build` (if bundle/adapter/config touched) | Skip full E2E locally if PR CI runs it | Auth/OAuth/caching/ETag/routing/headers -> targeted behavioral + contract test required |
+| High-tier (auth, tenancy, billing, migrations, secrets, CI/infra) | Full `check:changed` + targeted worker/D1/auth/contract tests + `db:check` (if migrations) + `build` if runtime/bundle touched | Never skip security/contract tests; never weaken CI gates | Any runtime/auth/billing regression class -> add failing-first integration test |
+
+### AI-native compact verification & zero context bloat
+
+- **Always wrap Conductor verification commands in `ds-skills verify`:** `ds-skills verify --evid "$EVID" --step <name> -- <cmd>`. Passing runs print one line (`verify <step>: exit 0 ... log=...`) instead of dumping 5–50 KB of passing noise into LLM context; failures print only the bounded tail while the full log stays in `EVID/verify-<step>.log`.
+- **Fail-fast & compact test runners:** prefer `check:changed`, `--bail=1`, `--reporter=dot`, and cached ESLint (`--cache`) so feedback stops on the first failure with minimal tokens.
+- **Cross-agent deduplication (diff-hash ownership):** one owner verifies each exact `HEAD` SHA. After the Conductor records passing `ds-skills verify` outputs bound to `HEAD` in `EVID/`, reviewers (`gate.sh` and clean-context review) inspect the diff and recorded SHA-bound proof rather than blindly re-running identical full suites on the same unchanged SHA; reviewers run targeted commands only if proof is missing, stale (SHA mismatch), or to reproduce a concrete finding.
+- **Delta rounds (`fix-review-*`, `polish-nits`):** re-run `check:changed` (changed files + related tests) rather than cold full suites unless the fix touched shared/High-tier/build surfaces.
+- **Runtime hygiene & EVID retention:** leave zero background servers/browsers/watchers running; use unique per-run temp dirs/ports with teardown traps; at Step 9 close-out, prune completed/merged EVID directories older than 14 days (especially bulky `*-main.events` and `*-export.json` files) while keeping active/blocked EVIDs intact.

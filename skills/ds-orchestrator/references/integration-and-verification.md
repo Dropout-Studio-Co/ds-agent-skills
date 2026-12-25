@@ -48,14 +48,14 @@ On any trip: write exact raw output to an external evidence file, interrupt the 
 - **Dependency ordering:** integrate workstreams one at a time in the recorded dependency order onto the frozen base or current integration head. Never integrate in parallel.
 - **Rebase first:** rebase the workstream onto the current integration head and resolve conflicts only within the workstream's owned paths. Surface conflicts in locked hotspots to the parent.
 - **Conflict-marker scan:** run a conflict-marker scan for `<<<<<<<`, `=======` and `>>>>>>>` across the integrated diff before committing or merging anything.
-- **Full verification after every merge:** run the repository's full build/typecheck/lint/test suite after every merge, not a partial subset. Record raw commands and exit codes.
+- **Blast-radius verification after every merge:** run the repository's `check:changed` or risk-tiered verification matrix (matching the integrated diff's change class, escalating to full build/typecheck/lint/test only for shared/High-tier/build-surface merges) wrapped in `ds-skills verify` so passing logs stay 1 line and full proof lives in `EVID/verify-*.log`. Record exact `HEAD` SHA, commands, and exit codes.
 - **Abort on failure:** on a rebase conflict or post-merge verification failure, run `git rebase --abort` or reset the failed integration step, keep the child thread open with the exact error output, and never force-push or merge red.
 - **Never rewrite shared history:** no force-push, no hook-skipping flags, no silent history rewrite. The failed workstream stays open for a bounded remediation turn.
 
 ## 5. Clean-Context Verification
 
 - Spawn a fresh `delegate_task` or fresh child using the Clean-Context Review Brief in [`t3-primitives-and-templates.md`](t3-primitives-and-templates.md).
-- The reviewer has no writer conversation history; it reads the integrated diff, runs the full build/typecheck/lint/test suite, scans conflict markers, checks docs drift, and scans for secrets or home-directory paths.
+- The reviewer has no writer conversation history; it reads the integrated diff, verifies the recorded SHA-bound `ds-skills verify` proof against the exact `HEAD` SHA (never blindly re-running identical full suites on an already-verified unchanged SHA), runs targeted checks only when proof is missing, stale, or needed to reproduce a concrete finding, scans conflict markers, checks docs drift, and scans for secrets or home-directory paths.
 - The reviewer returns structured output through `t3_submit_output`. The parent records the raw commands and exit codes and never treats a reviewer summary without command proof as done.
 
 ## 6. Strict Settle Gate and Built-In `ds-settle-check`
