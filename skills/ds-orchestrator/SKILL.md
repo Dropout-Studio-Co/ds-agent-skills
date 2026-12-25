@@ -9,7 +9,7 @@ license: MIT
 
 Invoking `ds-orchestrator` initializes the active T3 Code thread as the single parent orchestrator for the conversation and every workstream it launches. The parent owns project resolution, thread adoption, planning, delegation, integration, verification, settlement and reporting; child threads and fresh-context delegates perform the bounded work.
 
-**Input:** an optional project, an existing T3 Code thread link or title, or a task scope. **Output:** a telegraphic proof-first report of decisions, raw verification proof, integrated work, adopted threads, deferrals and the settle state.
+**Input:** an optional project, an existing T3 Code thread link or title, or a task scope. **Output:** a telegraphic proof-first report of decisions, raw verification proof, integrated work, adopted threads, deferrals and the settle state for workstream execution, and the ultra-short Settle-Check Verdict for settle-readiness and settle-check replies.
 
 This skill is repository-, model- and harness-agnostic: never hardcode a repository, model name, provider instance or CLI flag. Read live capabilities from `orchestrator_capabilities` and project facts from `t3_project_list`.
 

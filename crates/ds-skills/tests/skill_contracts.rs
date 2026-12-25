@@ -2120,6 +2120,41 @@ fn orchestrator_skill_contract() {
         );
     }
 
+    // Polish nits: output summary and reference summary cover both reporting contracts.
+    let output_line = body
+        .lines()
+        .find(|line| line.contains("**Output:**"))
+        .expect("SKILL.md must define the Output summary line");
+    for required in [
+        "telegraphic proof-first report",
+        "ultra-short Settle-Check Verdict",
+        "settle-readiness",
+        "settle-check replies",
+    ] {
+        assert!(
+            output_line
+                .to_lowercase()
+                .contains(&required.to_lowercase()),
+            "the Output summary line must mention {required}"
+        );
+    }
+    let primitives_intro = primitives
+        .lines()
+        .find(|line| line.contains("Reference for `ds-orchestrator`:"))
+        .expect("t3-primitives-and-templates.md must keep its opening reference summary");
+    for required in [
+        "child briefs",
+        "thread adoption",
+        "clean-context reviews",
+        "proof-first reports",
+        "settle-check verdicts",
+    ] {
+        assert!(
+            primitives_intro.contains(required),
+            "the opening reference summary must mention {required}"
+        );
+    }
+
     // README.md registration: count, Workflow & Sessions row, Good to Know T3 Code note.
     let repo = repo_root();
     let readme_text = read(&repo.join("README.md"));

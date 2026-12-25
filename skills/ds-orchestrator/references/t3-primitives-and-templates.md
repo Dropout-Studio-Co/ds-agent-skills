@@ -1,6 +1,6 @@
 # T3 Code Primitives and Templates
 
-Reference for `ds-orchestrator`: verified live T3 Code MCP primitives, repo-level T3 Code configuration, and reusable templates for child briefs, thread adoption, clean-context reviews and proof-first reports. Return to [`../SKILL.md`](../SKILL.md) for the parent lifecycle and to [`integration-and-verification.md`](integration-and-verification.md) for documentation verification, hygiene, circuit breakers, integration and the settle gate.
+Reference for `ds-orchestrator`: verified live T3 Code MCP primitives, repo-level T3 Code configuration, and reusable templates for child briefs, thread adoption, clean-context reviews, proof-first reports and settle-check verdicts. Return to [`../SKILL.md`](../SKILL.md) for the parent lifecycle and to [`integration-and-verification.md`](integration-and-verification.md) for documentation verification, hygiene, circuit breakers, integration and the settle gate.
 
 ## 1. Verified T3 Code MCP Primitives
 
