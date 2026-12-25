@@ -73,7 +73,7 @@ pub struct HygienePatterns {
     /// Email address.
     pub email: Regex,
     /// Candidate secret regexes: token prefixes and candidate `bearer`/`key: value`
-    /// assignments. The regexes match candidate assignments only; `has_hygiene_hit`
+    /// assignments. The regexes match candidate assignments; `has_hygiene_hit`
     /// and `redact` filter bearer prose and repo-path false positives before
     /// flagging or replacing them.
     pub secrets: [Regex; 2],
@@ -650,28 +650,35 @@ mod tests {
 
     #[test]
     fn redacts_real_assignment_secrets_even_mixed_with_exempt_text() {
-        for (sample, literal) in [
-            ("Authorization: Bearer abcdefgh", "abcdefgh"),
-            ("Bearer <token>", "<token>"),
-            ("bearer: tokens", "tokens"),
-            ("token: abcdef123", "abcdef123"),
-            ("bearer token: abcdef123", "abcdef123"),
-            ("Bearer secret: supersecret1", "supersecret1"),
-            ("bearer secret = supersecret1", "supersecret1"),
-            ("token: Bearer abcdefgh", "abcdefgh"),
-            ("token: src/.ts", "src/.ts"),
-            ("token=src/lib/server/db/schema.ts", "schema.ts"),
-            ("token: keys/prod.pem", "prod.pem"),
-            ("token: /Users/alice/schema.ts", "alice"),
-            ("token: src/a.ts:10 and token: abcdef123", "abcdef123"),
+        let cases: [(String, &str); 15] = [
+            ("Authorization: Bearer abcdefgh".to_string(), "abcdefgh"),
+            ("Bearer <token>".to_string(), "<token>"),
+            ("bearer: tokens".to_string(), "tokens"),
+            ("token: abcdef123".to_string(), "abcdef123"),
+            ("bearer token: abcdef123".to_string(), "abcdef123"),
+            ("Bearer secret: supersecret1".to_string(), "supersecret1"),
+            ("bearer secret = supersecret1".to_string(), "supersecret1"),
+            ("token: Bearer abcdefgh".to_string(), "abcdefgh"),
+            ("token: src/.ts".to_string(), "src/.ts"),
+            ("token=src/lib/server/db/schema.ts".to_string(), "schema.ts"),
+            ("token: keys/prod.pem".to_string(), "prod.pem"),
+            (format!("token: {}/alice/schema.ts", home_users()), "alice"),
             (
-                "bearer tokens with Authorization: Bearer abcdefgh",
+                "token: src/a.ts:10 and token: abcdef123".to_string(),
+                "abcdef123",
+            ),
+            (
+                "bearer tokens with Authorization: Bearer abcdefgh".to_string(),
                 "abcdefgh",
             ),
-            ("token: src/a.ts:10 and /Users/alice/secret", "alice"),
-        ] {
-            assert!(has_hygiene_hit(sample), "{sample:?} was not a hit");
-            let redacted = redact(sample);
+            (
+                format!("token: src/a.ts:10 and {}/alice/secret", home_users()),
+                "alice",
+            ),
+        ];
+        for (sample, literal) in cases {
+            assert!(has_hygiene_hit(&sample), "{sample:?} was not a hit");
+            let redacted = redact(&sample);
             assert!(
                 redacted.contains("[REDACTED]"),
                 "{sample:?} produced {redacted:?}"
