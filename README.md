@@ -1,6 +1,6 @@
 # ds-agent-skills
 
-A collection of 10 Dropout Studio (`ds-*`) skills for AI coding assistants (like Claude Code and OpenCode). Each skill works across web, mobile, native, desktop, TV, CLI, and backend projects — teaching your AI assistant how to handle a specific job from start to finish.
+A collection of 11 Dropout Studio (`ds-*`) skills for AI coding assistants (like Claude Code and OpenCode). Each skill works across web, mobile, native, desktop, TV, CLI, and backend projects — teaching your AI assistant how to handle a specific job from start to finish.
 
 > This is a personal workflow collection shared as-is, not a commercial product.
 
@@ -36,6 +36,7 @@ Once installed, type the phrase in the right column whenever you want to use a s
 | [`ds-dev-protocol`](skills/ds-dev-protocol/) | Runs a strict step-by-step plan, build, review, and merge workflow for coding tasks in T3 Code (Antigravity and OpenCode providers), with OpenCode for the implementer. | Runs automatically |
 | [`ds-handoff`](skills/ds-handoff/) | Produces a copyable session handoff (no args) or hands off and continues in a fresh session with a next-step directive (with args). | `/ds-handoff` or `/ds-handoff <next task>` (or `Safe Switch` when routed) |
 | [`ds-consolidate`](skills/ds-consolidate/) | Gathers unfinished work from all branches, copies, worktrees, stashes, and pull requests into the default branch, verifies everything is safe, and cleans up leftovers. | `consolidate` or `/ds-consolidate` |
+| [`ds-orchestrator`](skills/ds-orchestrator/) | Acts as the single parent orchestrator for T3 Code threads — resolves the project, adopts mentioned threads after verification, plans bounded workstreams, launches worktree-isolated child threads, and enforces proof-first integration and a strict settle gate. | `Run ds-orchestrator.` |
 
 ### UI & Design
 
@@ -63,6 +64,7 @@ Once installed, type the phrase in the right column whenever you want to use a s
 
 - **Updating packages:** `ds-deps-upgrade` only makes changes when you ask for it by name (`/ds-deps-upgrade`). If you casually ask to "update my dependencies," it will only show you a plan. You can also run `/ds-deps-upgrade plan` anytime to preview changes first.
 - **Using `ds-dev-protocol`:** All other skills work with whichever AI assistant you already use. `ds-dev-protocol` is the only one that needs extra tools signed in on your computer: T3 Code (Antigravity and OpenCode providers; gates run as T3 `delegate_task` children), GitHub CLI (`gh`) for pull requests and checks, and OpenCode (`opencode`) for the implementer route. If you don't use those, you can ignore or remove the `ds-dev-protocol` folder.
+- **Using `ds-orchestrator`:** `ds-orchestrator` runs as the parent orchestrator inside T3 Code, using T3 Code's orchestration MCP primitives to resolve projects, adopt mentioned threads, launch worktree-isolated child threads, and enforce integration, verification, and a strict settle gate. If you don't use T3 Code, you can ignore or remove the `ds-orchestrator` folder.
 
 ## License
 

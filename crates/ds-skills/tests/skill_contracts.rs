@@ -254,6 +254,7 @@ fn all_skills_follow_ds_naming_and_valid_frontmatter() {
         "ds-media-cleanup",
         "ds-storage-audit",
         "ds-mind-palace",
+        "ds-orchestrator",
     ]
     .into_iter()
     .collect();
@@ -293,6 +294,7 @@ fn all_non_exception_skills_are_model_and_harness_agnostic() {
         "ds-agent-docs",
         "ds-storage-audit",
         "ds-mind-palace",
+        "ds-orchestrator",
     ];
     let skills = skills_dir();
     for skill in non_exception {
@@ -649,7 +651,7 @@ fn mind_palace_skill_contract() {
 
     let repo = repo_root();
     let readme_text = read(&repo.join("README.md"));
-    assert!(readme_text.contains("A collection of 10 Dropout Studio"));
+    assert!(readme_text.contains("A collection of 11 Dropout Studio"));
     let maintenance = readme_text
         .split_once("### Maintenance & Docs")
         .expect("README.md needs a Maintenance & Docs section")
@@ -1200,7 +1202,7 @@ fn storage_audit_skill_contract() {
     let readme = repo_root.join("README.md");
     if readme.is_file() {
         let readme_text = read(&readme);
-        assert!(readme_text.contains("A collection of 10 Dropout Studio"));
+        assert!(readme_text.contains("A collection of 11 Dropout Studio"));
         // The install prompt stays idempotent: it derives the skill list from
         // `skills/` instead of hardcoding a fixed count.
         assert!(readme_text.contains("do not assume a fixed count"));
@@ -1525,4 +1527,364 @@ fn deps_upgrade_no_symlinks_inside_the_skill() {
             }
         }
     }
+}
+
+#[test]
+fn orchestrator_skill_contract() {
+    let skills = skills_dir();
+    let root = skills.join("ds-orchestrator");
+    let skill_md = root.join("SKILL.md");
+    assert!(
+        skill_md.is_file(),
+        "skills/ds-orchestrator/SKILL.md is missing"
+    );
+
+    let text = read(&skill_md);
+    assert!(text.starts_with("---\n"), "SKILL.md needs YAML frontmatter");
+    let sections: Vec<&str> = text.splitn(3, "---\n").collect();
+    assert_eq!(
+        sections.len(),
+        3,
+        "SKILL.md needs a closed YAML frontmatter block"
+    );
+    let front = sections[1];
+    let body = sections[2];
+    assert!(front.contains("name: ds-orchestrator\n"));
+    assert!(
+        Regex::new(r"(?m)^argument-hint:\s*\S")
+            .expect("argument-hint regex")
+            .is_match(front)
+    );
+    assert!(
+        Regex::new(r"(?m)^license:\s*MIT\s*$")
+            .expect("license regex")
+            .is_match(front)
+    );
+    let description = Regex::new(r"(?m)^description:\s*(.+)$")
+        .expect("description regex")
+        .captures(front)
+        .expect("description is required")
+        .get(1)
+        .expect("description group")
+        .as_str()
+        .trim()
+        .to_string();
+    assert!(!description.is_empty(), "description must not be empty");
+    assert!(
+        description.chars().count() <= 1024,
+        "description must stay under 1024 characters"
+    );
+    assert!(
+        !front.contains("disable-model-invocation"),
+        "orchestrator is model-invoked"
+    );
+    assert!(
+        body.lines().count() <= 500,
+        "SKILL.md body must stay under 500 lines"
+    );
+
+    // The skill is text-only: exactly three Markdown files, no symlink,
+    // script, manifest or binary anywhere below the skill root.
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut relative: Vec<String> = Vec::new();
+    let mut stack = vec![root.clone()];
+    while let Some(directory) = stack.pop() {
+        for entry in fs::read_dir(&directory).expect("skill directory") {
+            let entry = entry.expect("skill entry");
+            let path = entry.path();
+            assert!(
+                !is_symlink(&path),
+                "symlink inside the skill: {}",
+                path.display()
+            );
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "__pycache__" {
+                continue;
+            }
+            let meta = fs::metadata(&path).expect("metadata");
+            if meta.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            assert!(
+                meta.is_file() && name.ends_with(".md"),
+                "the skill must ship Markdown only: {}",
+                path.display()
+            );
+            relative.push(
+                path.strip_prefix(&root)
+                    .expect("skill-relative path")
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+            );
+            files.push(path);
+        }
+    }
+    relative.sort();
+    assert_eq!(
+        relative,
+        vec![
+            "SKILL.md",
+            "references/integration-and-verification.md",
+            "references/t3-primitives-and-templates.md",
+        ],
+        "the skill ships SKILL.md plus exactly the two reference files"
+    );
+
+    let skill_root = realpath(&root);
+    for path in &files {
+        let markdown = read(path);
+        for target in link_targets(&markdown) {
+            let resolved = realpath(&path.parent().expect("markdown parent").join(&target));
+            assert!(
+                resolved == skill_root || resolved.starts_with(&skill_root),
+                "{} links outside the skill: {target}",
+                path.display()
+            );
+            assert!(
+                resolved.exists(),
+                "{} has a broken link: {target}",
+                path.display()
+            );
+        }
+    }
+    for reference in [
+        "references/t3-primitives-and-templates.md",
+        "references/integration-and-verification.md",
+    ] {
+        assert!(
+            body.contains(reference),
+            "SKILL.md must disclose {reference}"
+        );
+    }
+
+    // The sync refuses to push home paths and token-like strings.
+    let leak = Regex::new(&format!(
+        "{}|/home/|~/|sk-ant-|ghp_|gho_|github_pat_|AKIA[0-9A-Z]{{16}}|xox[abpr]-|-----BEGIN [A-Z ]*PRIVATE KEY-----",
+        concat!("/", "Users/")
+    ))
+    .expect("leak regex");
+    for path in &files {
+        let content = read(path);
+        if let Some(found) = leak.find(&content) {
+            panic!(
+                "{} leaks a home path or secret-like value: {:?}",
+                path.strip_prefix(&skills).unwrap_or(path).display(),
+                found.as_str()
+            );
+        }
+    }
+
+    let primitives = read(&root.join("references/t3-primitives-and-templates.md"));
+    let integration = read(&root.join("references/integration-and-verification.md"));
+    let haystack = format!("{text}\n{primitives}\n{integration}");
+    let lower = haystack.to_lowercase();
+
+    // Parent-orchestrator initialization, deterministic lifecycle and the 10 rules.
+    for rule in [
+        "1. **Single parent orchestrator.**",
+        "2. **Automatic project resolution.**",
+        "3. **On-demand thread adoption.**",
+        "4. **Frozen base and bounded workstreams.**",
+        "5. **Isolated writers and fresh-context delegates.**",
+        "6. **Autonomous execution with circuit breakers.**",
+        "7. **Dual-state version-pinned documentation.**",
+        "8. **Runtime and worktree hygiene.**",
+        "9. **Serial rebase-then-verify integration.**",
+        "10. **Strict settle gate and proof-first reporting.**",
+    ] {
+        assert!(
+            body.contains(rule),
+            "SKILL.md must define the orchestration rule: {rule}"
+        );
+    }
+    for required in [
+        "t3_project_list",
+        "t3_thread_search",
+        "t3_thread_list",
+        "t3_thread_read",
+        "t3_thread_launch",
+        "t3_thread_send",
+        "delegate_task",
+        "t3_thread_organize",
+        "workspaceStrategy: worktree",
+        "action: settle",
+        "clientRequestId",
+    ] {
+        assert!(
+            haystack.contains(required),
+            "the skill must define the orchestration primitive or field: {required}"
+        );
+    }
+
+    // On-demand thread adoption verifies exact identity before enrolling.
+    for required in [
+        "exact title",
+        "threadid",
+        "projectid",
+        "workspace",
+        "verbatim",
+        "never touch unmentioned threads",
+        "candidate matches",
+        "raw command proof",
+        "doc drift",
+        "remediation turn",
+    ] {
+        assert!(
+            lower.contains(required),
+            "the skill must define the thread adoption invariant: {required}"
+        );
+    }
+
+    // Verified live T3 Code primitives and repo-level config.
+    for primitive in [
+        "t3_project_list",
+        "t3_thread_list",
+        "t3_thread_search",
+        "t3_thread_read",
+        "t3_thread_launch",
+        "t3_thread_send",
+        "t3_thread_wait",
+        "t3_thread_interrupt",
+        "t3_thread_update",
+        "t3_thread_organize",
+        "t3_worktree_handoff",
+        "delegate_task",
+        "task_status",
+        "task_cancel",
+        "t3_submit_output",
+        "orchestrator_capabilities",
+    ] {
+        assert!(
+            primitives.contains(primitive),
+            "t3-primitives-and-templates.md must document {primitive}"
+        );
+    }
+    for required in [
+        "runOnWorktreeCreate",
+        "runOnSettle",
+        "defaultThreadEnvMode",
+        ".worktreeinclude",
+        "Child Spawn Brief",
+        "Thread Adoption Verification",
+        "Clean-Context Review Brief",
+        "Telegraphic Proof-First Report",
+    ] {
+        assert!(
+            primitives.contains(required),
+            "t3-primitives-and-templates.md must define {required}"
+        );
+    }
+
+    // Dual-state docs verification, hygiene, breakers, integration and settle gate.
+    let integration_lower = integration.to_lowercase();
+    for required in [
+        "manifest/lockfile",
+        "pinned",
+        "doc drift",
+        "frozen install",
+        "port/db isolation",
+        "git worktree prune",
+        "3x identical error",
+        "3x repeated action",
+        "5 consecutive failures",
+        "turn/budget cap",
+        "human-only boundary",
+        "dependency ordering",
+        "conflict-marker",
+        "build/typecheck/lint/test",
+        "git rebase --abort",
+        "never force-push",
+        "0 active items",
+        "deferral log",
+    ] {
+        assert!(
+            integration_lower.contains(required),
+            "integration-and-verification.md must define {required}"
+        );
+    }
+
+    // Context/secret isolation, resume idempotency and untrusted external content.
+    for required in [
+        "external evidence",
+        "untrusted",
+        "secrets",
+        "resume/compaction",
+        "git worktree/branch",
+    ] {
+        assert!(
+            lower.contains(required),
+            "the skill must define the safety invariant: {required}"
+        );
+    }
+
+    // Repo-, model- and flag-agnostic: no hardcoded repository, model, or CLI flag.
+    for forbidden in [
+        "dropout-studio",
+        "dropout studio",
+        "beyourahi",
+        "horcrux",
+        "arkham",
+        "enscented",
+        "nordcycle",
+        "demo-store",
+        "opus",
+        "sonnet",
+        "haiku",
+        "deepseek",
+        "gemini",
+        "gpt",
+        "--effort",
+        "--no-verify",
+        "--dangerously-skip-permissions",
+        "--yolo",
+    ] {
+        assert!(
+            !lower.contains(forbidden),
+            "the skill must not hardcode {forbidden}"
+        );
+    }
+
+    // README.md registration: count, Workflow & Sessions row, Good to Know T3 Code note.
+    let repo = repo_root();
+    let readme_text = read(&repo.join("README.md"));
+    assert!(readme_text.contains("A collection of 11 Dropout Studio"));
+    let workflow = readme_text
+        .split_once("### Workflow & Sessions")
+        .expect("README.md needs a Workflow & Sessions section")
+        .1;
+    let workflow = workflow
+        .split_once("\n### ")
+        .map(|(section, _)| section)
+        .unwrap_or(workflow);
+    assert!(
+        workflow.contains("[`ds-orchestrator`](skills/ds-orchestrator/)"),
+        "README.md must register ds-orchestrator under Workflow & Sessions"
+    );
+    let good_to_know = readme_text
+        .split_once("### Good to Know")
+        .expect("README.md needs a Good to Know section")
+        .1;
+    let good_to_know = good_to_know
+        .split_once("\n## ")
+        .map(|(section, _)| section)
+        .unwrap_or(good_to_know);
+    assert!(
+        good_to_know.contains("T3 Code") && good_to_know.contains("ds-orchestrator"),
+        "README.md must note ds-orchestrator's T3 Code usage under Good to Know"
+    );
+
+    // AGENTS.md Layout registration.
+    let agents_text = read(&repo.join("AGENTS.md"));
+    let layout = agents_text
+        .split_once("## Layout")
+        .expect("AGENTS.md needs a Layout section")
+        .1;
+    let layout = layout
+        .split_once("## Invariants")
+        .map(|(section, _)| section)
+        .unwrap_or(layout);
+    assert!(layout.contains("skills/ds-orchestrator/"));
+    assert!(layout.contains("t3-primitives-and-templates.md"));
+    assert!(layout.contains("integration-and-verification.md"));
 }
