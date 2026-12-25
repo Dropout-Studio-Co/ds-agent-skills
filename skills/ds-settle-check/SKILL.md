@@ -1,13 +1,13 @@
 ---
 name: ds-settle-check
-description: Audit the current thread, workspace, and any linked parent/child threads for unfinished, partial, optional, or unverified work. Autonomously finish everything AI-doable in the current thread, re-verify, and return a very short, non-technical consolidated list of remaining items (or a single sentence confirming the thread can be settled). Trigger when the user invokes /ds-settle-check or asks whether a thread is complete or safe to settle.
+description: Audit the current thread, workspace, and any linked parent/child threads for unfinished, partial, optional, or unverified work. Autonomously finish everything AI-doable in the current thread, re-verify, and return a short, humanized, plain-English summary of anything still left (or confirm the thread is ready to settle). Trigger when the user invokes /ds-settle-check or asks whether a thread is complete or safe to settle.
 argument-hint: "Optional: audit-only (inspect and report without modifying files or running fixes)"
 license: MIT
 ---
 
 # Settle Check (Audit-and-Finish + Cross-Thread Rollup)
 
-Verify whether the current thread and its directly linked parent/child threads are 100% complete. Finish all remaining AI-doable work inside the current thread autonomously, inspect linked threads read-only, re-verify actual state, and output only a simple, non-technical list of any remaining items.
+Verify whether the current thread and its directly linked parent/child threads are 100% complete. Finish all remaining AI-doable work inside the current thread autonomously, inspect linked threads read-only, re-verify actual state, and give a short, humanized, plain-English summary of anything still left.
 
 ## Scope & Mode
 
@@ -16,7 +16,7 @@ Verify whether the current thread and its directly linked parent/child threads a
 - **Cross-thread boundary:**
   - Inspect directly linked parent, sibling, and child threads **read-only**—never edit files or execute work belonging to another thread (unless explicitly invoked from the parent orchestrator managing its own child threads).
   - Verify exact thread ID, title, project, and workspace before reading any linked thread. Never fuzzy-match or touch unrelated threads.
-  - If no linked threads exist, audit the current thread only. If cross-thread inspection tools are unavailable, include `Cross-thread check unavailable` as one plain bullet.
+  - If no linked threads exist, audit the current thread only. If cross-thread inspection tools are unavailable, note briefly in plain English that linked threads couldn't be checked.
 
 ## Execution Rules
 
@@ -38,8 +38,19 @@ Verify whether the current thread and its directly linked parent/child threads a
 
 ## Output Format
 
-Keep the response very short, concise, simplified, non-technical, and non-overwhelming. Zero bloat, zero technical jargon, zero recap of completed work, and zero preamble.
+Write like a clear, helpful human giving a quick status update—natural, complete sentences in everyday English. Keep it short, simplified, easy to scan, and non-overwhelming.
 
-- **If nothing remains anywhere:** Output **only** one short plain-English sentence saying nothing remains and the current thread can be settled (e.g., `Nothing remains across this thread or its linked threads—you can safely settle the current thread.`).
-- **If anything remains (including optional items, across the current, parent, or child threads):** Output **only** a single straight-up bullet list of all remaining items in simple, plain English—nothing else:
-  - `[Thread]` `[Required | Optional | Blocked]` Plain-English description of what remains.
+- **Avoid:** Robotic bracket tags (no `[Thread] [Required | Blocked]`), caveman shorthand, technical jargon (skip file paths, commands, and implementation trivia), fluff, or a recap of completed work.
+- **If nothing remains anywhere:** Give a short, natural 1–2 sentence confirmation that everything is done and verified, and the thread is safe to settle.
+  - *Example:* `Everything across this thread and its linked threads is finished and verified. You're good to settle this thread.`
+- **If anything remains (required, optional, or blocked across this thread or linked threads):**
+  1. Start with **one short, natural lead-in sentence** giving the verdict at a glance (e.g., `Not quite ready to settle yet—there are 2 things still left:` or `Almost done, just one thing waiting on you:`).
+  2. List each remaining item as a **short, plain-English bullet** (1 line where possible). Mention naturally if something is waiting on the user, optional, or lives in a linked thread—no rigid tags.
+  3. Only add a **short 1-line closing note** if it clarifies the next step (e.g., `Once that's handled, this thread is ready to settle.`). Skip it if the lead-in already says enough.
+  - *Example:*
+    ```text
+    Not quite ready to settle yet—2 things are still open:
+
+    - **Waiting on you:** Approve the domain transfer email so DNS can switch over.
+    - **In the Checkout thread (optional):** Show a confirmation message after a coupon is removed.
+    ```
