@@ -1787,7 +1787,8 @@ fn orchestrator_skill_contract() {
         "Rename a thread",
         "action: \"rename\"",
         "action: \"regenerate_title\"",
-        "never organization labels",
+        "never organization actions",
+        "organization actions (`pin`, `snooze`, `settle`, `archive`, `mark_unread`)",
         "Move this thread to a new git worktree and branch",
         "baseRef",
         "startFromOrigin",
@@ -1800,6 +1801,16 @@ fn orchestrator_skill_contract() {
             "t3-primitives-and-templates.md must describe the live primitive semantics: {required}"
         );
     }
+    assert!(
+        body.contains(
+            "organization actions (`pin`, `snooze`, `settle`, `archive`, `mark_unread`) belong to `t3_thread_organize`"
+        ),
+        "SKILL.md must route organization actions to t3_thread_organize"
+    );
+    assert!(
+        !body.contains("organization labels"),
+        "SKILL.md must not describe t3_thread_organize in terms of organization labels"
+    );
     for stale in [
         "Hand off worktree ownership between threads",
         "Update thread metadata such as title or organization labels",

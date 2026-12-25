@@ -16,8 +16,8 @@ Call these tools exactly as exposed by the live T3 Code MCP server; never invent
 | `t3_thread_send` | Send a follow-up or remediation turn to an existing child. | Always pass `clientRequestId`; never use it to replace fresh-context research or review delegates. |
 | `t3_thread_wait` | Wait for a child thread to reach a waiting or terminal state. | Use instead of sleep loops or busy polling. |
 | `t3_thread_interrupt` | Interrupt a running child thread turn. | Use when a circuit breaker trips or a child stalls. |
-| `t3_thread_update` | Rename a thread (`action: "rename"` with `title`) or regenerate its title (`action: "regenerate_title"`). | Only renames or regenerates the title; never organization labels (which belong to `t3_thread_organize`). Never send work or change code through it. |
-| `t3_thread_organize` | Organize parent and child items. | Call with `action: settle` only after the strict settle gate passes. |
+| `t3_thread_update` | Rename a thread (`action: "rename"` with `title`) or regenerate its title (`action: "regenerate_title"`). | Only renames or regenerates the title; never organization actions (`pin`, `snooze`, `settle`, `archive`, `mark_unread`), which belong to `t3_thread_organize`. Never send work or change code through it. |
+| `t3_thread_organize` | Organize parent and child items with `action`: `pin`, `unpin`, `snooze`, `unsnooze`, `settle`, `unsettle`, `archive`, `unarchive`, `mark_unread`. | Call with `action: settle` only after the strict settle gate passes. |
 | `t3_worktree_handoff` | Move this thread to a new git worktree and branch (`branch`, `baseRef`, `startFromOrigin`, `runSetupScript`). | Fails if the thread is already in a worktree and accepts no `threadId` or `worktreePath`. To bind an existing worktree for a newly launched thread, use `t3_thread_launch` with `workspaceStrategy: { type: "existing_worktree", worktreePath: "<path>" }`. |
 | `delegate_task` | Run fresh-context research or review. | Independent context per task; return structured output through `t3_submit_output`. |
 | `task_status` | Check a delegate task's status on demand. | Never busy-poll; check after a state change or completion. |
