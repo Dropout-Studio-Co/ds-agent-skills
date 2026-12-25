@@ -255,6 +255,7 @@ fn all_skills_follow_ds_naming_and_valid_frontmatter() {
         "ds-storage-audit",
         "ds-mind-palace",
         "ds-orchestrator",
+        "ds-settle-check",
     ]
     .into_iter()
     .collect();
@@ -295,6 +296,7 @@ fn all_non_exception_skills_are_model_and_harness_agnostic() {
         "ds-storage-audit",
         "ds-mind-palace",
         "ds-orchestrator",
+        "ds-settle-check",
     ];
     let skills = skills_dir();
     for skill in non_exception {
@@ -651,7 +653,7 @@ fn mind_palace_skill_contract() {
 
     let repo = repo_root();
     let readme_text = read(&repo.join("README.md"));
-    assert!(readme_text.contains("A collection of 11 Dropout Studio"));
+    assert!(readme_text.contains("A collection of 12 Dropout Studio"));
     let maintenance = readme_text
         .split_once("### Maintenance & Docs")
         .expect("README.md needs a Maintenance & Docs section")
@@ -1202,7 +1204,7 @@ fn storage_audit_skill_contract() {
     let readme = repo_root.join("README.md");
     if readme.is_file() {
         let readme_text = read(&readme);
-        assert!(readme_text.contains("A collection of 11 Dropout Studio"));
+        assert!(readme_text.contains("A collection of 12 Dropout Studio"));
         // The install prompt stays idempotent: it derives the skill list from
         // `skills/` instead of hardcoding a fixed count.
         assert!(readme_text.contains("do not assume a fixed count"));
@@ -2158,7 +2160,7 @@ fn orchestrator_skill_contract() {
     // README.md registration: count, Workflow & Sessions row, Good to Know T3 Code note.
     let repo = repo_root();
     let readme_text = read(&repo.join("README.md"));
-    assert!(readme_text.contains("A collection of 11 Dropout Studio"));
+    assert!(readme_text.contains("A collection of 12 Dropout Studio"));
     let workflow = readme_text
         .split_once("### Workflow & Sessions")
         .expect("README.md needs a Workflow & Sessions section")
@@ -2206,4 +2208,180 @@ fn orchestrator_skill_contract() {
     assert!(layout.contains("skills/ds-orchestrator/"));
     assert!(layout.contains("t3-primitives-and-templates.md"));
     assert!(layout.contains("integration-and-verification.md"));
+}
+
+#[test]
+fn settle_check_skill_contract() {
+    let skills = skills_dir();
+    let root = skills.join("ds-settle-check");
+    let skill_md = root.join("SKILL.md");
+    assert!(
+        skill_md.is_file(),
+        "skills/ds-settle-check/SKILL.md is missing"
+    );
+
+    let text = read(&skill_md);
+    assert!(text.starts_with("---\n"), "SKILL.md needs YAML frontmatter");
+    let sections: Vec<&str> = text.splitn(3, "---\n").collect();
+    assert_eq!(
+        sections.len(),
+        3,
+        "SKILL.md needs a closed YAML frontmatter block"
+    );
+    let front = sections[1];
+    let body = sections[2];
+    assert!(front.contains("name: ds-settle-check\n"));
+    assert!(
+        Regex::new(r"(?m)^argument-hint:\s*\S")
+            .expect("argument-hint regex")
+            .is_match(front)
+    );
+    assert!(
+        Regex::new(r"(?m)^license:\s*MIT\s*$")
+            .expect("license regex")
+            .is_match(front)
+    );
+    let description = Regex::new(r"(?m)^description:\s*(.+)$")
+        .expect("description regex")
+        .captures(front)
+        .expect("description is required")
+        .get(1)
+        .expect("description group")
+        .as_str()
+        .trim()
+        .to_string();
+    assert!(!description.is_empty(), "description must not be empty");
+    assert!(
+        description.chars().count() <= 1024,
+        "description must stay under 1024 characters"
+    );
+    assert!(
+        description.contains("/ds-settle-check"),
+        "description must name the /ds-settle-check slash invocation"
+    );
+    assert!(
+        !front.contains("disable-model-invocation"),
+        "ds-settle-check is model-invoked"
+    );
+    assert!(
+        body.lines().count() <= 500,
+        "SKILL.md body must stay under 500 lines"
+    );
+
+    // Text-only skill: SKILL.md only, no symlinks, no binaries or scripts.
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut relative: Vec<String> = Vec::new();
+    let mut stack = vec![root.clone()];
+    while let Some(directory) = stack.pop() {
+        for entry in fs::read_dir(&directory).expect("skill directory") {
+            let entry = entry.expect("skill entry");
+            let path = entry.path();
+            assert!(
+                !is_symlink(&path),
+                "symlink inside the skill: {}",
+                path.display()
+            );
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "__pycache__" {
+                continue;
+            }
+            let meta = fs::metadata(&path).expect("metadata");
+            if meta.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            assert!(
+                meta.is_file() && name.ends_with(".md"),
+                "the skill must ship Markdown only: {}",
+                path.display()
+            );
+            relative.push(
+                path.strip_prefix(&root)
+                    .expect("skill-relative path")
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+            );
+            files.push(path);
+        }
+    }
+    relative.sort();
+    assert_eq!(relative, vec!["SKILL.md"]);
+
+    // No home paths or secret-like values.
+    let leak = Regex::new(&format!(
+        "{}|/home/|sk-ant-|ghp_|gho_|github_pat_|AKIA[0-9A-Z]{{16}}|xox[abpr]-|-----BEGIN [A-Z ]*PRIVATE KEY-----",
+        concat!("/", "Users/")
+    ))
+    .expect("leak regex");
+    for path in &files {
+        let content = read(path);
+        if let Some(found) = leak.find(&content) {
+            panic!(
+                "{} leaks a home path or secret-like value: {:?}",
+                path.strip_prefix(&skills).unwrap_or(path).display(),
+                found.as_str()
+            );
+        }
+    }
+
+    // Core modes, cross-thread guardrails, autonomous completion, settle gate, and output contract.
+    let lower = text.to_lowercase();
+    for required in [
+        "audit-and-finish",
+        "audit-only",
+        "current thread only",
+        "read-only",
+        "exact thread id, title, project, and workspace",
+        "never fuzzy-match or touch unrelated threads",
+        "cross-thread check unavailable",
+        "git status",
+        "rather than trusting prior summaries",
+        "all optional, nice-to-have, and previously suggested items",
+        "without asking for confirmation or pausing",
+        "100% of items (required, optional, and human)",
+        "zero bloat, zero technical jargon, zero recap of completed work, and zero preamble",
+        "nothing remains across this thread or its linked threads—you can safely settle the current thread.",
+        "`[thread]` `[required | optional | blocked]` plain-english description of what remains.",
+    ] {
+        assert!(
+            lower.contains(required),
+            "ds-settle-check SKILL.md must define: {required}"
+        );
+    }
+
+    // README.md and AGENTS.md registration.
+    let repo = repo_root();
+    let readme_text = read(&repo.join("README.md"));
+    assert!(readme_text.contains("A collection of 12 Dropout Studio"));
+    let workflow = readme_text
+        .split_once("### Workflow & Sessions")
+        .expect("README.md needs a Workflow & Sessions section")
+        .1;
+    let workflow = workflow
+        .split_once("\n### ")
+        .map(|(section, _)| section)
+        .unwrap_or(workflow);
+    assert!(
+        workflow.contains("[`ds-settle-check`](skills/ds-settle-check/)"),
+        "README.md must register ds-settle-check under Workflow & Sessions"
+    );
+    let settle_row = workflow
+        .lines()
+        .find(|line| line.contains("[`ds-settle-check`](skills/ds-settle-check/)"))
+        .expect("README.md must register ds-settle-check under Workflow & Sessions");
+    assert!(
+        settle_row.contains("`/ds-settle-check` or `/ds-settle-check audit-only`"),
+        "the ds-settle-check row must show the slash invocation like its siblings"
+    );
+
+    let agents_text = read(&repo.join("AGENTS.md"));
+    let layout = agents_text
+        .split_once("## Layout")
+        .expect("AGENTS.md needs a Layout section")
+        .1;
+    let layout = layout
+        .split_once("## Invariants")
+        .map(|(section, _)| section)
+        .unwrap_or(layout);
+    assert!(layout.contains("skills/ds-settle-check/"));
 }
