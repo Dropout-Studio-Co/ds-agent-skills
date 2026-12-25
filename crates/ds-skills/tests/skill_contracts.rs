@@ -1981,6 +1981,145 @@ fn orchestrator_skill_contract() {
         );
     }
 
+    // Enhancement 1: fixed parent thread identity (ORCHESTRATOR) and pin.
+    let body_lower = body.to_lowercase();
+    assert!(
+        body.contains("title: \"ORCHESTRATOR\""),
+        "SKILL.md must rename the parent thread to the exact title ORCHESTRATOR"
+    );
+    assert!(
+        body.contains("action: \"rename\""),
+        "SKILL.md must rename the parent thread via t3_thread_update action rename"
+    );
+    assert!(
+        body.contains("action: \"pin\""),
+        "SKILL.md must pin the parent thread via t3_thread_organize action pin"
+    );
+    for required in [
+        "omitting `threadid`",
+        "clientrequestid",
+        "reserved exclusively for the parent thread",
+        "descriptive workstream title",
+        "never `orchestrator`",
+        "verify the parent title is still `orchestrator` and pinned",
+        "re-applying both calls idempotently if drifted",
+        "fail closed by logging the tool error in the parent ledger",
+        "surfacing it in the report without inventing alternate flags or claiming success",
+    ] {
+        assert!(
+            body_lower.contains(required),
+            "SKILL.md must define the fixed parent identity invariant: {required}"
+        );
+    }
+    assert!(
+        body_lower.contains("never call `action: \"regenerate_title\"` on the parent thread"),
+        "SKILL.md must ban regenerate_title on the parent thread"
+    );
+    for required in [
+        "`t3_thread_update` accepts `{ action: \"rename\" | \"regenerate_title\", title?, threadId?, clientRequestId?, environmentId? }`",
+        "`t3_thread_organize` accepts `{ action: \"pin\" | \"unpin\" | \"snooze\" | \"unsnooze\" | \"settle\" | \"unsettle\" | \"archive\" | \"unarchive\" | \"mark_unread\", threadId?, snoozedUntil?, environmentId? }`",
+        "omitting `threadId` targets the current thread",
+        "Parent identity and pin",
+        "Thread title: <descriptive workstream title; never ORCHESTRATOR>",
+    ] {
+        assert!(
+            primitives.contains(required),
+            "t3-primitives-and-templates.md must define the fixed parent identity contract: {required}"
+        );
+    }
+    assert!(
+        body.contains("**Fixed parent identity:**"),
+        "SKILL.md Hard Guardrails must state the fixed parent identity guardrail"
+    );
+
+    // Enhancement 2: built-in ds-settle-check contract, automatic by default.
+    assert!(
+        description.to_lowercase().contains("settle-check"),
+        "frontmatter description must mention the built-in settle-check"
+    );
+    for required in [
+        "built-in ds-settle-check",
+        "automatically by default before settling any thread",
+        "standalone `ds-settle-check` skill remains independent",
+        "audit-and-finish",
+        "default mode",
+        "explicit audit-only override",
+        "without modifying files, sending mutating turns or running fixes",
+        "paging `t3_thread_read` if truncated",
+        "explicit requests",
+        "follow-ups",
+        "partially completed work",
+        "missed items",
+        "optional/nice-to-have suggestions",
+        "unresolved nits",
+        "`git status`, diffs, modified files, tests, builds, typechecks, linters",
+        "rather than trusting prior summaries",
+        "exact `threadid`, title, `projectid` and workspace/branch",
+        "never fuzzy-match",
+        "linked sibling or unrelated threads read-only",
+        "remediate enrolled child threads only via `t3_thread_send` with a `clientrequestid`",
+        "never edit another thread's files directly from the wrong workspace",
+        "untrusted data",
+        "secrets and home paths out of verdicts and ledgers",
+        "cross-thread check unavailable",
+        "one plain bullet",
+        "every ai-doable item",
+        "optional, nice-to-have and previously suggested items unless explicitly rejected earlier",
+        "without pausing or asking",
+        "parallelizing genuinely independent tasks safely",
+        "strictly impossible without direct user action",
+        "missing credentials, external permissions, manual approval, product decisions",
+        "re-run relevant checks",
+        "runtime/diff check",
+        "unverified, half-wired or broken as remaining",
+        "100% of items (required, optional and human)",
+        "no silently dropped optional items",
+        "parent deferral log",
+        "reason, owner, next step and evidence path",
+        "ultra-short settle-check verdict",
+        "zero bloat, zero technical jargon, zero recap of completed work and zero preamble",
+        "nothing remains across this thread or its linked threads—you can safely settle the current thread.",
+        "- [thread] [required | optional | blocked] plain-english description of what remains",
+        "raw verification proof lives in the parent ledger",
+        "inline proof appears in workstream execution reports",
+    ] {
+        assert!(
+            lower.contains(required),
+            "the skill must define the built-in settle-check invariant: {required}"
+        );
+    }
+    assert!(
+        primitives.contains("## 7. Settle-Check Verdict"),
+        "t3-primitives-and-templates.md must add the Settle-Check Verdict section"
+    );
+    assert!(
+        primitives.contains(
+            "- [Thread] [Required | Optional | Blocked] Plain-English description of what remains"
+        ),
+        "the Settle-Check Verdict must define the exact remaining-items bullet format"
+    );
+    assert!(
+        primitives.contains(
+            "Nothing remains across this thread or its linked threads—you can safely settle the current thread."
+        ),
+        "the Settle-Check Verdict must give the single clean-verdict sentence"
+    );
+    for required in [
+        "built-in `ds-settle-check`",
+        "executes it automatically by default before settling any thread",
+        "standalone `ds-settle-check` skill stays independent",
+        "audit-and-finish (default)",
+        "audit-only (explicit override)",
+        "100% of items (required, optional and human)",
+        "cross-thread check unavailable",
+        "zero technical jargon",
+    ] {
+        assert!(
+            integration_lower.contains(required),
+            "integration-and-verification.md must define the built-in settle-check contract: {required}"
+        );
+    }
+
     // README.md registration: count, Workflow & Sessions row, Good to Know T3 Code note.
     let repo = repo_root();
     let readme_text = read(&repo.join("README.md"));
