@@ -100,6 +100,7 @@ skills/ds-ui-overhaul/             SKILL.md, task-profile.json, references/ (pla
 skills/ds-media-cleanup/           SKILL.md, references/ (naming-and-jargon.md)
 skills/ds-storage-audit/           SKILL.md, references/ (os-locations.md, safety-classification.md)
 skills/ds-orchestrator/            SKILL.md, references/ (t3-primitives-and-templates.md, integration-and-verification.md)
+skills/ds-settle-check/            SKILL.md
 crates/ds-agent-docs/             Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, audit/, collect/,
                           git.rs, redact.rs, repo.rs)
 crates/ds-skills/                Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, pyjson.rs, pytext.rs,

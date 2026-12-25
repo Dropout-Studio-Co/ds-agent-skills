@@ -1,6 +1,6 @@
 # ds-agent-skills
 
-A collection of 11 Dropout Studio (`ds-*`) skills for AI coding assistants (like Claude Code and OpenCode). Each skill works across web, mobile, native, desktop, TV, CLI, and backend projects — teaching your AI assistant how to handle a specific job from start to finish.
+A collection of 12 Dropout Studio (`ds-*`) skills for AI coding assistants (like Claude Code and OpenCode). Each skill works across web, mobile, native, desktop, TV, CLI, and backend projects — teaching your AI assistant how to handle a specific job from start to finish.
 
 > This is a personal workflow collection shared as-is, not a commercial product.
 
@@ -37,6 +37,7 @@ Once installed, type the phrase in the right column whenever you want to use a s
 | [`ds-handoff`](skills/ds-handoff/) | Produces a copyable session handoff (no args) or hands off and continues in a fresh session with a next-step directive (with args). | `/ds-handoff` or `/ds-handoff <next task>` (or `Safe Switch` when routed) |
 | [`ds-consolidate`](skills/ds-consolidate/) | Gathers unfinished work from all branches, copies, worktrees, stashes, and pull requests into the default branch, verifies everything is safe, and cleans up leftovers. | `consolidate` or `/ds-consolidate` |
 | [`ds-orchestrator`](skills/ds-orchestrator/) | Acts as the single parent orchestrator for T3 Code threads — resolves the project, adopts mentioned threads after verification, plans bounded workstreams, launches worktree-isolated child threads, and enforces proof-first integration and a strict settle gate. | `Run ds-orchestrator.` |
+| [`ds-settle-check`](skills/ds-settle-check/) | Audits the current thread, workspace, and linked parent/child threads for unfinished, partial, optional, or unverified work, finishes all AI-doable items in the current thread, re-verifies, and returns an ultra-short remaining list or settle confirmation. | `/ds-settle-check` or `/ds-settle-check audit-only` |
 
 ### UI & Design
 
