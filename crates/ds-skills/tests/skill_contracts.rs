@@ -1707,7 +1707,8 @@ fn orchestrator_skill_contract() {
         "t3_thread_send",
         "delegate_task",
         "t3_thread_organize",
-        "workspaceStrategy: worktree",
+        "workspaceStrategy: { type: \"worktree\" }",
+        "workspaceStrategy: { type: \"existing_worktree\", worktreePath: \"<path>\" }",
         "action: settle",
         "clientRequestId",
     ] {
@@ -1716,6 +1717,10 @@ fn orchestrator_skill_contract() {
             "the skill must define the orchestration primitive or field: {required}"
         );
     }
+    assert!(
+        !haystack.contains("workspaceStrategy: worktree"),
+        "the skill must use the object workspaceStrategy schema, never a bare worktree string"
+    );
 
     // On-demand thread adoption verifies exact identity before enrolling.
     for required in [
@@ -1773,6 +1778,35 @@ fn orchestrator_skill_contract() {
         assert!(
             primitives.contains(required),
             "t3-primitives-and-templates.md must define {required}"
+        );
+    }
+
+    // Live tool semantics: t3_thread_update only renames or regenerates a
+    // title, and t3_worktree_handoff moves this thread to a new worktree.
+    for required in [
+        "Rename a thread",
+        "action: \"rename\"",
+        "action: \"regenerate_title\"",
+        "never organization labels",
+        "Move this thread to a new git worktree and branch",
+        "baseRef",
+        "startFromOrigin",
+        "runSetupScript",
+        "Fails if the thread is already in a worktree",
+        "accepts no `threadId` or `worktreePath`",
+    ] {
+        assert!(
+            primitives.contains(required),
+            "t3-primitives-and-templates.md must describe the live primitive semantics: {required}"
+        );
+    }
+    for stale in [
+        "Hand off worktree ownership between threads",
+        "Update thread metadata such as title or organization labels",
+    ] {
+        assert!(
+            !primitives.contains(stale),
+            "t3-primitives-and-templates.md must not claim stale primitive semantics: {stale}"
         );
     }
 
@@ -1963,6 +1997,15 @@ fn orchestrator_skill_contract() {
     assert!(
         good_to_know.contains("T3 Code") && good_to_know.contains("ds-orchestrator"),
         "README.md must note ds-orchestrator's T3 Code usage under Good to Know"
+    );
+    assert!(
+        good_to_know.contains("Skills other than `ds-dev-protocol` and `ds-orchestrator`"),
+        "README.md must not claim ds-dev-protocol is the only T3 Code skill"
+    );
+    assert!(
+        !good_to_know
+            .contains("All other skills work with whichever AI assistant you already use."),
+        "README.md must not contradict ds-orchestrator requiring T3 Code"
     );
 
     // AGENTS.md Layout registration.

@@ -63,7 +63,7 @@ Once installed, type the phrase in the right column whenever you want to use a s
 ### Good to Know
 
 - **Updating packages:** `ds-deps-upgrade` only makes changes when you ask for it by name (`/ds-deps-upgrade`). If you casually ask to "update my dependencies," it will only show you a plan. You can also run `/ds-deps-upgrade plan` anytime to preview changes first.
-- **Using `ds-dev-protocol`:** All other skills work with whichever AI assistant you already use. `ds-dev-protocol` is the only one that needs extra tools signed in on your computer: T3 Code (Antigravity and OpenCode providers; gates run as T3 `delegate_task` children), GitHub CLI (`gh`) for pull requests and checks, and OpenCode (`opencode`) for the implementer route. If you don't use those, you can ignore or remove the `ds-dev-protocol` folder.
+- **Using `ds-dev-protocol`:** Skills other than `ds-dev-protocol` and `ds-orchestrator` work with whichever AI assistant you already use. `ds-dev-protocol` needs extra tools signed in on your computer: T3 Code (Antigravity and OpenCode providers; gates run as T3 `delegate_task` children), GitHub CLI (`gh`) for pull requests and checks, and OpenCode (`opencode`) for the implementer route. If you don't use those, you can ignore or remove the `ds-dev-protocol` folder.
 - **Using `ds-orchestrator`:** `ds-orchestrator` runs as the parent orchestrator inside T3 Code, using T3 Code's orchestration MCP primitives to resolve projects, adopt mentioned threads, launch worktree-isolated child threads, and enforce integration, verification, and a strict settle gate. If you don't use T3 Code, you can ignore or remove the `ds-orchestrator` folder.
 
 ## License
