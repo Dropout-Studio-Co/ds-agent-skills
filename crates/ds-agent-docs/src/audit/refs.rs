@@ -81,7 +81,7 @@ const PKG_BUILTINS: [&str; 45] = [
 ];
 
 /// Bun subcommands that are built in rather than manifest scripts.
-const BUN_BUILTINS: [&str; 3] = ["test", "build", "repl"];
+const BUN_BUILTINS: [&str; 5] = ["test", "build", "repl", "fmt", "check"];
 
 /// Interpreters whose first file argument is a script reference.
 const SCRIPT_RUNNERS: [&str; 11] = [

@@ -1150,6 +1150,67 @@ fn bun_builtin_test_and_eval_flags_are_not_stale() {
 }
 
 #[test]
+fn bun_fmt_and_check_builtins_are_not_stale() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "package.json",
+        "{\"name\": \"fixture\", \"scripts\": {\"lint\": \"echo ok\"}}\n",
+    );
+    fixture.write(
+        "AGENTS.md",
+        "# Notes\n\n```sh\nbun fmt\nbun fmt --check\nbun check\nbun run fmt\nbun run check\nbun nope\npnpm fmt\nyarn check\n```\n\nRun `bun fmt` before merging.\n",
+    );
+    fixture.commit();
+    let stale = stale_refs(&fixture.ok_audit(&[]));
+    for good in ["bun fmt", "bun fmt --check", "bun check"] {
+        assert!(!stale.contains(&good.to_string()), "{good} in {stale:?}");
+    }
+    for bad in [
+        "bun run fmt",
+        "bun run check",
+        "bun nope",
+        "pnpm fmt",
+        "yarn check",
+    ] {
+        assert!(
+            stale.contains(&bad.to_string()),
+            "{bad} missing from {stale:?}"
+        );
+    }
+}
+
+#[test]
+fn hygiene_ignores_bearer_prose_and_source_citations() {
+    let fixture = Fixture::new();
+    fixture.write(
+        ".claude/rules/prose.md",
+        "Use bearer tokens in the Authorization header.\nSend bearer tokens, then Bearer token; for bearer webhook flows.\nSee `token: src/lib/server/db/schema.ts:710-778` and token: src/lib/server/db/schema.ts:710-778.\n",
+    );
+    fixture.write(
+        ".claude/rules/real.md",
+        "Authorization: Bearer abcdefgh\ntoken: abcdef123\n",
+    );
+    fixture.commit();
+    let hits = fixture.ok_audit(&[])["hygiene"]["redaction_hits"].clone();
+    let array = hits.as_array().expect("hits array");
+    assert!(
+        !array
+            .iter()
+            .any(|hit| hit["file"] == ".claude/rules/prose.md"),
+        "{hits}"
+    );
+    let real: Vec<&Value> = array
+        .iter()
+        .filter(|hit| hit["file"] == ".claude/rules/real.md")
+        .collect();
+    assert_eq!(real.len(), 2, "{hits}");
+    for hit in real {
+        let text = hit["redacted"].as_str().expect("redacted text");
+        assert!(text.contains("[REDACTED]"), "{text}");
+    }
+}
+
+#[test]
 fn docs_coverage_reports_manifests_and_gaps() {
     let fixture = Fixture::new();
     fixture.write("package.json", "{\"name\": \"fixture\", \"scripts\": {}}\n");

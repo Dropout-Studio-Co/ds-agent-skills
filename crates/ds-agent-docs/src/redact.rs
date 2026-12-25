@@ -65,7 +65,7 @@ pub struct HygienePatterns {
     pub url_credentials: Regex,
     /// Email address.
     pub email: Regex,
-    /// Token-shaped secrets and `bearer`/`key: value` assignments.
+    /// Token-shaped secrets and real `bearer`/`key: value` assignments.
     pub secrets: [Regex; 2],
 }
 
@@ -83,8 +83,8 @@ impl HygienePatterns {
         alternatives.push("AIza[0-9A-Za-z_-]{30,}".to_string());
         let secrets_primary = format!("(^|[^A-Za-z0-9_-])({})", alternatives.join("|"));
         let secrets_assignment = concat!(
-            r"(?i)(?:\bbearer(?:\s*[:=]\s*|\s+)\S{6,}",
-            r"|\b(?:token|password|passwd|secret|api[_-]?key)\b\s*[:=]\s*\S{6,})"
+            r"(?i)(?:\b(bearer)(\s*[:=]\s*|\s+)(\S{6,})",
+            r"|\b(token|password|passwd|secret|api[_-]?key)\b(\s*[:=]\s*)(\S{6,}))"
         )
         .to_string();
         let pem_key = format!(
@@ -115,6 +115,200 @@ pub fn patterns() -> &'static HygienePatterns {
     PATTERNS.get_or_init(HygienePatterns::build)
 }
 
+/// Common auth/docs prose nouns that follow `bearer` in English text.
+const BEARER_PROSE_WORDS: [&str; 67] = [
+    "token",
+    "tokens",
+    "webhook",
+    "webhooks",
+    "auth",
+    "authentication",
+    "authorization",
+    "header",
+    "headers",
+    "credential",
+    "credentials",
+    "scheme",
+    "schemes",
+    "string",
+    "strings",
+    "value",
+    "values",
+    "prefix",
+    "prefixes",
+    "format",
+    "formats",
+    "flow",
+    "flows",
+    "grant",
+    "grants",
+    "access",
+    "session",
+    "sessions",
+    "request",
+    "requests",
+    "middleware",
+    "strategy",
+    "mechanism",
+    "validation",
+    "verification",
+    "extraction",
+    "parsing",
+    "check",
+    "checks",
+    "guard",
+    "guards",
+    "mode",
+    "modes",
+    "type",
+    "types",
+    "field",
+    "fields",
+    "claim",
+    "claims",
+    "scope",
+    "scopes",
+    "secret",
+    "secrets",
+    "key",
+    "keys",
+    "client",
+    "clients",
+    "server",
+    "endpoint",
+    "endpoints",
+    "route",
+    "routes",
+    "payload",
+    "signature",
+    "refresh",
+    "rotation",
+    "revocation",
+];
+
+/// Prose punctuation trimmed around a word following `bearer`; `<` and `>`
+/// are deliberately absent so placeholders like `Bearer <token>` stay secret.
+const BEARER_PROSE_PUNCTUATION: [char; 17] = [
+    ',', ';', '.', ':', '!', '?', ')', ']', '}', '(', '[', '{', '"', '\'', '`', '*', '_',
+];
+
+/// Non-secret source, doc and config extensions accepted in repo citations.
+const REPO_FILE_EXTENSIONS: [&str; 30] = [
+    ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".svelte", ".py", ".go", ".rb", ".php",
+    ".sql", ".json", ".jsonc", ".yaml", ".yml", ".toml", ".md", ".mdx", ".sh", ".bash", ".zsh",
+    ".css", ".html", ".xml", ".txt", ".cfg", ".ini", ".mdc",
+];
+
+/// Quotes/backticks trimmed around a repo path citation.
+const PATH_QUOTES: [char; 3] = ['`', '"', '\''];
+
+/// Trailing punctuation trimmed from a repo path citation.
+const PATH_TRAILING_PUNCTUATION: [char; 8] = [',', ';', '.', ')', ']', '}', '`', '"'];
+
+/// Trailing line, column or range suffix on a repo path citation.
+fn repo_line_suffix() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(r"(?i)(?::\d+(?:[-:]\d+)?|#L\d+(?:-L\d+)?)$")
+            .expect("repo line suffix pattern must compile")
+    })
+}
+
+/// True when `value` is a common English prose word after a bare `bearer`.
+fn is_bearer_prose_word(value: &str) -> bool {
+    let trimmed = value.trim_matches(|character| BEARER_PROSE_PUNCTUATION.contains(&character));
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    BEARER_PROSE_WORDS.contains(&lower.as_str())
+}
+
+/// True when `value` is a safe repository-relative source/doc/config path citation.
+fn is_repo_file_path(value: &str) -> bool {
+    let mut trimmed = value;
+    loop {
+        let previous = trimmed;
+        trimmed = trimmed.trim_matches(|character| PATH_QUOTES.contains(&character));
+        trimmed =
+            trimmed.trim_end_matches(|character| PATH_TRAILING_PUNCTUATION.contains(&character));
+        if trimmed == previous {
+            break;
+        }
+    }
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('~')
+        || trimmed.contains("://")
+        || trimmed.contains('@')
+    {
+        return false;
+    }
+    let without_suffix = repo_line_suffix().replace(trimmed, "");
+    if !without_suffix.contains('/') {
+        return false;
+    }
+    let mut segments = without_suffix.split('/');
+    let mut leaf = "";
+    for segment in &mut segments {
+        if segment.is_empty()
+            || segment == ".."
+            || !segment.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-')
+            })
+        {
+            return false;
+        }
+        leaf = segment;
+    }
+    let lower = leaf.to_ascii_lowercase();
+    REPO_FILE_EXTENSIONS
+        .iter()
+        .any(|extension| lower.ends_with(extension))
+}
+
+/// Single source of truth for whether an assignment match is a real secret.
+///
+/// Exempts bare `bearer` prose nouns and `key: path` repo file citations;
+/// everything else, including malformed captures, fails closed as a secret.
+fn is_real_assignment_secret(caps: &regex::Captures<'_>) -> bool {
+    if let (Some(_bearer), Some(sep), Some(value)) = (caps.get(1), caps.get(2), caps.get(3)) {
+        let sep = sep.as_str();
+        if !sep.contains(':') && !sep.contains('=') && is_bearer_prose_word(value.as_str()) {
+            return false;
+        }
+        return true;
+    }
+    if let (Some(_key), Some(sep), Some(value)) = (caps.get(4), caps.get(5), caps.get(6)) {
+        let sep = sep.as_str();
+        if sep.contains(':') && !sep.contains('=') && is_repo_file_path(value.as_str()) {
+            return false;
+        }
+        return true;
+    }
+    true
+}
+
+/// True when `line` carries a real assignment secret.
+fn has_assignment_secret(line: &str) -> bool {
+    patterns().secrets[1]
+        .captures_iter(line)
+        .any(|caps| is_real_assignment_secret(&caps))
+}
+
+/// Redact only real assignment secrets in `text`.
+fn redact_assignments(text: &str) -> String {
+    patterns().secrets[1]
+        .replace_all(text, |caps: &regex::Captures<'_>| {
+            if is_real_assignment_secret(caps) {
+                "[REDACTED]".to_string()
+            } else {
+                caps[0].to_string()
+            }
+        })
+        .into_owned()
+}
+
 /// True when `line` carries a secret, an embedded URL credential, a JWT, a PEM
 /// private key or a home path. Email addresses are intentionally not hygiene
 /// hits (they are redacted in output but not flagged as files to fix).
@@ -124,10 +318,8 @@ pub fn has_hygiene_hit(line: &str) -> bool {
         || patterns.pem_key.is_match(line)
         || patterns.jwt.is_match(line)
         || patterns.url_credentials.is_match(line)
-        || patterns
-            .secrets
-            .iter()
-            .any(|pattern| pattern.is_match(line))
+        || patterns.secrets[0].is_match(line)
+        || has_assignment_secret(line)
 }
 
 /// Replace every match, repeating until the text stops changing.
@@ -162,7 +354,7 @@ pub fn redact(value: &str) -> String {
         .into_owned();
     text = patterns.email.replace_all(&text, "[REDACTED]").into_owned();
     text = replace_until_stable(&patterns.secrets[0], &text, "${1}[REDACTED]");
-    text = replace_until_stable(&patterns.secrets[1], &text, "[REDACTED]");
+    text = redact_assignments(&text);
     text = patterns
         .home_path
         .replace_all(&text, "[REDACTED]")
@@ -387,6 +579,64 @@ mod tests {
         ] {
             assert!(!has_hygiene_hit(line), "{line:?} was a false hit");
         }
+    }
+
+    #[test]
+    fn keeps_bearer_prose_and_repo_file_citations_unchanged() {
+        for sample in [
+            "bearer tokens",
+            "bearer tokens,",
+            "Bearer token;",
+            "bearer webhook",
+            "Use bearer tokens in the header",
+            "token: src/lib/server/db/schema.ts:710-778",
+            "token: src/lib/server/db/schema.ts:710",
+            "token: src/lib/server/db/schema.ts#L710-L778",
+            "token: src/lib/server/db/schema.ts:710:4",
+            "See `token: src/lib/server/db/schema.ts:710-778` here",
+            "token: `src/lib/server/db/schema.ts:710-778`",
+        ] {
+            assert!(!has_hygiene_hit(sample), "{sample:?} was a false hit");
+            assert_eq!(redact(sample), sample, "{sample:?} was changed");
+        }
+    }
+
+    #[test]
+    fn redacts_real_assignment_secrets_even_mixed_with_exempt_text() {
+        for (sample, literal) in [
+            ("Authorization: Bearer abcdefgh", "abcdefgh"),
+            ("Bearer <token>", "<token>"),
+            ("bearer: tokens", "tokens"),
+            ("token: abcdef123", "abcdef123"),
+            ("token=src/lib/server/db/schema.ts", "schema.ts"),
+            ("token: keys/prod.pem", "prod.pem"),
+            ("token: /Users/alice/schema.ts", "alice"),
+            ("token: src/a.ts:10 and token: abcdef123", "abcdef123"),
+            (
+                "bearer tokens with Authorization: Bearer abcdefgh",
+                "abcdefgh",
+            ),
+            ("token: src/a.ts:10 and /Users/alice/secret", "alice"),
+        ] {
+            assert!(has_hygiene_hit(sample), "{sample:?} was not a hit");
+            let redacted = redact(sample);
+            assert!(
+                redacted.contains("[REDACTED]"),
+                "{sample:?} produced {redacted:?}"
+            );
+            assert!(
+                !redacted.contains(literal),
+                "{sample:?} kept {literal:?} in {redacted:?}"
+            );
+        }
+        assert_eq!(
+            redact("bearer tokens with Authorization: Bearer abcdefgh"),
+            "bearer tokens with Authorization: [REDACTED]"
+        );
+        assert_eq!(
+            redact("token: src/a.ts:10 and token: abcdef123"),
+            "token: src/a.ts:10 and [REDACTED]"
+        );
     }
 
     #[test]
