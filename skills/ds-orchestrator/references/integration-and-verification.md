@@ -4,7 +4,7 @@ Reference for `ds-orchestrator`: dual-state version-pinned documentation verific
 
 ## 1. Dual-State Version-Pinned Documentation Verification
 
-Always inspect the repository's manifests and lockfiles first to establish the exact dependency and runtime versions before consulting any documentation. Never research from memory and never assume the latest release matches the pinned version.
+Always inspect `package.json`, other manifests and lockfiles first to establish the exact dependency and runtime versions before consulting any documentation. Verify libraries, frameworks and APIs against official documentation pinned to the installed major/minor version; never research from memory and never assume the latest release matches the pinned version. Use latest documentation only for greenfield installs or explicit upgrades.
 
 ### State A — incomplete threads
 
@@ -22,9 +22,9 @@ Always inspect the repository's manifests and lockfiles first to establish the e
 
 ## 2. Runtime and Worktree Hygiene
 
-- **Frozen installs:** install with the repository's package manager in frozen lockfile mode; never mutate a lockfile outside a planned workstream.
-- **Repo config:** honor `t3.json` `runOnWorktreeCreate`, `runOnSettle` and `defaultThreadEnvMode`, plus `.worktreeinclude` patterns. Writer children launch with `workspaceStrategy: worktree`.
-- **Port/DB isolation:** assign a unique dev port and an isolated database or branch namespace per worktree. Never share a mutable local database or port across concurrent children. Release ports and stop temporary services before finishing.
+- **Frozen installs:** install with the repository's package manager in frozen lockfile mode — `npm ci` or `pnpm install --frozen-lockfile` — and use the project's frozen-install equivalent for other ecosystems; never mutate a lockfile outside a planned workstream.
+- **Repo config:** honor `t3.json` `runOnWorktreeCreate`, `runOnSettle` and `defaultThreadEnvMode`, plus `.worktreeinclude` patterns. Copy `.env` via `.worktreeinclude` so local worktrees boot cleanly while secrets stay gitignored and out of commits, briefs, evidence and reports. Writer children launch with `workspaceStrategy: worktree`.
+- **Port/DB isolation:** isolate ports and databases per thread: assign a unique dev port and an isolated database or branch namespace per worktree. Never share a mutable local database or port across concurrent children. Release ports and stop temporary services before finishing.
 - **Worktree cleanup:** after integration or abort, remove stale registrations with `git worktree prune` and clean temporary files. Never delete unmerged worktree content; preserve evidence first.
 - **Bounded runtime:** leave no background processes, watchers or servers running. Clean temporary files with a trap, quote every expansion and preserve exit codes.
 - **Evidence files:** store large logs and diffs as external evidence files with bounded tails instead of pasting them into parent context.

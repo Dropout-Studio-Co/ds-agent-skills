@@ -1845,6 +1845,97 @@ fn orchestrator_skill_contract() {
         );
     }
 
+    // Rule 2 parallelism bounds and Rule 3 disjoint ownership rules.
+    let normalized = lower.replace('–', "-");
+    for required in [
+        "3-5",
+        "from one frozen base commit",
+        "single-threaded writes",
+        "read-only exploration",
+        "stay-on-branch",
+        "final serial step",
+    ] {
+        assert!(
+            normalized.contains(required),
+            "the skill must define the bounded-parallelism or branch-scope invariant: {required}"
+        );
+    }
+    assert!(
+        body.contains("stay-on-branch"),
+        "SKILL.md must state the stay-on-branch rule"
+    );
+
+    // Rule 4 version-pinned documentation and greenfield/upgrade exception.
+    for required in [
+        "package.json",
+        "installed major/minor version",
+        "greenfield",
+        "explicit upgrades",
+    ] {
+        assert!(
+            normalized.contains(required),
+            "the skill must define the version-pinned documentation invariant: {required}"
+        );
+    }
+
+    // Rule 5 runtime hygiene commands and .worktreeinclude .env guidance.
+    for required in [
+        "npm ci",
+        "pnpm install --frozen-lockfile",
+        "runonsettle",
+        "git worktree prune",
+    ] {
+        assert!(
+            normalized.contains(required),
+            "the skill must define the runtime hygiene command or setting: {required}"
+        );
+    }
+    for required in [
+        ".worktreeinclude",
+        ".env",
+        ".env.local",
+        "gitignored",
+        "local worktrees",
+        "never committed",
+    ] {
+        assert!(
+            primitives.contains(required),
+            "t3-primitives-and-templates.md must define the .worktreeinclude .env guidance: {required}"
+        );
+    }
+    assert!(
+        !primitives.contains("Never include `.env`"),
+        "the .worktreeinclude guidance must not contradict copying gitignored .env files"
+    );
+
+    // Child Spawn Brief required fields.
+    for field in [
+        "Objective:",
+        "Allowed write paths:",
+        "Forbidden paths:",
+        "Stay on branch:",
+        "Verification command:",
+    ] {
+        assert!(
+            primitives.contains(field),
+            "the Child Spawn Brief template must define {field}"
+        );
+    }
+
+    // Rule 10 telegraphic proof-first report groups by child thread status.
+    for required in [
+        "Settled",
+        "Kept open / Blocked",
+        "command + exit 0",
+        "circuit-breaker trigger",
+        "zero filler",
+    ] {
+        assert!(
+            primitives.contains(required),
+            "the Telegraphic Proof-First Report template must define {required}"
+        );
+    }
+
     // README.md registration: count, Workflow & Sessions row, Good to Know T3 Code note.
     let repo = repo_root();
     let readme_text = read(&repo.join("README.md"));
