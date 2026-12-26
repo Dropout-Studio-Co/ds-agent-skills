@@ -114,7 +114,8 @@ Context: fresh context, no writer conversation history
 Base commit: <frozen base SHA>
 Integrated head: <commit or branch>
 Diff or evidence paths: <paths>
-Acceptance commands: <full build/typecheck/lint/test commands>
+SHA-bound proof: <ds-skills verify proof paths with exact command, exit code, log path, and tested SHA>
+Acceptance commands: <inspect recorded SHA-bound ds-skills verify proof on an unchanged SHA instead of blindly re-running identical full suites; run targeted commands only when proof is missing, stale, failed, or needed to reproduce a finding; escalate to full build/typecheck/lint/test suite when blast radius warrants it>
 Checks: conflict-marker scan, docs drift, secret and home-path scan, scope and ownership
 Output: structured verdict via t3_submit_output with raw commands and exit codes
 Limits: read-only unless explicitly assigned a remediation turn
