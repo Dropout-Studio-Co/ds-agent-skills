@@ -55,7 +55,7 @@ On any trip: write exact raw output to an external evidence file, interrupt the 
 ## 5. Clean-Context Verification
 
 - Spawn a fresh `delegate_task` or fresh child using the Clean-Context Review Brief in [`t3-primitives-and-templates.md`](t3-primitives-and-templates.md).
-- The reviewer has no writer conversation history; it receives the SHA-bound proof paths for the tested SHA, reads the integrated diff, inspects the recorded `ds-skills verify` proof (exact command, exit code, log path and tested SHA) instead of blindly re-running identical full suites on an unchanged SHA, runs targeted commands only when proof is missing, stale or needed to reproduce a finding, escalates to the full build/typecheck/lint/test suite when blast radius warrants it, scans conflict markers, checks docs drift, and scans for secrets or home-directory paths.
+- The reviewer has no writer conversation history; it receives the SHA-bound proof paths for the tested SHA, reads the integrated diff, inspects the recorded `ds-skills verify` proof (exact command, exit code, log path and tested SHA) instead of blindly re-running identical full suites on an unchanged SHA, runs targeted commands only when proof is missing, stale, failed or needed to reproduce a finding, escalates to the full build/typecheck/lint/test suite when blast radius warrants it, scans conflict markers, checks docs drift, and scans for secrets or home-directory paths.
 - The reviewer returns structured output through `t3_submit_output`. The parent records the raw commands and exit codes and never treats a reviewer summary without command proof as done.
 
 ## 6. Strict Settle Gate and Built-In `ds-settle-check`
