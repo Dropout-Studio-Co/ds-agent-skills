@@ -9,7 +9,7 @@ Reference for `dropout-studio-admin`. Catalogs the 3 read-only resources, the 15
 - **Confirmation:** the 9 guarded tools across both families and the 13 guarded `horcrux_operations_action` actions are previewed by calling the tool with its critical parameters and **omit `confirmationToken`**; the server runs `loadPreview` and returns `requiresConfirmation: true`, `tool`, `preview`, `confirmationToken`, `expiresAt` (Unix epoch milliseconds integer), `confirmationAccepted: false`. Execute within `300_000` ms with identical critical parameters, the same `X-Admin-Operator`, and `confirmationToken`. There is no `preview` parameter. See `references/connection-and-auth.md` for the full protocol and all 8 failure reasons.
 - **`loadPreview` live-reload split:** 5 guarded tools load live state in `loadPreview`: `studio_onboarding_delete` (loads submission, asset keys and proposal key), `studio_referral_delete` (loads the referral row), `studio_chat_delete` (loads conversation title and `messageCount`), `horcrux_billing_decide_claim` (loads the live claim and `banglaQr.destination` at both preview and execute) and `horcrux_waitlist_delete` (loads the waitlist row and verifies non-accepted). The other 4 guarded tools (`horcrux_store_move_to_starter`, `horcrux_feedback_merge`, `horcrux_operations_action`, `horcrux_releases_retire`) echo caller-supplied `criticalParams` in `loadPreview` without calling Horcrux, so read live state beforehand (`horcrux_store_get`, `horcrux_feedback_list`, `horcrux_operations_get`, `horcrux_releases_list`) to obtain current revisions, transition analysis and detect drift.
 - **Revisions:** mutating Horcrux tools and `horcrux_operations_action` carry the current record `revision` (integer `>= 1`), `requestRevision` (`int >= 0` for feedback publication/merge), `workingSetRevision` (`string 1..160` for store working sets) or `expectedRevision` (`int >= 1` for incident and storefront recovery actions). A stale revision fails; re-read the record before retrying. Studio tools address records by `id`/`key` without a revision field.
-- **Redaction:** server-side redaction applies only to referral payout fields (`bkashPhone`, `bankAccountNumber`, `bankBeneficiaryName`, `bankName`, `bankDistrict`, `bankBranch`, `wiseTag`) via `redactReferralRow` in `studio_referral_list` and `studio_referral_get` when `includePayoutDetails` is not `true`; `studio_referral_export_csv` requires the literal boolean `includePayoutDetails: true`. Studio onboarding, referral and chat tools return raw customer emails, phones, names, submissions and chat messages from D1, and delete previews (`studio_referral_delete`, `horcrux_waitlist_delete`) include `email`/`fullName`; redact customer PII client-side before writing reports or logs. Secret values and credentials are never returned; asset metadata, attachment metadata and exports return protected or encoded URLs, never raw binary or secret content.
+- **Redaction:** server-side redaction applies only to referral payout fields (`bkashPhone`, `bankAccountNumber`, `bankBeneficiaryName`, `bankName`, `bankDistrict`, `bankBranch`, `wiseTag`) via `redactReferralRow` in `studio_referral_list` and `studio_referral_get` when `includePayoutDetails` is not `true`; `studio_referral_export_csv` requires the literal boolean `includePayoutDetails: true`. Studio onboarding, referral and chat tools return raw customer emails, phones, names, submissions and chat messages from D1, and delete previews carry the loaded row (`studio_referral_delete` includes `email`/`fullName`; `horcrux_waitlist_delete` includes `id`, `email`, `source` and `status`); redact customer PII client-side before writing reports or logs. Secret values and credentials are never returned; asset metadata, attachment metadata and exports return protected or encoded URLs, never raw binary or secret content.
 - **Horcrux re-authentication:** any Horcrux bridge tool may return `{ "requiresReauth": true, "returnTo": "/admin/horcrux/..." }` when recent-auth has expired. Stop, ask the operator to re-authorize at `returnTo`, wait for confirmation, then retry once.
 
 ## Resources (3, read-only)
@@ -40,7 +40,7 @@ List resources with the MCP method `resources/list` and read one with `resources
 
 #### `studio_onboarding_update_status`
 - **Input:** `{ id: string (1..100), status: "new" | "contacted" | "onboarded" | "declined" }`.
-- **Behavior:** non-destructive, idempotent status change. Records in `incomplete` status are non-editable and must not be forced into another status. **Redaction:** response carries raw applicant PII; redact client-side.
+- **Behavior:** non-destructive, idempotent status change. Records in `incomplete` status are non-editable and must not be forced into another status. **Redaction:** returns only `{ updated: true, id, status }`; no row or PII fields.
 
 #### `studio_onboarding_export_csv`
 - **Input:** `{}`.
@@ -56,7 +56,7 @@ List resources with the MCP method `resources/list` and read one with `resources
 
 #### `studio_referral_update_status`
 - **Input:** `{ id: string (1..100), status: "new" | "contacted" | "converted" | "paid" | "declined" }`.
-- **Behavior:** non-destructive, idempotent status change. **Redaction:** referral payout fields are redacted server-side; other customer PII stays raw and must be redacted client-side.
+- **Behavior:** non-destructive, idempotent status change. **Redaction:** returns only `{ updated: true, id, status }`; no row or PII fields.
 
 #### `studio_referral_export_csv`
 - **Input:** `{ includePayoutDetails: true }`.
@@ -162,7 +162,7 @@ Bridge note: any Horcrux bridge tool may return `{ "requiresReauth": true, "retu
 
 #### `horcrux_waitlist_list`
 - **Input:** `{}`.
-- **Behavior:** read-only waitlist list. **Redaction:** returns raw waitlist rows including `email` and `fullName`; redact customer PII client-side.
+- **Behavior:** read-only waitlist list. **Redaction:** returns raw waitlist rows with `id`, `email`, `source` and `status` (no `fullName`); redact customer PII client-side.
 
 #### `horcrux_waitlist_export_csv`
 - **Input:** `{}`.
@@ -194,7 +194,7 @@ Call with the critical parameters and omit `confirmationToken` to preview; repea
 
 #### `horcrux_waitlist_delete`
 - **Input:** `{ id: string (1..160), confirmationToken?: string }`.
-- **Behavior:** guarded deletion of non-accepted waitlist rows only; accepted rows cannot be deleted (the guard rejects the call and must never be bypassed). `loadPreview` loads the waitlist row and verifies non-accepted; the preview includes `email`/`fullName`. **Redaction:** redact customer PII client-side.
+- **Behavior:** guarded deletion of non-accepted waitlist rows only; accepted rows cannot be deleted (the guard rejects the call and must never be bypassed). `loadPreview` loads the waitlist row and verifies non-accepted; the preview includes the row (`id`, `email`, `source`, `status`; no `fullName`). **Redaction:** redact customer PII client-side.
 
 ### `horcrux_operations_action` actions (23 total: 13 guarded, 10 unguarded)
 

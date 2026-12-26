@@ -54,7 +54,7 @@ Studio onboarding, referral and chat tools return raw customer emails, phones, n
 ## 3. Horcrux Store Move to Starter
 
 1. Read the shell and home first: `horcrux_shell_get` (badges and recent-auth expiry) and `horcrux_home_get` (attention items). If any call returns `{ "requiresReauth": true, "returnTo": "/admin/horcrux/..." }`, stop and follow the re-authentication recovery below.
-2. Find the store with `horcrux_stores_list` (`query?` `<=100`, `page >= 1`) and read it with `horcrux_store_get` (`storeId` `1..160`) for store detail, transition analysis and starter policy. Record `storeId`, `workingSetRevision` (not `revision`) and the working set; contract the live transition analysis here because the preview does not call Horcrux.
+2. Find the store with `horcrux_stores_list` (`query?` `<=100`, `page >= 1`) and read it with `horcrux_store_get` (`storeId` `1..160`) for store detail, transition analysis and starter policy. Record `storeId`, `workingSetRevision` (not `revision`) and the working set; inspect the live transition analysis here because the preview does not call Horcrux.
 3. **Preview:** call `horcrux_store_move_to_starter` omitting `confirmationToken` with `storeId`, optional `workingSet: "selected"`, the current `workingSetRevision`, and optional `productIds`, `memberIds` and `courierIds` lists. `loadPreview` echoes caller-supplied `criticalParams` without calling Horcrux, so it does not show live transition analysis; compare the echoed fields against the live `horcrux_store_get` read and re-read if state may have drifted.
 4. **Execute:** repeat the identical critical parameters with the returned `confirmationToken` within `300_000` ms.
 5. **Verify:** re-read `horcrux_store_get` and `horcrux_stores_list` to confirm the starter plan and updated revision. Report client-side-redacted owner details only.
@@ -104,8 +104,8 @@ Studio onboarding, referral and chat tools return raw customer emails, phones, n
 
 ### Horcrux waitlist
 
-1. Read with `horcrux_waitlist_list`; the list returns raw customer `email`/`fullName`. Export with `horcrux_waitlist_export_csv`, which streams CSV text plus the `/admin/horcrux/waitlist/export` URL. Redact customer PII client-side and keep exported data out of reports and logs.
-2. **Guarded delete with non-accepted guard:** preview `horcrux_waitlist_delete` by omitting `confirmationToken` with `id` (`1..160`); `loadPreview` loads the waitlist row, verifies non-accepted and includes `email`/`fullName` in the preview. Only non-accepted rows may be deleted; accepted rows cannot be deleted, so the guard rejects the call and must never be bypassed. Execute with the returned token within `300_000` ms, then re-read.
+1. Read with `horcrux_waitlist_list`; the list returns raw waitlist rows with `id`, `email`, `source` and `status` (no `fullName`). Export with `horcrux_waitlist_export_csv`, which streams CSV text plus the `/admin/horcrux/waitlist/export` URL. Redact customer PII client-side and keep exported data out of reports and logs.
+2. **Guarded delete with non-accepted guard:** preview `horcrux_waitlist_delete` by omitting `confirmationToken` with `id` (`1..160`); `loadPreview` loads the waitlist row, verifies non-accepted and includes the row (`id`, `email`, `source`, `status`; no `fullName`) in the preview. Only non-accepted rows may be deleted; accepted rows cannot be deleted, so the guard rejects the call and must never be bypassed. Execute with the returned token within `300_000` ms, then re-read.
 
 ## 7. Failure and Edge Recovery
 

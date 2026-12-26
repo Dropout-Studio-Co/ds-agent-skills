@@ -2945,8 +2945,8 @@ fn dropout_studio_admin_skill_contract() {
         "unconfigured replay protection must surface as an isError tool result"
     );
     assert!(
-        lower.contains("is not configured as a fresh preview")
-            || lower.contains("never as a successful mutation"),
+        lower.contains("never returned as a fresh preview")
+            && lower.contains("never appears as a fresh preview"),
         "unconfigured confirmation must not be described as a fresh preview"
     );
 
