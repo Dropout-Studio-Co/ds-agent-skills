@@ -2144,6 +2144,32 @@ fn orchestrator_skill_contract() {
         "t3-primitives-and-templates.md must restrict action: settle auto-settlement to child threads only"
     );
 
+    // Work-unit decomposition, smart thread allocation, per-unit project routing,
+    // and conflict/race-condition prevention.
+    for required in [
+        "work units over prompts",
+        "streams of work, not 1:1 thread triggers",
+        "per-unit project routing",
+        "smart thread allocation",
+        "inspect active child threads",
+        "conflict and race-condition prevention",
+        "files, modules, git worktrees, and shared state/dependencies",
+        "route related/staggered units to active children",
+    ] {
+        assert!(
+            body_lower.contains(required),
+            "SKILL.md must define the work-unit scheduling invariant: {required}"
+        );
+    }
+    assert!(
+        primitives.contains("### Work-Unit Routing Decision Matrix")
+            && primitives.contains("Work unit(s):")
+            && primitives_lower.contains("large multi-part prompt")
+            && primitives_lower.contains("staggered/follow-up unit")
+            && primitives_lower.contains("prevents thread sprawl"),
+        "t3-primitives-and-templates.md must ship the Work-Unit Routing Decision Matrix and Work unit(s) brief field"
+    );
+
     // Polish nits: output summary and reference summary cover both reporting contracts.
     let output_line = body
         .lines()

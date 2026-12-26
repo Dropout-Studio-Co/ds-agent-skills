@@ -13,7 +13,7 @@ Call these tools exactly as exposed by the live T3 Code MCP server; never invent
 | `t3_thread_search` | Search existing threads by title or text. | Combine with `t3_thread_list`; never enroll unmentioned threads. |
 | `t3_thread_read` | Read a thread's live state, title, `threadId`, `projectId`, workspace/branch and messages. | Required before adopting a thread, auditing a completion claim, or re-dispatching after resume. |
 | `t3_thread_launch` | Launch a child thread from a brief. | Use `workspaceStrategy: { type: "worktree" }` for writer children, or `workspaceStrategy: { type: "existing_worktree", worktreePath: "<path>" }` to bind an existing worktree; always pass `clientRequestId`. |
-| `t3_thread_send` | Send a follow-up or remediation turn to an existing child. | Always pass `clientRequestId`; never use it to replace fresh-context research or review delegates. |
+| `t3_thread_send` | Send a follow-up, related work unit, or remediation turn to an existing child. | Always pass `clientRequestId`; use to route staggered/overlapping work units into a matching active child instead of spawning redundant siblings; never use it to replace fresh-context research or review delegates. |
 | `t3_thread_wait` | Wait for a child thread to reach a waiting or terminal state. | Use instead of sleep loops or busy polling. |
 | `t3_thread_interrupt` | Interrupt a running child thread turn. | Use when a circuit breaker trips or a child stalls. |
 | `t3_thread_update` | Rename a thread (`action: "rename"` with `title`) or regenerate its title (`action: "regenerate_title"`). | Accepts the live schema below; omitting `threadId` targets the current thread. Only renames or regenerates the title; never organization actions (`pin`, `snooze`, `settle`, `archive`, `mark_unread`), which belong to `t3_thread_organize`. Never call `action: "regenerate_title"` on the parent `ORCHESTRATOR` thread. Never send work or change code through it. |
@@ -38,6 +38,17 @@ Verified live schemas (`threadId` optional for both; omitting `threadId` targets
 - **Fresh context:** research and review always use a new `delegate_task`, never an existing child or delegate conversation.
 - **Settle action:** `t3_thread_organize` with `action: settle` is the only settle call, runs only at 0 active items after the built-in settle-check passes the strict gate, and targets child threads only (always passing the child's `threadId`). Never auto-settle the main parent `ORCHESTRATOR` thread (never omit `threadId` or target the parent `threadId` with `action: settle`); keep the parent open for manual user review and settlement.
 - **No invented flags:** the only pinned fields this skill relies on are `workspaceStrategy: { type: "worktree" }` (and `existing_worktree` with `worktreePath`), `clientRequestId`, `t3_thread_update` `action: "rename"` with `title: "ORCHESTRATOR"`, `t3_thread_organize` `action: "pin"` and `action: settle`; use each tool's live schema for everything else.
+
+### Work-Unit Routing Decision Matrix
+
+Inspect active child threads (parent ledger + live `t3_thread_list`) and resolve each work unit's `projectId` via `t3_project_list` before choosing an action:
+
+| Work-unit condition | Decision | Primitive | Conflict & race guard |
+| --- | --- | --- | --- |
+| Large multi-part prompt with disjoint write paths and no shared hotspot locks | Split into parallel work units (cap 3–5 active writers per project) | `t3_thread_launch` (`workspaceStrategy: { type: "worktree" }`) | Freeze one base SHA per project; assign disjoint paths, isolated ports/DBs and `stay-on-branch`. |
+| Staggered/follow-up unit in same `projectId` overlapping an active child's files, modules, or feature scope (child healthy, under cap) | Route into matching active child | `t3_thread_send` (`clientRequestId`) | Prevents thread sprawl and eliminates two-worktree races on the same files/modules. |
+| Independent unit in same or different `projectId` with disjoint paths, or would overload/conflict with an active child | Spawn new worktree child (if under 3–5 cap for that project) | `t3_thread_launch` (`workspaceStrategy: { type: "worktree" }`) | Verify zero write-path overlap and zero shared hotspot locks before launch. |
+| Dependent unit (needs an in-flight child's output or a held hotspot lock) or project is at 3–5 active writers | Queue serially in parent ledger | Wait via `t3_thread_wait`, integrate prerequisite, then dispatch | Serializes shared state, lockfiles, migrations, schemas and route/root configs. |
 
 ## 2. Repo-Level T3 Code Configuration
 
@@ -64,6 +75,7 @@ Role: bounded writer child of parent thread <parentThreadId>
 projectId: <projectId>
 Objective: <one bounded objective>
 Workstream: <name>
+Work unit(s): <unit IDs and scope>
 Thread title: <descriptive workstream title; never ORCHESTRATOR>
 Parent identity: ORCHESTRATOR (reserved exclusively for the parent thread)
 Base commit: <frozen base SHA>

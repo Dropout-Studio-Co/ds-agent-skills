@@ -45,7 +45,7 @@ On any trip: write exact raw output to an external evidence file, interrupt the 
 
 ## 4. Serial Rebase-Then-Verify Integration
 
-- **Dependency ordering:** integrate workstreams one at a time in the recorded dependency order onto the frozen base or current integration head. Never integrate in parallel.
+- **Dependency ordering:** integrate workstreams one at a time in the recorded dependency order onto the project's frozen base or current integration head (independent target projects integrate serially within their own repo without blocking other projects). Never integrate two workstreams for the same project in parallel.
 - **Rebase first:** rebase the workstream onto the current integration head and resolve conflicts only within the workstream's owned paths. Surface conflicts in locked hotspots to the parent.
 - **Conflict-marker scan:** run a conflict-marker scan for `<<<<<<<`, `=======` and `>>>>>>>` across the integrated diff before committing or merging anything.
 - **Blast-radius verification after every merge:** scope checks to the change's blast radius (docs, config, isolated source, multi-file feature, shared core/contract/schema, UI/design-system, or High-tier auth/payments/migrations/secrets/CI/scripts/routing/deploy), wrap each check in `ds-skills verify` so output streams compactly to the evidence log, and escalate to the full build/typecheck/lint/test suite only when the diff's risk or blast radius warrants it. Record raw commands and exit codes.
