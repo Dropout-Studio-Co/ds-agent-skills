@@ -1,8 +1,9 @@
 # ds-agent-skills — notes for agents
 
-Repository of Dropout Studio (`ds-*`) AI-agent skills. Each directory under `skills/` is an
-installable Agent Skill; this repository is the source of truth, and `~/.agents/skills/<name>` is
-kept in sync with `main` automatically (see [Automatic sync](#automatic-sync)).
+Repository of Dropout Studio AI-agent skills (the `ds-*` skills plus the `dropout-studio-admin`
+naming exception). Each directory under `skills/` is an installable Agent Skill; this repository is
+the source of truth, and `~/.agents/skills/<name>` is kept in sync with `main` automatically (see
+[Automatic sync](#automatic-sync)).
 
 `crates/ds-agent-docs/` holds the Rust CLI that performs the `ds-agent-docs` audit and session
 collection (`audit`, `collect`). It lives outside `skills/` so `agent-skills-sync` stays text-only and
@@ -101,6 +102,8 @@ skills/ds-media-cleanup/           SKILL.md, references/ (naming-and-jargon.md)
 skills/ds-storage-audit/           SKILL.md, references/ (os-locations.md, safety-classification.md)
 skills/ds-orchestrator/            SKILL.md, references/ (t3-primitives-and-templates.md, integration-and-verification.md)
 skills/ds-settle-check/            SKILL.md
+skills/dropout-studio-admin/       SKILL.md, references/ (connection-and-auth.md,
+                          tools-and-resources.md, playbooks.md)
 crates/ds-agent-docs/             Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, audit/, collect/,
                           git.rs, redact.rs, repo.rs)
 crates/ds-skills/                Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, pyjson.rs, pytext.rs,
@@ -125,6 +128,8 @@ crates/ds-skills/                Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, 
   `ds-ui-overhaul` keep their folder names under `skills/` (and `~/.agents/skills/`) because their
   profiles are found that way. No other skill loads `task-profile.json`.
 - `SKILL.md` frontmatter keeps `name` (matching the `ds-*` folder name) and `description`;
+  `dropout-studio-admin` is the only skill folder and frontmatter `name` that does not match the
+  `ds-*` pattern (explicit naming exception; its `name` still equals its folder name);
   `ds-deps-upgrade` also declares `allowed-tools`, `license` and `disable-model-invocation`.
 - Skills under `skills/` are text-only (Markdown, JSON and POSIX shell). `crates/ds-agent-docs/` and
   `crates/ds-skills/` are the explicit exceptions: each is one Rust crate per directory with its own

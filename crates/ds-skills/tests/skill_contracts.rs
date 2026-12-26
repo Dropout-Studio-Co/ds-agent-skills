@@ -256,6 +256,7 @@ fn all_skills_follow_ds_naming_and_valid_frontmatter() {
         "ds-mind-palace",
         "ds-orchestrator",
         "ds-settle-check",
+        "dropout-studio-admin",
     ]
     .into_iter()
     .collect();
@@ -272,8 +273,14 @@ fn all_skills_follow_ds_naming_and_valid_frontmatter() {
         expected
     );
     let name_re = Regex::new(r"^ds-[a-z0-9]+(-[a-z0-9]+)*$").expect("skill name regex");
+    // `dropout-studio-admin` is the single explicit exception to the `ds-*`
+    // folder/name convention; every other skill must match the strict regex.
+    let non_ds_allowlist = ["dropout-studio-admin"];
     for skill in &actual {
-        assert!(name_re.is_match(skill), "{skill} is not a ds-* name");
+        assert!(
+            non_ds_allowlist.contains(&skill.as_str()) || name_re.is_match(skill),
+            "{skill} is not a ds-* name"
+        );
         let text = read(&skills_dir().join(skill).join("SKILL.md"));
         assert!(text.contains(&format!("name: {skill}\n")), "{skill} name");
         assert!(text.contains("description:"), "{skill} description");
@@ -297,6 +304,7 @@ fn all_non_exception_skills_are_model_and_harness_agnostic() {
         "ds-mind-palace",
         "ds-orchestrator",
         "ds-settle-check",
+        "dropout-studio-admin",
     ];
     let skills = skills_dir();
     for skill in non_exception {
@@ -653,7 +661,7 @@ fn mind_palace_skill_contract() {
 
     let repo = repo_root();
     let readme_text = read(&repo.join("README.md"));
-    assert!(readme_text.contains("A collection of 12 Dropout Studio"));
+    assert!(readme_text.contains("A collection of 13 Dropout Studio"));
     let maintenance = readme_text
         .split_once("### Maintenance & Docs")
         .expect("README.md needs a Maintenance & Docs section")
@@ -1204,7 +1212,7 @@ fn storage_audit_skill_contract() {
     let readme = repo_root.join("README.md");
     if readme.is_file() {
         let readme_text = read(&readme);
-        assert!(readme_text.contains("A collection of 12 Dropout Studio"));
+        assert!(readme_text.contains("A collection of 13 Dropout Studio"));
         // The install prompt stays idempotent: it derives the skill list from
         // `skills/` instead of hardcoding a fixed count.
         assert!(readme_text.contains("do not assume a fixed count"));
@@ -2208,7 +2216,7 @@ fn orchestrator_skill_contract() {
     // README.md registration: count, Workflow & Sessions row, Good to Know T3 Code note.
     let repo = repo_root();
     let readme_text = read(&repo.join("README.md"));
-    assert!(readme_text.contains("A collection of 12 Dropout Studio"));
+    assert!(readme_text.contains("A collection of 13 Dropout Studio"));
     let workflow = readme_text
         .split_once("### Workflow & Sessions")
         .expect("README.md needs a Workflow & Sessions section")
@@ -2400,7 +2408,7 @@ fn settle_check_skill_contract() {
     // README.md and AGENTS.md registration.
     let repo = repo_root();
     let readme_text = read(&repo.join("README.md"));
-    assert!(readme_text.contains("A collection of 12 Dropout Studio"));
+    assert!(readme_text.contains("A collection of 13 Dropout Studio"));
     let workflow = readme_text
         .split_once("### Workflow & Sessions")
         .expect("README.md needs a Workflow & Sessions section")
@@ -2432,4 +2440,512 @@ fn settle_check_skill_contract() {
         .map(|(section, _)| section)
         .unwrap_or(layout);
     assert!(layout.contains("skills/ds-settle-check/"));
+}
+
+#[test]
+fn dropout_studio_admin_skill_contract() {
+    let skills = skills_dir();
+    let root = skills.join("dropout-studio-admin");
+    let skill_md = root.join("SKILL.md");
+    assert!(
+        skill_md.is_file(),
+        "skills/dropout-studio-admin/SKILL.md is missing"
+    );
+
+    let text = read(&skill_md);
+    assert!(text.starts_with("---\n"), "SKILL.md needs YAML frontmatter");
+    let sections: Vec<&str> = text.splitn(3, "---\n").collect();
+    assert_eq!(
+        sections.len(),
+        3,
+        "SKILL.md needs a closed YAML frontmatter block"
+    );
+    let front = sections[1];
+    let body = sections[2];
+    assert!(front.contains("name: dropout-studio-admin\n"));
+    assert!(
+        Regex::new(r"(?m)^argument-hint:\s*\S")
+            .expect("argument-hint regex")
+            .is_match(front)
+    );
+    assert!(
+        Regex::new(r"(?m)^license:\s*MIT\s*$")
+            .expect("license regex")
+            .is_match(front)
+    );
+    let description = Regex::new(r"(?m)^description:\s*(.+)$")
+        .expect("description regex")
+        .captures(front)
+        .expect("description is required")
+        .get(1)
+        .expect("description group")
+        .as_str()
+        .trim()
+        .to_string();
+    assert!(!description.is_empty(), "description must not be empty");
+    assert!(
+        description.chars().count() <= 1024,
+        "description must stay under 1024 characters"
+    );
+    assert!(
+        !front.contains("disable-model-invocation"),
+        "dropout-studio-admin is model-invoked"
+    );
+    assert!(
+        body.lines().count() <= 500,
+        "SKILL.md body must stay under 500 lines"
+    );
+
+    // Text-only skill: exactly four Markdown files, zero symlinks, no scripts
+    // or binaries anywhere below the skill root.
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut relative: Vec<String> = Vec::new();
+    let mut stack = vec![root.clone()];
+    while let Some(directory) = stack.pop() {
+        for entry in fs::read_dir(&directory).expect("skill directory") {
+            let entry = entry.expect("skill entry");
+            let path = entry.path();
+            assert!(
+                !is_symlink(&path),
+                "symlink inside the skill: {}",
+                path.display()
+            );
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "__pycache__" {
+                continue;
+            }
+            let meta = fs::metadata(&path).expect("metadata");
+            if meta.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            assert!(
+                meta.is_file() && name.ends_with(".md"),
+                "the skill must ship Markdown only: {}",
+                path.display()
+            );
+            relative.push(
+                path.strip_prefix(&root)
+                    .expect("skill-relative path")
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+            );
+            files.push(path);
+        }
+    }
+    relative.sort();
+    assert_eq!(
+        relative,
+        vec![
+            "SKILL.md",
+            "references/connection-and-auth.md",
+            "references/playbooks.md",
+            "references/tools-and-resources.md",
+        ],
+        "the skill ships SKILL.md plus exactly the three reference files"
+    );
+
+    let skill_root = realpath(&root);
+    for path in &files {
+        let markdown = read(path);
+        for target in link_targets(&markdown) {
+            let resolved = realpath(&path.parent().expect("markdown parent").join(&target));
+            assert!(
+                resolved == skill_root || resolved.starts_with(&skill_root),
+                "{} links outside the skill: {target}",
+                path.display()
+            );
+            assert!(
+                resolved.exists(),
+                "{} has a broken link: {target}",
+                path.display()
+            );
+        }
+    }
+    for reference in [
+        "references/connection-and-auth.md",
+        "references/tools-and-resources.md",
+        "references/playbooks.md",
+    ] {
+        assert!(
+            body.contains(reference),
+            "SKILL.md must disclose {reference}"
+        );
+    }
+
+    // No home paths or secret-like values.
+    let leak = Regex::new(&format!(
+        "{}|/home/|~/|sk-ant-|ghp_|gho_|github_pat_|AKIA[0-9A-Z]{{16}}|xox[abpr]-|-----BEGIN [A-Z ]*PRIVATE KEY-----",
+        concat!("/", "Users/")
+    ))
+    .expect("leak regex");
+    for path in &files {
+        let content = read(path);
+        if let Some(found) = leak.find(&content) {
+            panic!(
+                "{} leaks a home path or secret-like value: {:?}",
+                path.strip_prefix(&skills).unwrap_or(path).display(),
+                found.as_str()
+            );
+        }
+    }
+
+    let connection = read(&root.join("references/connection-and-auth.md"));
+    let tools = read(&root.join("references/tools-and-resources.md"));
+    let playbooks = read(&root.join("references/playbooks.md"));
+    let haystack = format!("{text}\n{connection}\n{tools}\n{playbooks}");
+    let lower = haystack.to_lowercase();
+    let tools_lower = tools.to_lowercase();
+
+    let studio_tools = [
+        "studio_get_overview",
+        "studio_list_bangla_qr_claims",
+        "studio_get_bangla_qr_claim",
+        "studio_list_onboarding",
+        "studio_list_feedback",
+        "studio_list_operations",
+        "studio_approve_bangla_qr_claim",
+        "studio_reject_bangla_qr_claim",
+        "studio_update_onboarding",
+        "studio_update_referral",
+        "studio_reply_chat",
+        "studio_delete_asset",
+        "studio_export_payouts_csv",
+        "studio_publish_feedback",
+        "studio_manage_release",
+    ];
+    let guarded_studio_tools = [
+        "studio_approve_bangla_qr_claim",
+        "studio_reject_bangla_qr_claim",
+        "studio_update_onboarding",
+        "studio_update_referral",
+        "studio_reply_chat",
+        "studio_delete_asset",
+        "studio_export_payouts_csv",
+        "studio_publish_feedback",
+        "studio_manage_release",
+    ];
+    let horcrux_tools = [
+        "horcrux_bridge_status",
+        "horcrux_list_services",
+        "horcrux_get_service",
+        "horcrux_list_deployments",
+        "horcrux_get_deployment",
+        "horcrux_list_releases",
+        "horcrux_get_release",
+        "horcrux_list_incidents",
+        "horcrux_get_incident",
+        "horcrux_list_alerts",
+        "horcrux_get_alert",
+        "horcrux_list_metrics",
+        "horcrux_query_logs",
+        "horcrux_list_feature_flags",
+        "horcrux_get_feature_flag",
+        "horcrux_list_config",
+        "horcrux_get_config",
+        "horcrux_list_secret_metadata",
+        "horcrux_list_jobs",
+        "horcrux_get_job",
+        "horcrux_list_audit_events",
+        "horcrux_list_compliance_cases",
+        "horcrux_list_starter_reviews",
+        "horcrux_operations_action",
+    ];
+    let guarded_actions = [
+        "restart_service",
+        "scale_service",
+        "rollback_deployment",
+        "deploy_release",
+        "promote_release",
+        "set_feature_flag",
+        "update_config",
+        "rotate_secret",
+        "run_job",
+        "cancel_job",
+        "resume_job",
+        "move_store_to_starter",
+        "resolve_compliance_case",
+    ];
+    let unguarded_actions = [
+        "acknowledge_alert",
+        "resolve_alert",
+        "snooze_alert",
+        "add_incident_note",
+        "assign_incident",
+        "update_incident_status",
+        "refresh_service_health",
+        "invalidate_cache",
+        "pause_schedule",
+        "resume_schedule",
+    ];
+    assert_eq!(studio_tools.len(), 15);
+    assert_eq!(horcrux_tools.len(), 24);
+    assert_eq!(
+        studio_tools.len() + horcrux_tools.len(),
+        39,
+        "the server exposes 15 Studio tools plus 24 Horcrux bridge tools"
+    );
+    assert_eq!(guarded_studio_tools.len(), 9, "exactly 9 tools are guarded");
+    assert_eq!(guarded_actions.len(), 13);
+    assert_eq!(unguarded_actions.len(), 10);
+    for tool in studio_tools.iter().chain(horcrux_tools.iter()) {
+        assert!(
+            tools.contains(&format!("`{tool}`")),
+            "tools-and-resources.md must catalog `{tool}`"
+        );
+    }
+    for tool in guarded_studio_tools {
+        assert!(
+            tools.contains(&format!("`{tool}`")),
+            "tools-and-resources.md must document guarded tool `{tool}`"
+        );
+        assert!(
+            body.contains(tool),
+            "SKILL.md must name guarded tool `{tool}`"
+        );
+    }
+    assert!(
+        lower.contains("two-step preview") && lower.contains("hmac-sha256"),
+        "the skill must state the two-step preview and HMAC-SHA256 confirmation law"
+    );
+    assert!(
+        lower.contains("9 guarded")
+            && lower.contains("13 guarded")
+            && lower.contains("10 unguarded"),
+        "the skill must document the exact guarded and unguarded surface split"
+    );
+    for action in guarded_actions {
+        assert!(
+            tools.contains(&format!("`{action}`")),
+            "tools-and-resources.md must document guarded action `{action}`"
+        );
+    }
+    for action in unguarded_actions {
+        assert!(
+            tools.contains(&format!("`{action}`")),
+            "tools-and-resources.md must document unguarded action `{action}`"
+        );
+    }
+    assert!(
+        !guarded_actions
+            .iter()
+            .any(|action| unguarded_actions.contains(action)),
+        "guarded and unguarded horcrux_operations_action actions must be disjoint"
+    );
+
+    // Resources.
+    for resource in [
+        "studio://admin/overview",
+        "studio://admin/horcrux/shell",
+        "studio://admin/connection-guide",
+    ] {
+        assert!(
+            tools.contains(resource),
+            "tools-and-resources.md must document resource {resource}"
+        );
+    }
+
+    // Connection, transport, authentication, rate limits and error surfaces.
+    for required in [
+        "https://dropoutstudio.co/api/admin/mcp",
+        "streamable http",
+        "json-rpc 2.0",
+        "2025-03-26",
+        "2024-11-05",
+        "dropout-studio-admin",
+        "1.0.0",
+        "202 accepted",
+        "allow: post",
+        "405",
+        "cache-control: private, no-store",
+        "mcp-protocol-version",
+        "admin_mcp_token",
+        "wrangler secret put admin_mcp_token",
+        "e2e_bypass_auth",
+        "constant-time",
+        "sha-256",
+        "xor",
+        "x-admin-operator",
+        "support@dropoutstudio.co",
+        "cf-connecting-ip",
+        "20",
+        "15",
+        "120",
+        "60",
+        "429",
+        "retry-after",
+        "262144",
+        "256 kib",
+        "metadata-only",
+        "iserror",
+        "requiresreauth",
+        "400",
+        "401",
+        "403",
+        "413",
+        "415",
+        "500",
+        "503",
+    ] {
+        assert!(
+            lower.contains(required),
+            "the skill must document the verified MCP transport/auth contract: {required}"
+        );
+    }
+
+    // Two-step preview + HMAC-SHA256 confirmation protocol and all 8 reasons.
+    for required in [
+        "dropout-studio-admin-mcp-confirm-v1",
+        "300_000",
+        "360",
+        "mcp-confirm:<nonce>",
+        "canonical",
+        "sorted",
+        "hmac-sha256",
+        "digest",
+        "confirmationtoken",
+        "preview",
+        "one-time",
+    ] {
+        assert!(
+            lower.contains(required),
+            "the skill must document the confirmation-token protocol: {required}"
+        );
+    }
+    for reason in [
+        "malformed",
+        "signature",
+        "expired",
+        "tool",
+        "operator",
+        "digest",
+        "replay",
+        "not_configured",
+    ] {
+        assert!(
+            connection.contains(&format!("`{reason}`"))
+                || connection.to_lowercase().contains(reason),
+            "connection-and-auth.md must document confirmation failure reason {reason}"
+        );
+    }
+    assert!(
+        lower.contains("skips `loadpreview`") || lower.contains("skipping `loadpreview`"),
+        "replay must explicitly skip loadPreview"
+    );
+
+    // Schemas, bounds, enums, revisions and redaction rules.
+    for required in [
+        "expectedrevision",
+        "revision_conflict",
+        "redaction",
+        "limit",
+        "1..50",
+    ] {
+        assert!(
+            tools_lower.contains(required),
+            "tools-and-resources.md must document schema/redaction rule: {required}"
+        );
+    }
+
+    // Playbook contract details.
+    for required in [
+        "exactamountconfirmed",
+        "destinationconfirmed",
+        "amount_poisha",
+        "banglaqr.destination",
+        "livedestination",
+        "rejected",
+        "statuseditable",
+        "incomplete",
+        "r2",
+        "pdf",
+        "d1",
+        "includepayoutdetails: true",
+        "truncated",
+        "move_store_to_starter",
+        "triage",
+        "publish",
+        "sync_github",
+        "merge",
+        "compliance",
+        "starter review",
+        "waitlist",
+        "non-accepted",
+        "requiresreauth",
+        "revision",
+        "429",
+        "expired",
+        "replay",
+        "unconfigured",
+        "operator mismatch",
+        "oversized",
+    ] {
+        assert!(
+            lower.contains(required),
+            "playbooks must cover the operational runbook detail: {required}"
+        );
+    }
+
+    // README registration: count, Operations & Admin section placement, Good to Know note.
+    let repo = repo_root();
+    let readme_text = read(&repo.join("README.md"));
+    assert!(readme_text.contains("A collection of 13 Dropout Studio"));
+    let maintenance_pos = readme_text
+        .find("### Maintenance & Docs")
+        .expect("README.md needs a Maintenance & Docs section");
+    let operations_pos = readme_text
+        .find("### Operations & Admin")
+        .expect("README.md needs an Operations & Admin section");
+    let media_pos = readme_text
+        .find("### Media & Utilities")
+        .expect("README.md needs a Media & Utilities section");
+    assert!(
+        maintenance_pos < operations_pos && operations_pos < media_pos,
+        "Operations & Admin must sit between Maintenance & Docs and Media & Utilities"
+    );
+    let operations_section = readme_text[operations_pos..]
+        .split_once("\n### ")
+        .map(|(section, _)| section)
+        .unwrap_or(&readme_text[operations_pos..]);
+    assert!(
+        operations_section.contains("[`dropout-studio-admin`](skills/dropout-studio-admin/)"),
+        "README.md must register dropout-studio-admin under Operations & Admin"
+    );
+    let good_to_know = readme_text
+        .split_once("### Good to Know")
+        .expect("README.md needs a Good to Know section")
+        .1;
+    let good_to_know = good_to_know
+        .split_once("\n## ")
+        .map(|(section, _)| section)
+        .unwrap_or(good_to_know);
+    assert!(
+        good_to_know.contains("dropout-studio-admin") && good_to_know.contains("ADMIN_MCP_TOKEN"),
+        "README.md must add a concise dropout-studio-admin note under Good to Know"
+    );
+
+    // AGENTS.md Layout and Invariants registration.
+    let agents_text = read(&repo.join("AGENTS.md"));
+    let layout = agents_text
+        .split_once("## Layout")
+        .expect("AGENTS.md needs a Layout section")
+        .1;
+    let layout = layout
+        .split_once("## Invariants")
+        .map(|(section, _)| section)
+        .unwrap_or(layout);
+    assert!(layout.contains("skills/dropout-studio-admin/"));
+    assert!(layout.contains("connection-and-auth.md"));
+    assert!(layout.contains("tools-and-resources.md"));
+    assert!(layout.contains("playbooks.md"));
+    let invariants = agents_text
+        .split_once("## Invariants")
+        .expect("AGENTS.md needs an Invariants section")
+        .1;
+    assert!(
+        invariants.contains("dropout-studio-admin")
+            && invariants.contains("only")
+            && invariants.contains("`ds-*`"),
+        "AGENTS.md Invariants must document the explicit dropout-studio-admin naming exception"
+    );
 }
