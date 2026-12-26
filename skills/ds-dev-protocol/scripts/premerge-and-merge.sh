@@ -25,14 +25,16 @@ pass_() { printf 'PASS %s\n' "$1" | tee -a "$out"; }
 fail_() { printf 'FAIL %s\n' "$1" | tee -a "$out"; FAILED=1; }
 logrow() { printf '{"ts": "%s", "engine": "", "provenance_mode": "", "gate": "%s", "tier": "%s", "round": 0, "key": "%s", "route": "", "model": "", "effort": "", "session_id": "", "parent_thread_id": "", "account": "", "driver_kind": "", "input_tokens": 0, "output_tokens": 0, "cost_usd": 0, "verdict": "", "status": "%s", "reason": "%s", "file": "", "file_sha256": "", "provider": "", "task_id": "%s"}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$2" "${final:-}" "$3" "$1" "$4" "$(basename "$EVID")" >> "$EVID/gates.log"; }
 prune_old_evid() {
-  local evid_real evid_root d st n=0
-  evid_real=$(cd "$EVID" && pwd -P) || return 0
+  local evid_real evid_root d st n=0 home_real=""
+  evid_real=$(CDPATH= cd -P -- "$EVID" >/dev/null 2>&1 && pwd -P) || return 0
   evid_root=$(dirname "$evid_real")
-  case $evid_root in ""|/|"$HOME") return 0 ;; esac
+  if [ -n "${HOME:-}" ]; then home_real=$(CDPATH= cd -P -- "${HOME%/}" >/dev/null 2>&1 && pwd -P) || home_real=${HOME%/}; fi
+  case "$evid_root" in ""|/|/tmp|/private/tmp|/var/tmp|/private/var/tmp|"${HOME:-}"|"${HOME:+${HOME%/}}"|"${home_real:-}") return 0 ;; esac
   for d in "$evid_root"/*; do
     [ -L "$d" ] && continue
     [ -d "$d" ] || continue
     [ "$d" = "$evid_real" ] && continue
+    [ -e "$d/.git" ] && continue
     [ -L "$d/PROGRESS.md" ] && continue
     [ -f "$d/PROGRESS.md" ] || continue
     if st=$(grep '^STATUS:' "$d/PROGRESS.md" 2>/dev/null | tail -n 1); then :; else continue; fi
