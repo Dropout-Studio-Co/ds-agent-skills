@@ -2598,6 +2598,94 @@ fn dropout_studio_admin_skill_contract() {
     let tools_lower = tools.to_lowercase();
 
     let studio_tools = [
+        "studio_overview_get",
+        "studio_onboarding_list",
+        "studio_onboarding_get",
+        "studio_onboarding_update_status",
+        "studio_onboarding_delete",
+        "studio_onboarding_export_csv",
+        "studio_referral_list",
+        "studio_referral_get",
+        "studio_referral_update_status",
+        "studio_referral_delete",
+        "studio_referral_export_csv",
+        "studio_chat_list",
+        "studio_chat_get",
+        "studio_chat_delete",
+        "studio_asset_metadata",
+    ];
+    let guarded_studio_tools = [
+        "studio_onboarding_delete",
+        "studio_referral_delete",
+        "studio_chat_delete",
+    ];
+    let horcrux_tools = [
+        "horcrux_shell_get",
+        "horcrux_home_get",
+        "horcrux_search",
+        "horcrux_stores_list",
+        "horcrux_store_get",
+        "horcrux_store_move_to_starter",
+        "horcrux_billing_list",
+        "horcrux_billing_decide_claim",
+        "horcrux_feedback_list",
+        "horcrux_feedback_triage",
+        "horcrux_feedback_publication",
+        "horcrux_feedback_github_sync",
+        "horcrux_feedback_merge",
+        "horcrux_feedback_export_info",
+        "horcrux_feedback_attachment_info",
+        "horcrux_operations_get",
+        "horcrux_operations_action",
+        "horcrux_releases_list",
+        "horcrux_releases_create",
+        "horcrux_releases_update",
+        "horcrux_releases_retire",
+        "horcrux_waitlist_list",
+        "horcrux_waitlist_delete",
+        "horcrux_waitlist_export_csv",
+    ];
+    let guarded_horcrux_tools = [
+        "horcrux_store_move_to_starter",
+        "horcrux_billing_decide_claim",
+        "horcrux_feedback_merge",
+        "horcrux_operations_action",
+        "horcrux_releases_retire",
+        "horcrux_waitlist_delete",
+    ];
+    let guarded_tools: Vec<&str> = guarded_studio_tools
+        .iter()
+        .chain(guarded_horcrux_tools.iter())
+        .copied()
+        .collect();
+    let guarded_actions = [
+        "revokeStarterReview",
+        "completeStarterReview",
+        "quarantineCustomStorefront",
+        "revokeCustomStorefront",
+        "recoverCustomStorefrontRevocation",
+        "recoverCustomStorefrontQuarantine",
+        "createCompliance",
+        "declareIncident",
+        "publishIncident",
+        "containIncident",
+        "recoverIncident",
+        "reopenIncident",
+        "decideCompliance",
+    ];
+    let unguarded_actions = [
+        "attestStarterReview",
+        "measureStarterSupport",
+        "measureStarterCost",
+        "attestStarterCourtesy",
+        "intakeCustomStorefrontVulnerability",
+        "transitionCustomStorefrontVulnerability",
+        "runCustomStorefrontRecoveryDrill",
+        "runStorefrontSandboxProof",
+        "runStorefrontSandboxAttestation",
+        "retryProvisioning",
+    ];
+    let invented_names = [
         "studio_get_overview",
         "studio_list_bangla_qr_claims",
         "studio_get_bangla_qr_claim",
@@ -2613,19 +2701,6 @@ fn dropout_studio_admin_skill_contract() {
         "studio_export_payouts_csv",
         "studio_publish_feedback",
         "studio_manage_release",
-    ];
-    let guarded_studio_tools = [
-        "studio_approve_bangla_qr_claim",
-        "studio_reject_bangla_qr_claim",
-        "studio_update_onboarding",
-        "studio_update_referral",
-        "studio_reply_chat",
-        "studio_delete_asset",
-        "studio_export_payouts_csv",
-        "studio_publish_feedback",
-        "studio_manage_release",
-    ];
-    let horcrux_tools = [
         "horcrux_bridge_status",
         "horcrux_list_services",
         "horcrux_get_service",
@@ -2649,9 +2724,6 @@ fn dropout_studio_admin_skill_contract() {
         "horcrux_list_audit_events",
         "horcrux_list_compliance_cases",
         "horcrux_list_starter_reviews",
-        "horcrux_operations_action",
-    ];
-    let guarded_actions = [
         "restart_service",
         "scale_service",
         "rollback_deployment",
@@ -2665,8 +2737,6 @@ fn dropout_studio_admin_skill_contract() {
         "resume_job",
         "move_store_to_starter",
         "resolve_compliance_case",
-    ];
-    let unguarded_actions = [
         "acknowledge_alert",
         "resolve_alert",
         "snooze_alert",
@@ -2679,13 +2749,15 @@ fn dropout_studio_admin_skill_contract() {
         "resume_schedule",
     ];
     assert_eq!(studio_tools.len(), 15);
+    assert_eq!(guarded_studio_tools.len(), 3);
     assert_eq!(horcrux_tools.len(), 24);
+    assert_eq!(guarded_horcrux_tools.len(), 6);
     assert_eq!(
         studio_tools.len() + horcrux_tools.len(),
         39,
         "the server exposes 15 Studio tools plus 24 Horcrux bridge tools"
     );
-    assert_eq!(guarded_studio_tools.len(), 9, "exactly 9 tools are guarded");
+    assert_eq!(guarded_tools.len(), 9, "exactly 9 tools are guarded");
     assert_eq!(guarded_actions.len(), 13);
     assert_eq!(unguarded_actions.len(), 10);
     for tool in studio_tools.iter().chain(horcrux_tools.iter()) {
@@ -2694,7 +2766,7 @@ fn dropout_studio_admin_skill_contract() {
             "tools-and-resources.md must catalog `{tool}`"
         );
     }
-    for tool in guarded_studio_tools {
+    for tool in &guarded_tools {
         assert!(
             tools.contains(&format!("`{tool}`")),
             "tools-and-resources.md must document guarded tool `{tool}`"
@@ -2732,18 +2804,42 @@ fn dropout_studio_admin_skill_contract() {
             .any(|action| unguarded_actions.contains(action)),
         "guarded and unguarded horcrux_operations_action actions must be disjoint"
     );
-
-    // Resources.
-    for resource in [
-        "studio://admin/overview",
-        "studio://admin/horcrux/shell",
-        "studio://admin/connection-guide",
-    ] {
+    for invented in invented_names {
         assert!(
-            tools.contains(resource),
-            "tools-and-resources.md must document resource {resource}"
+            !haystack.contains(invented),
+            "the skill must not mention invented tool or action `{invented}`"
         );
     }
+    assert!(
+        !lower.contains("preview: true"),
+        "guarded tools must be previewed by omitting confirmationToken, never with preview: true"
+    );
+
+    // Resources and their exact MIME types.
+    for (resource, mime) in [
+        ("studio://admin/overview", "application/json"),
+        ("studio://admin/horcrux/shell", "application/json"),
+        ("studio://admin/connection-guide", "text/markdown"),
+    ] {
+        let line = tools
+            .lines()
+            .find(|line| line.contains(resource))
+            .unwrap_or_else(|| panic!("tools-and-resources.md must document resource {resource}"));
+        assert!(
+            line.contains(mime),
+            "resource {resource} must advertise MIME {mime}: {line}"
+        );
+        if resource == "studio://admin/horcrux/shell" {
+            assert!(
+                !line.contains("text/markdown"),
+                "studio://admin/horcrux/shell returns application/json, not markdown docs"
+            );
+        }
+    }
+    assert!(
+        tools.contains("resources/list") && tools.contains("resources/read"),
+        "tools-and-resources.md must document the resource methods"
+    );
 
     // Connection, transport, authentication, rate limits and error surfaces.
     for required in [
@@ -2806,6 +2902,12 @@ fn dropout_studio_admin_skill_contract() {
         "confirmationtoken",
         "preview",
         "one-time",
+        "requiresconfirmation",
+        "confirmationaccepted",
+        "confirmationerror",
+        "expiresat",
+        "loadpreview",
+        "omit `confirmationtoken`",
     ] {
         assert!(
             lower.contains(required),
@@ -2833,13 +2935,28 @@ fn dropout_studio_admin_skill_contract() {
         "replay must explicitly skip loadPreview"
     );
 
-    // Schemas, bounds, enums, revisions and redaction rules.
+    // Schemas, bounds, enums, revision fields and redaction rules.
     for required in [
-        "expectedrevision",
-        "revision_conflict",
-        "redaction",
-        "limit",
-        "1..50",
+        "confirmationtoken",
+        "includepayoutdetails",
+        "includepayoutdetails: true",
+        "exactamountconfirmed",
+        "destinationconfirmed",
+        "amount_poisha",
+        "banglaqr.destination",
+        "livedestination",
+        "revision",
+        "cursor",
+        "1..300",
+        "1..100",
+        "1..160",
+        "1..1024",
+        "1..500",
+        "1..2000",
+        "enum",
+        "redacted",
+        "requiresreauth",
+        "never raw binary",
     ] {
         assert!(
             tools_lower.contains(required),
@@ -2855,18 +2972,18 @@ fn dropout_studio_admin_skill_contract() {
         "banglaqr.destination",
         "livedestination",
         "rejected",
-        "statuseditable",
+        "non-editable",
         "incomplete",
         "r2",
         "pdf",
         "d1",
         "includepayoutdetails: true",
         "truncated",
-        "move_store_to_starter",
+        "horcrux_store_move_to_starter",
         "triage",
         "publish",
-        "sync_github",
-        "merge",
+        "horcrux_feedback_github_sync",
+        "horcrux_feedback_merge",
         "compliance",
         "starter review",
         "waitlist",
@@ -2877,8 +2994,11 @@ fn dropout_studio_admin_skill_contract() {
         "expired",
         "replay",
         "unconfigured",
+        "not_configured",
         "operator mismatch",
         "oversized",
+        "horcrux_billing_decide_claim",
+        "bangla_qr",
     ] {
         assert!(
             lower.contains(required),

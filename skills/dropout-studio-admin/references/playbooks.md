@@ -1,129 +1,124 @@
 # Operational Playbooks
 
-Reference for `dropout-studio-admin`. Every runbook follows the same order: read live state with redaction, preview the guarded change, confirm with the one-time token, then re-read to verify. Never skip a preview or reuse a token.
+Reference for `dropout-studio-admin`. Every runbook follows the same order: read live state with redaction, preview the guarded change by omitting `confirmationToken`, execute with the one-time token, then re-read to verify. Never skip a preview or reuse a token.
 
 ## 1. Bangla QR Pro Claims
 
 ### Verify and approve a claim
 
-1. **List the queue:** call `studio_list_bangla_qr_claims` with `status: "pending"` (or `"under_review"`), `limit` up to 50, and page with `cursor`. Treat the masked summaries as an index only.
-2. **Live re-read:** call `studio_get_bangla_qr_claim` with `claimId`, `live: true` and `includeDestination: true`. This forces a live re-read of the payment record. Record `revision`, `amount_poisha`, and `liveVerification`.
-3. **Verify the live values:** the claim is approvable only when all of these hold:
-   - the live `liveVerification.amount_poisha` matches the claim's `amount_poisha`;
-   - the live `liveVerification.banglaQr.destination` is present and matches the recorded payout destination;
-   - `liveVerification.liveDestination` is present and agrees with `banglaQr.destination`;
-   - the operator has independently confirmed the exact amount and the destination.
-4. **Preview:** call `studio_approve_bangla_qr_claim` with `preview: true`, `claimId`, `expectedRevision` from the live read, literal booleans `exactAmountConfirmed: true` and `destinationConfirmed: true`, `liveAmountPoisha` equal to the live `amount_poisha`, `liveDestination` equal to the live `banglaQr.destination`, and an optional `reason`. Inspect the preview digest and expiry; nothing mutates yet.
-5. **Confirm:** repeat the same critical fields with the returned `confirmationToken` and without `preview: true`. Confirm only when the digest matches the previewed values.
-6. **Verify:** call `studio_get_bangla_qr_claim` live again and confirm status `approved` and the new revision. Report redacted details only (last 4 of the destination, masked claimant).
+1. **Read the billing workspace:** call `horcrux_billing_list` (optional `filter` `<=80` chars, `page >= 1`). Payment claims expose the live `amount_poisha` and `banglaQr.destination`; treat the listing as an index and confirm live values in the preview.
+2. **Check recent auth:** if any Horcrux tool returns `{ "requiresReauth": true, "returnTo": "/admin/horcrux/..." }`, stop and follow the re-authentication recovery below.
+3. **Preview:** call `horcrux_billing_decide_claim` with `claimId`, `decision: "verified"`, `expectedAmountPoisha` equal to the live `amount_poisha`, `expectedDestination` equal to the live destination shown in the preview (`banglaQr.destination` for `bangla_qr` claims, `payment_method` otherwise), `exactAmountConfirmed: true`, `destinationConfirmed: true`, optional `reason` (`1..500`) and `resolution` (`<=400`), and **omit `confirmationToken`**. The server runs `loadPreview` (read-only) and returns `requiresConfirmation: true` with the live claim preview, `confirmationToken` and `expiresAt`.
+4. **Verify the live values before executing:** the claim is approvable only when the preview's live `amount_poisha` exactly matches `expectedAmountPoisha`, the live `liveDestination` / `banglaQr.destination` exactly matches `expectedDestination`, and the operator has independently confirmed both the exact amount and the destination. If anything differs, do not execute; report the mismatch and re-preview with corrected values.
+5. **Execute:** call `horcrux_billing_decide_claim` again within `300_000` ms with the identical critical fields, the same `X-Admin-Operator`, and the returned `confirmationToken` (no `confirmationToken` on the preview call). The server re-loads the live claim on execute too and requires the same exact match; success returns `{ "executed": true, "tool": "horcrux_billing_decide_claim", ... }`.
+6. **Verify:** re-read `horcrux_billing_list` and confirm the claim is `verified` with the expected status and report redacted details only.
 
-If a live value differs from the claim, stop and do not approve; report the mismatch and re-read once after the payment settles.
+If a live value differs from the claim, stop and do not approve; report the mismatch. A confirmation failure returns HTTP `200` with a fresh preview (`requiresConfirmation: true`, `confirmationAccepted: false`, `confirmationError: <reason>`); recover per the failure table below, never by retrying the same token.
 
 ### Reject a claim
 
-1. **Live re-read:** call `studio_get_bangla_qr_claim` with `live: true` and `includeDestination: true`.
-2. **Preview:** call `studio_reject_bangla_qr_claim` with `preview: true`, `claimId`, `expectedRevision`, a non-empty `reason` (1..500 chars), and `liveDestination`.
-3. **Unverifiable destination:** when the live destination cannot be verified (for example the upstream record is missing), pass explicit `liveDestination: null`; a rejected decision still requires a non-empty `reason`.
-4. **Confirm and verify:** confirm with the matching `confirmationToken`, then live re-read to confirm status `rejected` and the new revision. Never leave `reason` empty and never reuse a preview token after a failed confirmation.
+1. **Read the billing workspace:** call `horcrux_billing_list` to locate the claim and its live `amount_poisha` and `banglaQr.destination`.
+2. **Preview:** call `horcrux_billing_decide_claim` with `claimId`, `decision: "rejected"`, `expectedAmountPoisha`, `expectedDestination`, a **non-empty `reason`** (`1..500`), optional `resolution`, and omit `confirmationToken`.
+3. **Unverifiable destination:** when the live destination cannot be verified for a `bangla_qr` claim, the server allows the live destination to be `null` (`liveDestination === null`); a rejected decision still requires a non-empty `reason`.
+4. **Execute and verify:** repeat the same critical fields with the returned `confirmationToken`, then re-read `horcrux_billing_list` to confirm the claim is `rejected`. Never leave `reason` empty and never reuse a token after a failed confirmation.
 
 ## 2. Studio Onboarding, Referrals, Chat and Assets
 
 ### Onboarding
 
-1. Call `studio_list_onboarding` with an optional `status`, `limit` in `1..50` and `cursor`.
-2. Treat `incomplete` applications as **non-editable**: they carry `statusEditable: false` and `studio_update_onboarding` returns `not_allowed` for them. Do not attempt to force an incomplete record into review; wait for the applicant to submit instead.
-3. For editable records (`submitted`, `in_review`, `approved`, `rejected`), preview `studio_update_onboarding` with `applicationId`, `expectedRevision`, the new `status` and `notes`; confirm with the matching token, then re-read.
+1. Call `studio_onboarding_list` with `cursor` (`1..300`); the list returns 100 rows per page. Fetch details with `studio_onboarding_get` (`id` `1..100`), which returns `submission`, `markdown`, `proposalPrompt` and `proposalDocument`.
+2. **Status updates are unguarded and non-destructive:** call `studio_onboarding_update_status` with `id` and `status` one of `new`, `contacted`, `onboarded`, `declined`. Records in `incomplete` status are **non-editable**: do not attempt to force an incomplete submission into another status; wait for the applicant to complete and resubmit.
+3. **CSV export:** call `studio_onboarding_export_csv` with `{}` for an injection-safe CSV.
+4. **Guarded delete:** preview `studio_onboarding_delete` by omitting `confirmationToken` with `id`; inspect the preview, execute with the returned token, then re-read. Deletion removes R2 assets and the proposal PDF **before** deleting the D1 row; if R2 deletion fails, the D1 row is left intact and the tool returns an `isError: true` result. Report the dependency failure and retry from a fresh preview after storage recovers.
 
 ### Referrals
 
-1. Read with `studio_list_operations` using `kind: "referral"` and the optional referral `status`.
-2. Preview `studio_update_referral` with `referralId`, `expectedRevision`, `action` (`approve | reject | void | note`), optional `rewardAmountPoisha` only with `approve`, and a non-empty `reason`.
-3. Confirm and re-read; masked referral PII stays masked in the report.
+1. Read with `studio_referral_list` (`cursor` `1..300`), then `studio_referral_get` (`id`, optional `includePayoutDetails`). Payout details are redacted unless the literal boolean `includePayoutDetails: true` is passed; only request them when the task requires them and never copy them into reports.
+2. **Status updates are unguarded and non-destructive:** call `studio_referral_update_status` with `id` and `status` one of `new`, `contacted`, `converted`, `paid`, `declined`.
+3. **CSV export:** call `studio_referral_export_csv` with **`includePayoutDetails: true`** as a literal boolean; missing, `false` or string values are rejected. Keep payout details out of logs and reports.
+4. **Guarded delete:** preview `studio_referral_delete` by omitting `confirmationToken` with `id`; execute with the returned token within `300_000` ms, then re-read.
 
 ### Chat support
 
-1. Read with `studio_list_operations` using `kind: "chat_session"`. Messages arrive truncated to the newest 20 with `messagesTruncated: true` and `nextMessageCursor` when older messages exist.
-2. When `messagesTruncated` is true, page with `messageCursor` (returned as `nextMessageCursor`) until the context needed for the reply is complete; never answer from a truncated transcript.
-3. Preview `studio_reply_chat` with `sessionId`, `expectedRevision`, `body` (1..4000 chars) and optional `closeSession: true`; confirm, then re-read the session.
+1. Read with `studio_chat_list` (`cursor` `1..300`), then `studio_chat_get` with `{ id, limit? }` (`limit` `1..500`, default 500).
+2. `studio_chat_get` returns `conversation`, `messages`, `truncated` and `totalCount`. When `truncated` is true, the returned messages are incomplete compared with `totalCount`; never answer from a truncated transcript, re-read with the largest allowed `limit`, and report any remaining truncation instead of guessing.
+3. **Guarded delete:** preview `studio_chat_delete` by omitting `confirmationToken` with `id`; execute with the returned token, then re-read the conversation list to verify deletion.
 
 ### Assets
 
-1. Read with `studio_list_operations` using `kind: "asset"`. Signed URLs are never returned.
-2. Preview `studio_delete_asset` with `assetId`, `expectedRevision`, the exact `r2ObjectKey`, the `pdfObjectKey` when a PDF exists, and a non-empty `reason`.
-3. Confirm and verify. Deletion order is enforced: R2 objects and any PDF are deleted first, and the D1 row is deleted only after both storage deletions succeed. If R2 or PDF deletion fails, the server returns `dependency_failed` and the D1 row remains; report the failure and retry after the storage issue is resolved with a fresh preview.
-
-### Payouts CSV
-
-1. Preview `studio_export_payouts_csv` with `from`, `to` (window up to 366 days), the literal boolean `includePayoutDetails: true` (string `"true"`, omitted or `false` is rejected with `invalid_input`), and optional `currency` (`BDT` or `USD`).
-2. Confirm with the token. The preview shows only row count and digest; confirm returns a short-lived CSV download reference and `expiresAt`.
-3. Never print payout details, account numbers or the CSV contents in reports or logs.
+1. Call `studio_asset_metadata` with `key` (`1..1024`). It returns asset metadata plus an encoded `/admin/assets/...` URL, never raw binary and never signed credentials.
+2. Do not print asset bytes or credentials in reports. Asset removal outside onboarding deletion is not exposed as a Studio tool; report the limitation instead of inventing a call.
 
 ## 3. Horcrux Store Move to Starter
 
-1. Check `horcrux_bridge_status`; if it returns `requiresReauth: true`, stop and follow the re-authentication recovery below before any read or write.
-2. Read the store from `horcrux_get_service` and any open starter review from `horcrux_list_starter_reviews`. Record the store `storeId` and `revision`.
-3. Preview `horcrux_operations_action` with `action: "move_store_to_starter"`, `storeId`, `expectedRevision`, optional `effectiveAt` within 30 days, and a non-empty `reason`. Confirm the preview shows the current plan and intended effective time.
-4. Confirm with the `confirmationToken`, then re-read the store and starter review list to verify the plan change and new revision. Report masked owner details only.
+1. Read the shell and home first: `horcrux_shell_get` (badges and recent-auth expiry) and `horcrux_home_get` (attention items). If any call returns `{ "requiresReauth": true, "returnTo": "/admin/horcrux/..." }`, stop and follow the re-authentication recovery below.
+2. Find the store with `horcrux_stores_list` (`query?` `<=100`, `page >= 1`) and read it with `horcrux_store_get` (`storeId` `1..160`) for store detail, transition analysis and starter policy. Record `storeId`, `revision` and the working set.
+3. **Preview:** call `horcrux_store_move_to_starter` omitting `confirmationToken` with `storeId`, optional `workingSet: "selected"`, the current `workingSetRevision`, and optional `productIds`, `memberIds` and `courierIds` lists. Inspect the previewed transition analysis and working set.
+4. **Execute:** repeat the identical critical parameters with the returned `confirmationToken` within `300_000` ms.
+5. **Verify:** re-read `horcrux_store_get` and `horcrux_stores_list` to confirm the starter plan and updated revision. Report masked owner details only.
 
 ## 4. Feedback Triage, Publication, GitHub Sync and Merge
 
-1. Read with `studio_list_feedback` and select the record's `feedbackId` and `revision`.
-2. For each step, preview `studio_publish_feedback` with `preview: true`, `feedbackId`, `expectedRevision`, the `action` and a non-empty `reason`:
-   - `triage` moves `new` to `triaged`;
-   - `publish` moves `triaged` to `published`;
-   - `sync_github` moves `published` to `synced` and requires `githubIssueNumber` (>= 1);
-   - `merge` moves `synced` to `closed` or `merged` state, requires `githubIssueNumber` and the 40-lowercase-hex `mergeSha`;
-   - `close` closes a feedback item without further publication.
-3. Confirm each step with its token and re-read the feedback item for the new revision. Never skip states or reuse an earlier token; reporter PII stays masked throughout.
+1. **Read:** call `horcrux_feedback_list` with optional `q` (`<=100`), `triage` (`<=80`), `type` (`<=80`), `page >= 1` and `id` (`<=160`). Use `horcrux_feedback_export_info` for protected export tar URL metadata and `horcrux_feedback_attachment_info` for attachment metadata and a protected URL, never raw binary.
+2. **Triage (non-destructive, unguarded):** call `horcrux_feedback_triage` with `id`, current `revision`, `triageState`, optional `internalNote` (`<=2000`) and `reason` (`10..500`). Re-read to capture the new revision.
+3. **Publication (non-destructive, unguarded):** call `horcrux_feedback_publication` with `id`, `revision`, `requestRevision >= 0`, `lifecycle`, optional `publicTitle` (`<=120`), `publicDescription` (`<=1000`), `publicUpdate` (`<=1000`), `published`, `changelogUrl` (`<=500`), `releaseId` (`<=160`), and `reason` (`10..500`).
+4. **GitHub sync (non-destructive, unguarded):** call `horcrux_feedback_github_sync` with `id`, `revision`, `action` one of `push` or `reject`, and `reason` (`10..500`).
+5. **Merge (guarded):** preview `horcrux_feedback_merge` by omitting `confirmationToken` with `id`, `revision`, `requestId`, `requestRevision >= 0`, `mergeTarget` (`1..200`) and `reason` (`10..500`); execute with the returned token within `300_000` ms, then re-read the feedback record to confirm the new revision.
+6. Reporter personal data stays masked throughout; never skip a revision check or reuse an earlier token.
 
 ## 5. Operations, Incidents, Compliance and Starter Reviews
 
-### Alerts and incidents
+### Operations workspace
 
-1. Read with `horcrux_list_alerts` / `horcrux_get_alert` and `horcrux_list_incidents` / `horcrux_get_incident`.
-2. Unguarded actions need no preview: `acknowledge_alert`, `resolve_alert`, `snooze_alert`, `add_incident_note`, `assign_incident`, `update_incident_status`, `refresh_service_health`, `invalidate_cache`, `pause_schedule` and `resume_schedule` through `horcrux_operations_action`.
-3. Guarded actions need preview and confirmation: `restart_service`, `scale_service`, `rollback_deployment`, `deploy_release`, `promote_release`, `set_feature_flag`, `update_config`, `rotate_secret`, `run_job`, `cancel_job` and `resume_job`. Preview, verify bounds (`replicas` 1..20, `rolloutPercentage` 0..100), confirm with the token, and re-read.
+1. Read with `horcrux_operations_get` (optional `sandboxProofRun` `1..160`) for incidents, security state and the starter review workspace; pair with `horcrux_home_get` and `horcrux_search` (`query` `1..100`).
+2. **`horcrux_operations_action` unguarded actions (10, execute directly):** `attestStarterReview`, `measureStarterSupport`, `measureStarterCost`, `attestStarterCourtesy`, `intakeCustomStorefrontVulnerability`, `transitionCustomStorefrontVulnerability`, `runCustomStorefrontRecoveryDrill`, `runStorefrontSandboxProof`, `runStorefrontSandboxAttestation`, `retryProvisioning`.
+3. **`horcrux_operations_action` guarded actions (13, preview then execute):** `revokeStarterReview`, `completeStarterReview`, `quarantineCustomStorefront`, `revokeCustomStorefront`, `recoverCustomStorefrontRevocation`, `recoverCustomStorefrontQuarantine`, `createCompliance`, `declareIncident`, `publishIncident`, `containIncident`, `recoverIncident`, `reopenIncident`, `decideCompliance`. For each, call with `action` and its action-specific fields while omitting `confirmationToken`, inspect the preview, then repeat with the identical fields and the returned token.
 
-### Compliance cases
+### Incidents and custom storefronts
 
-1. Read with `horcrux_list_compliance_cases`.
-2. Preview `horcrux_operations_action` with `action: "resolve_compliance_case"`, `caseId`, `expectedRevision`, `resolution` (`cleared | escalated | actioned`) and `reason` (1..2000 chars; `escalated` requires at least 20 chars).
-3. Confirm, then re-read the case. Keep PII masked in all reports.
+1. Declare and publish an incident with the guarded `declareIncident` and `publishIncident` actions; contain, recover or reopen only with the guarded `containIncident`, `recoverIncident` and `reopenIncident` actions.
+2. Quarantine, revoke and recover a custom storefront only through the guarded `quarantineCustomStorefront`, `revokeCustomStorefront`, `recoverCustomStorefrontRevocation` and `recoverCustomStorefrontQuarantine` actions.
+3. Vulnerability intake, transitions, recovery drills, sandbox proof/attestation and `retryProvisioning` are unguarded; re-read `horcrux_operations_get` after each action to verify state.
+
+### Compliance
+
+1. Read the compliance workspace and starter review context via `horcrux_operations_get`.
+2. Create a compliance case with the guarded `createCompliance` action (preview by omitting `confirmationToken`, execute with the token).
+3. Decide a case with the guarded `decideCompliance` action; preview first, verify the case fields, execute with the token, then re-read `horcrux_operations_get`.
 
 ### Starter reviews
 
-1. Read with `horcrux_list_starter_reviews`; use `horcrux_list_starter_reviews` status filters (`pending | in_review | approved | rejected`) and page with `cursor`.
-2. Review evidence using `horcrux_get_service` and `horcrux_list_audit_events`; apply store plan changes only through the guarded `move_store_to_starter` playbook above.
+1. Read the starter review workspace with `horcrux_operations_get` and inspect badges with `horcrux_shell_get`.
+2. Use the guarded `completeStarterReview` or `revokeStarterReview` actions for review decisions (preview then execute). Use the unguarded `attestStarterReview`, `measureStarterSupport`, `measureStarterCost` and `attestStarterCourtesy` actions for supporting checks.
+3. Keep personal data masked in all reports and re-read after every action.
 
 ## 6. Releases and Waitlist
 
-### Studio releases and waitlist
+### Horcrux releases
 
-1. Read with `studio_list_operations` (`kind: "release"` or `kind: "waitlist"`).
-2. Preview `studio_manage_release` with `kind`, `targetId`, `expectedRevision`, `action` (`publish | update | delete`), optional `status` (for `update` only) and a non-empty `reason`.
-3. **Non-accepted delete guard:** deleting a waitlist entry is allowed only when its current status is not `accepted` (`pending`, `invited` or `rejected`). A delete on an `accepted` entry fails `not_allowed`; never try to bypass it — use the supported lifecycle instead.
-4. Confirm and re-read the item. For releases, verify `publish` sets status `published` and archived releases cannot be republished without an `update`.
+1. Read with `horcrux_releases_list`.
+2. Create or update with the unguarded non-destructive `horcrux_releases_create` and `horcrux_releases_update`; `publicKey` must match `^[a-z0-9][a-z0-9-]{2,140}$`, `availability` is one of `unavailable`, `preview`, `limited`, `generally_available`, `retired`, and `highlights` has at least one entry of at most 500 characters each. Updates carry the current `revision`.
+3. **Retire (guarded):** preview `horcrux_releases_retire` by omitting `confirmationToken` with `id`, `revision` and `reason` (`10..500`); execute with the returned token, then re-read `horcrux_releases_list`.
 
-### Horcrux releases and deployments
+### Horcrux waitlist
 
-1. Read with `horcrux_list_releases` / `horcrux_get_release` and `horcrux_list_deployments` / `horcrux_get_deployment`.
-2. Preview `deploy_release`, `promote_release` or `rollback_deployment`; verify environment and release values, confirm with the token, and re-read the release and deployment state.
+1. Read with `horcrux_waitlist_list`; export with `horcrux_waitlist_export_csv`, which streams CSV text plus the `/admin/horcrux/waitlist/export` URL. Keep exported personal data out of reports and logs.
+2. **Guarded delete with non-accepted guard:** preview `horcrux_waitlist_delete` by omitting `confirmationToken` with `id` (`1..160`). Only non-accepted rows may be deleted; accepted rows cannot be deleted, so the guard rejects the call and must never be bypassed. Execute with the returned token within `300_000` ms, then re-read.
 
 ## 7. Failure and Edge Recovery
 
 | Condition | What you see | Recovery |
 | --- | --- | --- |
-| Horcrux re-authentication needed | `requiresReauth: true` payload or `requires_reauth` tool error | Stop, tell the operator which Horcrux session needs re-authorization, wait for confirmation, then retry the read once. Never loop retries or ask for credentials. |
-| Revision conflict | Tool error `revision_conflict` with `currentRevision` | Re-read the record live, summarize what changed, and preview again with the new `expectedRevision`. Never reuse the old token. |
-| Rate limited | HTTP `429` with `Retry-After` seconds | Wait the full `Retry-After` (plus small jitter); if still limited, stop and report. Never hammer the endpoint. |
+| Horcrux re-authentication needed | `{ "requiresReauth": true, "returnTo": "/admin/horcrux/..." }` from any Horcrux bridge tool | Stop, tell the operator to re-authorize at `returnTo`, wait for confirmation, then retry the call once. Never loop retries or ask for credentials. |
+| Revision conflict | Tool result `isError: true` naming the stale `revision` or `requestRevision` | Re-read the record live, summarize what changed, and retry with the current revision. Never reuse an old token. |
+| Rate limited | HTTP `429` with `Retry-After` seconds (120 calls per 60 seconds per operator) | Wait the full `Retry-After` (plus small jitter); if still limited, stop and report. Never hammer the endpoint. |
 | Authentication rate limit | HTTP `429` after 20 auth failures in 15 minutes per IP (`cf-connecting-ip`) | Stop immediately, verify `ADMIN_MCP_TOKEN` configuration, and wait out the window; do not guess tokens. |
-| Expired confirmation token | Confirmation failure `expired` (TTL `300_000` ms elapsed) | Re-read live state and run a fresh preview; never reuse the expired token. |
-| Replayed confirmation token | Confirmation failure `replay`; server rejects before `loadPreview` runs | Treat the operation as already executed, live re-read to confirm the applied state, and preview only if a new change is still needed. |
-| Malformed or tampered token | Confirmation failure `malformed` or `signature` | Discard the token, preview again and pass the returned token unchanged. Never edit token contents. |
-| Wrong tool or operator on token | Confirmation failure `tool` or `operator` (HTTP `403` operator mismatch) | Preview with the intended tool and the correct `X-Admin-Operator` header; never spoof another operator. |
-| Critical parameter changed | Confirmation failure `digest` | Re-inspect the difference and re-preview with the corrected critical parameters. |
-| Unconfigured confirmation | HTTP `503` with reason `not_configured` | Fail closed and report that the signing secret is unconfigured; the operator must configure it. Never retry as if it were transient. |
-| Oversized request | HTTP `413` above 262144 bytes | Reduce the payload, lower `limit`, narrow fields or split the operation; never remove guard fields to shrink the body. |
-| Unauthorized or invalid request | HTTP `401`, `400`, `405`, `415` or JSON-RPC `-32601`/`-32602` | Fix the token, operator header, HTTP method, content type, method name or parameters. Do not retry unchanged. |
-| Dependency failure | Tool error `dependency_failed` (for example R2/PDF deletion before the D1 row delete) | Keep the safe state, report the failing dependency, and retry from a fresh preview after it recovers. |
-| Truncated data | `truncated: true`, `messagesTruncated: true` or `notesTruncated: true` | Page with `nextCursor` / `nextMessageCursor` before deciding; never act on incomplete data. |
+| Expired confirmation token | HTTP `200` fresh preview with `confirmationError: "expired"` (TTL `300_000` ms elapsed) | Re-read live state and run a fresh preview; never reuse the expired token. |
+| Replayed confirmation token | HTTP `200` fresh preview with `confirmationError: "replay"`; the server skips `loadPreview` and echoes `criticalParams` | Treat the operation as already executed, live re-read to confirm the applied state, and preview only if a new change is still needed. |
+| Malformed or tampered token | HTTP `200` fresh preview with `confirmationError: "malformed"` or `"signature"` | Discard the token, preview again (omit `confirmationToken`) and pass the returned token unchanged. Never edit token contents. |
+| Wrong tool, digest or operator on token | `confirmationError: "tool"`, `"digest"` or `"operator"`; a non-allowlisted `X-Admin-Operator` returns HTTP `403` operator mismatch | Preview with the intended tool, corrected critical parameters, and the correct `X-Admin-Operator` header; never spoof another operator. |
+| Unconfigured confirmation or server | HTTP `200` fresh preview with `confirmationError: "not_configured"`, or HTTP `503` `Admin MCP is not configured.` when `ADMIN_MCP_TOKEN` is unset or shorter than 32 characters | Fail closed: report that the signing secret or `ADMIN_MCP_TOKEN` is unconfigured; the operator must configure it with `wrangler secret put ADMIN_MCP_TOKEN` and the confirmation secret. Never retry as if it were transient. |
+| Oversized request | HTTP `413` above 262144 bytes (256 KiB) | Reduce the payload, lower the page/limit, narrow fields or split the operation; never remove guard fields to shrink the body. |
+| Unauthorized or invalid request | HTTP `401`, `400`, `405`, `415`, or JSON-RPC `-32601`, `-32602`, `-32603` | Fix the token, operator header, HTTP method, content type, method name or arguments. Do not retry unchanged. |
+| Tool validation or runtime failure | MCP tool result with `isError: true` and a text explanation | Read the explanation, correct the input or precondition, and re-read live state before retrying. Keep the safe state intact (for example, a failed R2/PDF delete leaves the D1 row intact). |
+| Truncated data | `truncated: true` on `studio_chat_get` or a list cursor | Re-read with the maximum allowed `limit` or next `cursor` before deciding; never act on incomplete data. |
