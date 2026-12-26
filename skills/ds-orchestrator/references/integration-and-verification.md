@@ -88,7 +88,7 @@ On any trip: write exact raw output to an external evidence file, interrupt the 
 
 ### Zero-exception 100% settle gate
 
-Settle via `t3_thread_organize` (`action: settle`) only when 100% of items (required, optional and human) across the current thread and all linked parent/child threads are complete and verified:
+Auto-settle child threads via `t3_thread_organize` (`action: settle`, always passing the child's `threadId`) only when 100% of items (required, optional and human) across the current thread and all linked parent/child threads are complete and verified:
 
 1. **0 active items across all linked threads:** every enrolled workstream is integrated and verified, every child is finished or explicitly closed, clean-context verification is green, and no optional item is silently dropped; any deferred item is explicitly logged in the parent deferral log with reason, owner, next step and evidence path.
 2. **Verification green:** serial rebase-then-verify and clean-context verification passed for the integrated work, with raw command proof.
@@ -96,7 +96,7 @@ Settle via `t3_thread_organize` (`action: settle`) only when 100% of items (requ
 4. **Deferral log complete:** every deferred item is recorded in the explicit deferral log with reason, owner, next step and evidence path.
 5. **Runtime clean:** no running child or delegate, no background processes, and worktrees either cleaned or documented with `git worktree prune` applied where safe.
 
-Only then call `t3_thread_organize` with `action: settle`. If any precondition fails, do not settle; complete all remaining AI-doable items in Audit-and-Finish mode, report the exact blockers and keep the workstream active or explicitly deferred.
+Only then call `t3_thread_organize` with `action: settle` on the eligible child thread (always passing the child's `threadId`). **Parent `ORCHESTRATOR` exception:** never auto-settle the main parent `ORCHESTRATOR` thread—never call `t3_thread_organize` with `action: settle` omitting `threadId` or targeting the parent `threadId`; keep the parent `ORCHESTRATOR` thread open so the user can manually review completed work across all child threads and the parent thread before settling it themselves. If any precondition fails, do not settle; complete all remaining AI-doable items in Audit-and-Finish mode, report the exact blockers and keep the workstream active or explicitly deferred.
 
 ### Reporting pairing
 

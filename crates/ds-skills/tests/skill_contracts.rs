@@ -2119,6 +2119,31 @@ fn orchestrator_skill_contract() {
         );
     }
 
+    // Parent ORCHESTRATOR auto-settle exemption: auto-settle child threads only,
+    // never auto-settle the main parent ORCHESTRATOR thread.
+    for required in [
+        "never auto-settle the main parent `orchestrator` thread",
+        "auto-settle child threads",
+        "always passing the child's `threadid`",
+        "manual user review and settlement",
+    ] {
+        assert!(
+            body_lower.contains(required),
+            "SKILL.md must define the parent ORCHESTRATOR auto-settle exemption: {required}"
+        );
+    }
+    assert!(
+        integration_lower.contains("never auto-settle the main parent `orchestrator` thread")
+            && integration_lower.contains("always passing the child's `threadid`"),
+        "integration-and-verification.md must exempt the parent ORCHESTRATOR thread from auto-settlement while keeping child-thread auto-settlement"
+    );
+    let primitives_lower = primitives.to_lowercase();
+    assert!(
+        primitives_lower.contains("never auto-settle the main parent `orchestrator` thread")
+            && primitives_lower.contains("targets child threads only"),
+        "t3-primitives-and-templates.md must restrict action: settle auto-settlement to child threads only"
+    );
+
     // Polish nits: output summary and reference summary cover both reporting contracts.
     let output_line = body
         .lines()
