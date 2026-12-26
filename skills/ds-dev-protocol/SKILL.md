@@ -46,7 +46,7 @@ Four roles, one model each, no substitution:
 - **Planner grounding and failure modes:** ground APIs, SDKs and versions in live files/docs; plans cover failure modes, error and edge boundaries, isolation and security invariants; reviewers cite `file:line`.
 - **Context discipline:** one fresh thread per task (Conductor, or `/compact` early); keep implementer runs <250K input tokens with minimal diffs.
 - **Discovery:** offload read-only discovery to the pinned implementer or Gemini Helium (`opencode/gemini-helium`, never Gemini 4 Hydrogen, never gates/edits; Shopify Hydrogen untouched); verify `file:line` as Conductor. Batch parallel tools, parallelize review+security, keep stable prefixes, bundle micro-changes in `diff-large`.
-- **Independent verification (MUST):** conductor reads full diff and runs the Blast-Radius Matrix checks (`reference.md`) wrapped in `verify`, preferring `check:changed`/targeted lint, types and tests; implementer's green claim is not evidence.
+- **Independent verification (MUST):** conductor reads full diff and runs Blast-Radius Matrix (`reference.md`) changed-scope checks wrapped in `verify` (`check:changed`/targeted lint, types, tests; bootstrap fresh worktrees or dep/binding changes only); implementer claims are not evidence.
 - **Two-strike escalation:** round 1 → one retry with targeted `--notes` in the same plan; round 2 → stop blind retries, run `diagnosing-bugs`, then a fresh Planner re-plan. Hard cap: 3 rounds/step and plan.
 
 ## 2. Risk tier and effort triggers (MUST, before planning; rules decide, not judgment)
@@ -96,7 +96,7 @@ Never commit to main. One branch/worktree per workstream from latest default bra
 
 ## 6. Implement Gated tasks through implement.sh, test-first, and verify locally
 
-RED → GREEN → REFACTOR for behavior changes + regression test per bug fix. Match repo conventions; no unrelated edits. Repo lint, types, tests, build, and affected E2E/UI checks: all MUST pass before any review gate, scoped by the Blast-Radius Matrix (`reference.md`) and wrapped in `verify` with `check:changed`/targeted checks preferred (for E2E/UI run locally only what PR CI does not run; green CI covers the rest). Never skip hooks, delete tests or loosen gates. For bug fixes, conductor confirms RED in a scratch detached worktree at base with only its tests, logs `RED confirmed: <cmd> -> <failing line>` in `PROGRESS.md`, rejecting setup failures (`implement.sh --discard`, rerun with `--notes`); implementer RED claims never count.
+RED → GREEN → REFACTOR for behavior changes + regression test per bug fix. Match repo conventions; no unrelated edits. Changed-scope checks all MUST pass before any review gate, scoped by the Blast-Radius Matrix (`reference.md`) and wrapped in `verify` with `check:changed`/targeted checks preferred (for build/E2E/UI run locally only what PR CI does not run; layout/CSS uses unit tests + ephemeral visual checks, not new E2E). Never skip hooks, delete tests or loosen gates. For bug fixes, conductor confirms RED in a scratch detached worktree at base with only its tests, logs `RED confirmed: <cmd> -> <failing line>` in `PROGRESS.md`, rejecting setup failures (`implement.sh --discard`, rerun with `--notes`); implementer RED claims never count.
 
 **Gated implementation (MUST).** Each step runs from the root of its clean, linked task worktree:
 

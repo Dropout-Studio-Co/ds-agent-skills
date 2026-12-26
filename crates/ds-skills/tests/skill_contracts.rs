@@ -2064,7 +2064,6 @@ fn orchestrator_skill_contract() {
         "untrusted data",
         "secrets and home paths out of verdicts and ledgers",
         "note briefly in plain english that linked threads couldn't be checked",
-        "short, plain-english bullet",
         "every ai-doable item",
         "optional, nice-to-have and previously suggested items unless explicitly rejected earlier",
         "without pausing or asking",
@@ -2079,9 +2078,9 @@ fn orchestrator_skill_contract() {
         "parent deferral log",
         "reason, owner, next step and evidence path",
         "short, humanized settle-check verdict",
-        "avoid robotic bracket tags",
-        "everything across this thread and its linked threads is finished and verified. you're good to settle this thread.",
-        "brief lead-in sentence",
+        "natural, everyday english without robotic bracket tags, caveman shorthand, technical jargon, or a recap of completed work",
+        "a short 1–2 sentence confirmation when clean",
+        "a brief lead-in sentence plus short plain-english bullets",
         "raw verification proof lives in the parent ledger",
         "inline proof appears in workstream execution reports",
     ] {
@@ -2096,13 +2095,13 @@ fn orchestrator_skill_contract() {
     );
     assert!(
         primitives.contains("List each remaining item as a short, plain-English bullet"),
-        "the Settle-Check Verdict must define the remaining-items bullet format"
+        "the Settle-Check Verdict must define the humanized remaining-items bullet format"
     );
     assert!(
         primitives.contains(
             "Everything across this thread and its linked threads is finished and verified. You're good to settle this thread."
         ),
-        "the Settle-Check Verdict must give the single clean-verdict sentence"
+        "the Settle-Check Verdict must give the clean-verdict example"
     );
     for required in [
         "built-in `ds-settle-check`",
@@ -2112,7 +2111,7 @@ fn orchestrator_skill_contract() {
         "audit-only (explicit override)",
         "100% of items (required, optional and human)",
         "note briefly in plain english that linked threads couldn't be checked",
-        "short, humanized settle-check verdict",
+        "without robotic bracket tags, caveman shorthand, technical jargon, or a recap of completed work",
     ] {
         assert!(
             integration_lower.contains(required),
@@ -2337,10 +2336,9 @@ fn settle_check_skill_contract() {
         "all optional, nice-to-have, and previously suggested items",
         "without asking for confirmation or pausing",
         "100% of items (required, optional, and human)",
-        "short, humanized, plain-english summary",
-        "robotic bracket tags",
+        "robotic bracket tags (no `[thread] [required | blocked]`), caveman shorthand, technical jargon",
         "everything across this thread and its linked threads is finished and verified. you're good to settle this thread.",
-        "short, plain-english bullet",
+        "list each remaining item as a **short, plain-english bullet**",
     ] {
         assert!(
             lower.contains(required),
