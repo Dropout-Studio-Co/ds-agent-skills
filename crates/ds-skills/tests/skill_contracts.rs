@@ -2864,10 +2864,10 @@ fn dropout_studio_admin_skill_contract() {
         "x-admin-operator",
         "support@dropoutstudio.co",
         "cf-connecting-ip",
-        "20",
-        "15",
-        "120",
-        "60",
+        "20 auth failures",
+        "15 minutes",
+        "120 auth calls",
+        "60 seconds",
         "429",
         "retry-after",
         "262144",
@@ -2880,12 +2880,154 @@ fn dropout_studio_admin_skill_contract() {
         "403",
         "413",
         "415",
-        "500",
         "503",
     ] {
         assert!(
             lower.contains(required),
             "the skill must document the verified MCP transport/auth contract: {required}"
+        );
+    }
+
+    // Review round 1: exact HTTP transport and error matrix.
+    for required in [
+        "method not allowed. use post.",
+        "invalid content-length header.",
+        "content-type must be application/json.",
+        "request body is too large.",
+    ] {
+        assert!(
+            lower.contains(required),
+            "the skill must document the exact plain-JSON transport error body: {required}"
+        );
+    }
+    assert!(
+        !connection.contains("OPTIONS"),
+        "non-POST methods are GET, DELETE, PUT and PATCH only; OPTIONS is not exported"
+    );
+    for method in ["get", "delete", "put", "patch"] {
+        assert!(
+            connection.to_lowercase().contains(&format!("`{method}`")),
+            "connection-and-auth.md must list the non-POST method `{method}`"
+        );
+    }
+    let internal_error_line = connection
+        .lines()
+        .find(|line| line.contains("-32603"))
+        .unwrap_or_else(|| panic!("connection-and-auth.md must document JSON-RPC -32603"));
+    assert!(
+        internal_error_line.contains("`200`") && !internal_error_line.contains("`500`"),
+        "-32603 must return HTTP 200, not 500: {internal_error_line}"
+    );
+    assert!(
+        !connection.contains("| `500` |"),
+        "connection-and-auth.md must not contain a false HTTP 500 JSON-RPC row"
+    );
+
+    // Review round 1: confirmation tokens are signed directly with ADMIN_MCP_TOKEN;
+    // there is no separate confirmation signing secret.
+    assert!(
+        lower.contains("${admin_mcp_token}:dropout-studio-admin-mcp-confirm-v1"),
+        "the confirmation HMAC key must use ADMIN_MCP_TOKEN directly"
+    );
+    for stale in [
+        "confirmation signing secret",
+        "signing secret",
+        "confirmation secret",
+    ] {
+        assert!(
+            !lower.contains(stale),
+            "the skill must not mention a separate {stale}"
+        );
+    }
+    assert!(
+        lower.contains("iserror: true")
+            && lower.contains("confirmation replay protection is not configured."),
+        "unconfigured replay protection must surface as an isError tool result"
+    );
+    assert!(
+        lower.contains("is not configured as a fresh preview")
+            || lower.contains("never as a successful mutation"),
+        "unconfigured confirmation must not be described as a fresh preview"
+    );
+
+    // Review round 1: only referral payout details are redacted server-side;
+    // customer PII must be redacted client-side before reports or logs.
+    assert!(
+        lower.contains("client-side"),
+        "the skill must require client-side PII redaction"
+    );
+    for stale in [
+        "personal data masked",
+        "personal data is masked",
+        "list views are metadata only",
+    ] {
+        assert!(
+            !lower.contains(stale),
+            "the skill must not claim server-side customer PII masking: {stale}"
+        );
+    }
+
+    // Review round 1: exact confirmation wire details.
+    assert!(
+        lower.contains("unix epoch milliseconds"),
+        "expiresAt must be documented as Unix epoch milliseconds"
+    );
+    assert!(
+        !connection.to_lowercase().contains("iso-8601"),
+        "expiresAt must not be documented as ISO-8601"
+    );
+    assert!(
+        !lower.contains("issue time") && !lower.contains("`iat`"),
+        "confirmation payload has no issue time"
+    );
+    for claim in [
+        "\"v\": 1",
+        "\"tool\"",
+        "\"operator\"",
+        "\"digest\"",
+        "\"exp\"",
+        "\"nonce\"",
+    ] {
+        assert!(
+            connection.contains(claim),
+            "connection-and-auth.md must document confirmation payload claim {claim}"
+        );
+    }
+    assert!(
+        lower.contains("two different mcp tool names")
+            && lower.contains("payload.tool")
+            && lower.contains("different `horcrux_operations_action` action"),
+        "tool mismatch must only apply across two different MCP tool names; a different action fails with digest"
+    );
+
+    // Review round 1: exact loadPreview split across the 9 guarded tools.
+    assert!(
+        lower.contains("5 guarded tools load live state")
+            && lower.contains("4 guarded tools")
+            && lower.contains("echo caller-supplied"),
+        "the skill must document the 5 live-reload vs 4 echo loadPreview split"
+    );
+    for live_tool in [
+        "studio_onboarding_delete",
+        "studio_referral_delete",
+        "studio_chat_delete",
+        "horcrux_billing_decide_claim",
+        "horcrux_waitlist_delete",
+    ] {
+        assert!(
+            tools.contains(live_tool),
+            "tools-and-resources.md must list live-reload guarded tool {live_tool}"
+        );
+    }
+    for echo_tool in [
+        "horcrux_store_move_to_starter",
+        "horcrux_feedback_merge",
+        "horcrux_operations_action",
+        "horcrux_releases_retire",
+    ] {
+        assert!(
+            tools.contains(echo_tool),
+            "tools-and-resources.md must list echo-preview guarded tool {echo_tool}"
         );
     }
 
@@ -2965,6 +3107,7 @@ fn dropout_studio_admin_skill_contract() {
     }
 
     // Playbook contract details.
+    let playbooks_lower = playbooks.to_lowercase();
     for required in [
         "exactamountconfirmed",
         "destinationconfirmed",
@@ -3001,7 +3144,7 @@ fn dropout_studio_admin_skill_contract() {
         "bangla_qr",
     ] {
         assert!(
-            lower.contains(required),
+            playbooks_lower.contains(required),
             "playbooks must cover the operational runbook detail: {required}"
         );
     }
