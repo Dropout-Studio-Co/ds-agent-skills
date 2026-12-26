@@ -1,6 +1,6 @@
 # ds-agent-skills
 
-A collection of 12 Dropout Studio (`ds-*`) skills for AI coding assistants (like Claude Code and OpenCode). Each skill works across web, mobile, native, desktop, TV, CLI, and backend projects — teaching your AI assistant how to handle a specific job from start to finish.
+A collection of 13 Dropout Studio skills (twelve using the `ds-*` prefix plus the operationally named `dropout-studio-admin`) for AI coding assistants (like Claude Code and OpenCode). Each skill works across web, mobile, native, desktop, TV, CLI, and backend projects — teaching your AI assistant how to handle a specific job from start to finish.
 
 > This is a personal workflow collection shared as-is, not a commercial product.
 
@@ -54,6 +54,12 @@ Once installed, type the phrase in the right column whenever you want to use a s
 | [`ds-agent-docs`](skills/ds-agent-docs/) | Audits and syncs all repository documentation (`README`s, guides, architecture) and AI instruction files (`AGENTS.md`, `CLAUDE.md`, IDE rules, skills) against live repo truth. | `/ds-agent-docs` |
 | [`ds-mind-palace`](skills/ds-mind-palace/) | Curates your Mind Palace knowledge base — discovers high-signal evidence read-only, updates rooms, decisions, lessons, and indexes, and publishes canonical Markdown through the Mind Palace scripts with a durable checkpoint. | `/ds-mind-palace` or `/ds-mind-palace --dry-run` |
 
+### Operations & Admin
+
+| Skill | What it does | What to type |
+| --- | --- | --- |
+| [`dropout-studio-admin`](skills/dropout-studio-admin/) | Operates the Dropout Studio admin MCP server — verifies and decides Bangla QR Pro claims, manages onboarding, referrals, chat, assets, feedback, releases, and waitlist, and runs Horcrux operations actions with two-step preview and HMAC-SHA256 confirmation. | `Run dropout-studio-admin.` |
+
 ### Media & Utilities
 
 | Skill | What it does | What to type |
@@ -66,6 +72,7 @@ Once installed, type the phrase in the right column whenever you want to use a s
 - **Updating packages:** `ds-deps-upgrade` only makes changes when you ask for it by name (`/ds-deps-upgrade`). If you casually ask to "update my dependencies," it will only show you a plan. You can also run `/ds-deps-upgrade plan` anytime to preview changes first.
 - **Using `ds-dev-protocol`:** Skills other than `ds-dev-protocol` and `ds-orchestrator` work with whichever AI assistant you already use. `ds-dev-protocol` needs extra tools signed in on your computer: T3 Code (Antigravity and OpenCode providers; gates run as T3 `delegate_task` children), GitHub CLI (`gh`) for pull requests and checks, and OpenCode (`opencode`) for the implementer route. If you don't use those, you can ignore or remove the `ds-dev-protocol` folder.
 - **Using `ds-orchestrator`:** `ds-orchestrator` runs as the parent orchestrator inside T3 Code, using T3 Code's orchestration MCP primitives to resolve projects, adopt mentioned threads, launch worktree-isolated child threads, and enforce integration, verification, and a strict settle gate. If you don't use T3 Code, you can ignore or remove the `ds-orchestrator` folder.
+- **Using `dropout-studio-admin`:** `dropout-studio-admin` talks to the Dropout Studio admin MCP server over HTTP and requires the operator's `ADMIN_MCP_TOKEN` secret; guarded changes always use two-step preview and confirmation. If you don't administer Dropout Studio, you can ignore or remove the `dropout-studio-admin` folder.
 
 ## License
 
