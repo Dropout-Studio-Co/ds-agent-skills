@@ -5,7 +5,7 @@ Work through these steps in order, and keep every round's prompt and tool calls 
 1. Read once, at the start: {WORKTREE}/AGENTS.md, {WORKTREE}/CLAUDE.md and the files they point to, then the paths under "Files" below. That is your context. Do not re-read the same file, sweep the repo or dig through history.
 2. Change only the paths listed under "Files" and follow "Design" exactly. Never change the plan or its scope, add or upgrade a dependency, touch a lockfile, or delete a test.
 3. Write and run the commands under "Tests" one at a time, in order: write the test, see it fail, then make it pass. Each one must be a command the conductor can run verbatim: it fails before your change and passes after it, with no manual steps. Record the exact command and its result.
-4. Run the repo's lint, type check, tests and build that apply, and fix what fails. Record each exact command and its result.
+4. Run only the lint, type check, tests and build that the change's blast radius requires (see the Blast-Radius & Risk-Tiered Verification Matrix in `reference.md`): prefer `check:changed` and targeted lint/types/tests with `--bail=1` and `--reporter=dot` over cold full suites on narrow edits, escalate to full build/typecheck/lint/test only when the blast radius warrants it, and fix what fails. Record each exact command and its result.
 5. Write {RESULT} last, as JSON: {"status": "done" or "escalate", "files_changed": [...], "tests_run": [{"command": "...", "result": "pass" or "fail"}], "not_checked": [...], "notes": "..."}. "not_checked" lists everything you could not verify with a command (device, network, credentials, server, visual check) and is [] only when nothing was skipped. Then stop at once: no further reading or checks.
 
 Hard rules, no exceptions:

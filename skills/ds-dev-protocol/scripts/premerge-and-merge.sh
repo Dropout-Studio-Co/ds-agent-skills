@@ -24,6 +24,26 @@ TMP=$(mktemp -d "${TMPDIR:-/tmp}/premerge.XXXXXX"); trap 'rm -rf "$TMP"' EXIT; o
 pass_() { printf 'PASS %s\n' "$1" | tee -a "$out"; }
 fail_() { printf 'FAIL %s\n' "$1" | tee -a "$out"; FAILED=1; }
 logrow() { printf '{"ts": "%s", "engine": "", "provenance_mode": "", "gate": "%s", "tier": "%s", "round": 0, "key": "%s", "route": "", "model": "", "effort": "", "session_id": "", "parent_thread_id": "", "account": "", "driver_kind": "", "input_tokens": 0, "output_tokens": 0, "cost_usd": 0, "verdict": "", "status": "%s", "reason": "%s", "file": "", "file_sha256": "", "provider": "", "task_id": "%s"}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$2" "${final:-}" "$3" "$1" "$4" "$(basename "$EVID")" >> "$EVID/gates.log"; }
+prune_old_evid() {
+  local evid_real evid_root d st n=0
+  evid_real=$(cd "$EVID" && pwd -P) || return 0
+  evid_root=$(dirname "$evid_real")
+  case $evid_root in ""|/|"$HOME") return 0 ;; esac
+  for d in "$evid_root"/*; do
+    [ -L "$d" ] && continue
+    [ -d "$d" ] || continue
+    [ "$d" = "$evid_real" ] && continue
+    [ -L "$d/PROGRESS.md" ] && continue
+    [ -f "$d/PROGRESS.md" ] || continue
+    if st=$(grep '^STATUS:' "$d/PROGRESS.md" 2>/dev/null | tail -n 1); then :; else continue; fi
+    case $st in 'STATUS: done'|'STATUS: done '*) ;; *) continue ;; esac
+    [ -n "$(find "$d" -maxdepth 0 -mtime +14 2>/dev/null)" ] || continue
+    [ -n "$(find "$d/PROGRESS.md" -maxdepth 0 -mtime +14 2>/dev/null)" ] || continue
+    if rm -rf "$d" 2>/dev/null; then n=$((n + 1)); fi
+  done
+  printf 'INFO pruned %s completed EVID dir(s) >14d\n' "$n" >> "$out"
+  return 0
+}
 base=""; prhead=""; prstate=""
 if [ "$mode" = repo ]; then
   if git diff --quiet HEAD; then pass_ "clean tracked tree at $key"; else fail_ "tracked tree is dirty"; fi
@@ -60,5 +80,5 @@ printf '%s' "$body" > "$TMP/body.md"
 py body-block "$TMP/body.md" "$out" "$key" "$TMP/newbody.md"
 if gh pr edit "$pr" --body-file "$TMP/newbody.md" 2>>"$out"; then pass_ "PR body updated with premerge block"; else fail_ "gh pr edit failed"; exit 1; fi
 if gh pr view "$pr" --json body 2>/dev/null | py body-has-key "$key"; then pass_ "PR body block contains $key"; else fail_ "PR body block missing $key"; exit 1; fi
-if gh pr merge "$pr" --squash --match-head-commit "$key" 2>>"$out"; then pass_ "merged PR $pr at $key"; logrow merged "" "$key" "squash merge"; else fail_ "gh pr merge failed"; exit 1; fi
+if gh pr merge "$pr" --squash --match-head-commit "$key" 2>>"$out"; then pass_ "merged PR $pr at $key"; logrow merged "" "$key" "squash merge"; prune_old_evid; else fail_ "gh pr merge failed"; exit 1; fi
 exit 0

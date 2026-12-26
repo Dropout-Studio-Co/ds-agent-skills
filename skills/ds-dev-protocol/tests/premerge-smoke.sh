@@ -36,45 +36,30 @@ new_ev() { E=$T/$1; rm -rf "$E"; mkdir -p "$E"; }
 # gf EV GATE KEY [VERDICT] [FINDINGS] [TIER] [NONCE]: write a gate.sh-shaped JSON file and print its basename.
 # NONCE changes the file bytes only, so a re-plan can overwrite plan-<key>.json with different provenance.
 gf() { local ev=$1 gate=$2 key=$3 verdict=${4:-pass} findings=${5:-[]} tier=${6:-medium} nonce=${7:-} name="$2-$3.json"
-  if [ "$gate" = plan ]; then
-    jq -n --arg tier "$tier" --arg nonce "$nonce" '{structured_output:{gate:"plan",tier:$tier,acceptance_criteria:["a"],design:"d",files:["g.txt"],tests:["t"],risks:[],rollback:"r"},provenance:(if $nonce=="" then {} else {nonce:$nonce} end)}' > "$ev/$name"
-  else
-    jq -n --arg gate "$gate" --arg key "$key" --arg verdict "$verdict" --argjson findings "$findings" --arg nonce "$nonce" '{structured_output:{gate:$gate,head_sha:$key,verdict:$verdict,summary:"ok",findings:$findings},provenance:(if $nonce=="" then {} else {nonce:$nonce} end)}' > "$ev/$name"
-  fi
-  printf '%s\n' "$name"
-}
+  if [ "$gate" = plan ]; then jq -n --arg tier "$tier" --arg nonce "$nonce" '{structured_output:{gate:"plan",tier:$tier,acceptance_criteria:["a"],design:"d",files:["g.txt"],tests:["t"],risks:[],rollback:"r"},provenance:(if $nonce=="" then {} else {nonce:$nonce} end)}' > "$ev/$name"
+  else jq -n --arg gate "$gate" --arg key "$key" --arg verdict "$verdict" --argjson findings "$findings" --arg nonce "$nonce" '{structured_output:{gate:$gate,head_sha:$key,verdict:$verdict,summary:"ok",findings:$findings},provenance:(if $nonce=="" then {} else {nonce:$nonce} end)}' > "$ev/$name"; fi
+  printf '%s\n' "$name"; }
 json_or_string() { jq -cn --arg v "$1" '$v | try fromjson catch $v'; }
 # row EV GATE KEY TIER STATUS VERDICT FILE [k=v ...]: append a T3-verified row with the gate's route/effort defaults.
 # Every row gets its own child session_id and a shared non-empty parent_thread_id (a child thread is never reused).
 RS=0
-row() { local a=("$@") n; n=$((RS + 1)); RS=$n
-  local ev=${a[0]} gate=${a[1]} key=${a[2]} tier=${a[3]} status=${a[4]} verdict=${a[5]} fname=${a[6]}
-  local effort route model account dk fsha row kv k v parsed
+row() { local a=("$@") n; n=$((RS + 1)); RS=$n; local ev=${a[0]} gate=${a[1]} key=${a[2]} tier=${a[3]} status=${a[4]} verdict=${a[5]} fname=${a[6]} effort route model account dk fsha row kv k v parsed
   effort=$(rt effort "$gate" "$tier")
   if [ "$gate" = plan ]; then route=$NR; model=$NM; account=$NEON_ACCT; dk=$NDK; else route=$OR; model=$OM; account=$REV_ACCT; dk=$ODK; fi
   fsha=""; [ -n "$fname" ] && [ -f "$ev/$fname" ] && fsha=$(shasum -a 256 "$ev/$fname" | awk '{print $1}')
   row=$(jq -cn --arg gate "$gate" --arg key "$key" --arg tier "$tier" --arg status "$status" --arg verdict "$verdict" --arg route "$route" --arg model "$model" --arg effort "$effort" --arg account "$account" --arg dk "$dk" --arg fname "$fname" --arg fsha "$fsha" --arg sid "child-$n" \
     '{ts:"2026-11-11T00:00:00Z",gate:$gate,tier:$tier,round:1,key:$key,base_ref:"",base_sha:"",diff_sha256:"",head_sha:$key,facts_sha256:"",route:$route,model:$model,effort:$effort,session_id:$sid,parent_thread_id:"parent-1",account:$account,driver_kind:$dk,input_tokens:0,output_tokens:0,cost_usd:0,verdict:$verdict,status:$status,reason:"",file:$fname,file_sha256:$fsha,engine:"t3-delegate",provenance_mode:"t3-verified"}')
-  for kv in "${a[@]:7}"; do
-    k=${kv%%=*}; v=${kv#*=}
-    parsed=$(json_or_string "$v")
-    row=$(printf '%s' "$row" | jq -c --arg k "$k" --argjson v "$parsed" '.[$k]=$v')
-  done
-  printf '%s\n' "$row" >> "$ev/gates.log"
-}
-rowb() { local ev=$1 gate=$2 key=$3 tier=$4 status=$5 verdict=$6 file=$7 bs ds; shift 7
-  bs=$(git -C "$R" merge-base origin/main "$key"); ds=$(git -C "$R" diff --no-color --full-index "$bs" "$key" | shasum -a 256 | awk '{print $1}')
+  for kv in "${a[@]:7}"; do k=${kv%%=*}; v=${kv#*=}; parsed=$(json_or_string "$v")
+    row=$(printf '%s' "$row" | jq -c --arg k "$k" --argjson v "$parsed" '.[$k]=$v'); done
+  printf '%s\n' "$row" >> "$ev/gates.log"; }
+rowb() { local ev=$1 gate=$2 key=$3 tier=$4 status=$5 verdict=$6 file=$7 bs ds; shift 7; bs=$(git -C "$R" merge-base origin/main "$key"); ds=$(git -C "$R" diff --no-color --full-index "$bs" "$key" | shasum -a 256 | awk '{print $1}')
   row "$ev" "$gate" "$key" "$tier" "$status" "$verdict" "$file" "base_ref=origin/main" "base_sha=$bs" "diff_sha256=$ds" "$@"; }
-setrow() { local p=$E/gates.log gate=$1 field=$2 value=$3 parsed
-  parsed=$(json_or_string "$value")
-  jq -c --arg gate "$gate" --arg k "$field" --argjson v "$parsed" 'if .gate==$gate then .[$k]=$v else . end' "$p" > "$p.tmp" && mv "$p.tmp" "$p"
-}
+setrow() { local p=$E/gates.log gate=$1 field=$2 value=$3 parsed; parsed=$(json_or_string "$value")
+  jq -c --arg gate "$gate" --arg k "$field" --argjson v "$parsed" 'if .gate==$gate then .[$k]=$v else . end' "$p" > "$p.tmp" && mv "$p.tmp" "$p"; }
 delrows() { local p=$E/gates.log gate=$1
-  jq -c --arg gate "$gate" 'select(.gate!=$gate)' "$p" > "$p.tmp" && mv "$p.tmp" "$p"
-}
+  jq -c --arg gate "$gate" 'select(.gate!=$gate)' "$p" > "$p.tmp" && mv "$p.tmp" "$p"; }
 nodk() { local p=$E/gates.log
-  jq -c 'del(.driver_kind)' "$p" > "$p.tmp" && mv "$p.tmp" "$p"
-}
+  jq -c 'del(.driver_kind)' "$p" > "$p.tmp" && mv "$p.tmp" "$p"; }
 # base_ev EV TIER KEY: facts, PLAN/tier re-check, plan row and review (plus security on High), all T3-verified.
 base_ev() { E=$T/$1; rm -rf "$E"; mkdir -p "$E"; local fs fname
   printf 'facts\n' > "$E/facts.md"; fs=$(shasum -a 256 "$E/facts.md" | awk '{print $1}')
@@ -261,16 +246,12 @@ droplowplan() { local p=$E/gates.log
 }
 # refusal EV [k=v ...]: append the row gate.sh logs when an agent-config change forces the tier up from Low.
 AGENTCFG='agent config changed: tier must be at least medium'
-refusal() { local ev=$1 n; shift; n=$((RS + 1)); RS=$n
-  local row kv k v parsed
+refusal() { local ev=$1 n; shift; n=$((RS + 1)); RS=$n; local row kv k v parsed
   row=$(jq -cn --arg sid "child-$n" --arg reason "$AGENTCFG" --arg key "$H" \
     '{ts:"2026-11-03T00:00:00Z",engine:"t3-delegate",provenance_mode:"",gate:"review",tier:"low",round:1,key:$key,base_ref:"",base_sha:"",diff_sha256:"",head_sha:$key,facts_sha256:"",route:"",model:"",effort:"",session_id:$sid,parent_thread_id:"parent-1",account:"",driver_kind:"",input_tokens:0,output_tokens:0,cost_usd:0,verdict:"",status:"invalid",reason:$reason,file:"",file_sha256:""}')
-  for kv in "$@"; do
-    k=${kv%%=*}; v=${kv#*=}; parsed=$(json_or_string "$v")
-    row=$(printf '%s' "$row" | jq -c --arg k "$k" --argjson v "$parsed" '.[$k]=$v')
-  done
-  printf '%s\n' "$row" >> "$ev/gates.log"
-}
+  for kv in "$@"; do k=${kv%%=*}; v=${kv#*=}; parsed=$(json_or_string "$v")
+    row=$(printf '%s' "$row" | jq -c --arg k "$k" --argjson v "$parsed" '.[$k]=$v'); done
+  printf '%s\n' "$row" >> "$ev/gates.log"; }
 # agentref EV TIER [k=v ...]: a Low->TIER raise excused by the gate.sh agent-config Low review refusal.
 agentref() { local n=$1 target=$2; shift 2; E=$T/$n; rm -rf "$E"; mkdir -p "$E"; local fs f
   printf 'facts\n' > "$E/facts.md"; fs=$(shasum -a 256 "$E/facts.md" | awk '{print $1}')
@@ -371,5 +352,16 @@ chk "carry refused for a partial-base source" bash -c "[ $PRC = 1 ] && ! grep -q
 carry_case carry-fail; f=$(gf "$CASE_E" review "$CASE_X" fail '[]' medium); sh=$(shasum -a 256 "$CASE_E/$f" | awk '{print $1}')
 setrow review verdict fail; setrow review file_sha256 "$sh"; echo "$CASE_H" > "$T/gh.head"; : > "$T/calls.log"; pmrun "$CASE_E" "$CASE_D" 1
 chk "fail on the same diff blocks carry" bash -c "[ $PRC = 1 ] && grep -q 'failed on this exact diff' '$T/pm.out' && ! grep -q CARRY '$T/pm.out'"
+# --- EVID pruning: prunes only >14d STATUS: done siblings, never current/active/symlink ---
+base_ev prune/cur medium "$H"; PR=$T/prune; mkdir -p "$PR/old-done" "$PR/new-done" "$PR/old-prog" "$PR/old-block" "$PR/old-noprog" "$T/prune-target"
+printf 'STATUS: done\n' > "$PR/old-done/PROGRESS.md"; printf 'STATUS: done\n' > "$PR/new-done/PROGRESS.md"; printf 'STATUS: done\n' > "$PR/cur/PROGRESS.md"
+printf 'STATUS: in-progress\n' > "$PR/old-prog/PROGRESS.md"; printf 'STATUS: blocked external - wait\n' > "$PR/old-block/PROGRESS.md"; printf 'STATUS: done\n' > "$T/prune-target/PROGRESS.md"
+ln -s "$T/prune-target" "$PR/link-done"; : > "$PR/cur/premerge-$H.txt"
+touch -t 202501010000 "$PR/old-done" "$PR/old-done/PROGRESS.md" "$PR/old-prog" "$PR/old-prog/PROGRESS.md" "$PR/old-block" "$PR/old-block/PROGRESS.md" "$PR/old-noprog" "$PR/cur" "$PR/cur/PROGRESS.md" "$T/prune-target" "$T/prune-target/PROGRESS.md"
+pm_reset; pmrun "$E" "$R" 1
+chk "prune: >14d STATUS: done sibling removed and logged; active/new/symlink/current kept" bash -c "[ $PRC = 0 ] && [ ! -e '$PR/old-done' ] && grep -qF 'INFO pruned 1 completed EVID dir(s) >14d' '$E/premerge-$H.txt' && [ -f '$PR/new-done/PROGRESS.md' ] && [ -f '$PR/old-prog/PROGRESS.md' ] && [ -f '$PR/old-block/PROGRESS.md' ] && [ -d '$PR/old-noprog' ] && [ -L '$PR/link-done' ] && [ -f '$T/prune-target/PROGRESS.md' ] && [ -f '$PR/cur/PROGRESS.md' ]"
+base_ev prune-fail/cur medium "$H"; PF=$T/prune-fail; mkdir -p "$PF/old-done"; printf 'STATUS: done\n' > "$PF/old-done/PROGRESS.md"; touch -t 202501010000 "$PF/old-done" "$PF/old-done/PROGRESS.md"
+pm_reset; echo deadbeef > "$T/gh.head"; pmrun "$E" "$R" 1
+chk "prune: failed premerge keeps completed sibling" bash -c "[ $PRC = 1 ] && [ -f '$PF/old-done/PROGRESS.md' ]"
 printf '\n%s\n' "$([ $FAILED = 0 ] && echo 'PRE-MERGE TESTS PASSED' || echo 'PRE-MERGE TESTS FAILED')"
 exit $FAILED
