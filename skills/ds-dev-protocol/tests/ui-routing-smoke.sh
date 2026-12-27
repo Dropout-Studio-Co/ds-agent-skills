@@ -8,7 +8,7 @@ chk() { local d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d";
 IFS=$'\t' read -r P1PROV P1ROUTE P1MODEL P1OPT P1DK <<< "$(rt ui-gate-tsv plan | sed -n 1p)"
 IFS=$'\t' read -r R1PROV R1ROUTE R1MODEL R1OPT R1DK <<< "$(rt ui-gate-tsv review | sed -n 1p)"
 P1_ALL=(neon-a neon-b); R1_ALL=("${P1_ALL[@]}"); IFS=$'\t' read -r P2PROV P2ROUTE P2MODEL P2OPT P2DK <<< "$(rt ui-gate-tsv plan | sed -n 2p)"; chk "exactly two active plan UI tiers" test "$(rt ui-gate-tsv plan | wc -l | tr -d ' ')" = 2
-IFS=$'\t' read -r IPROV IROUTE IMODEL IMODELID IEFF IPIN IACCT IMAX <<< "$(rt impl-tsv)"
+IFS=$'\t' read -r IPROV IROUTE IMODEL IMODELID IEFF IPIN IACCT IMAX <<< "$(rt impl-tsv | sed -n 1p)"
 caps() { local out='[]' spec model dk inst can
   for spec in "$@"; do IFS='|' read -r model dk inst can <<< "$spec"
     if [ -n "$can" ] && [ "$can" = 0 ]; then can=false; else can=true; fi
@@ -105,10 +105,10 @@ for spec in "${P1_ALL[0]}|$P1MODEL|$P1OPT|$P1ROUTE|u2a" "${P1_ALL[1]}|$P1MODEL|$
 chk "2-tier UI failover neon -> neon_opencode -> blocked exit 3" bash -c "[ $RC = 3 ] && tail -1 '$E/gates.log' | grep -q '\"status\": \"blocked\"' && tail -1 '$E/gates.log' | grep -q '$P2MODEL quota exhausted on every live instance' && ! ls '$E'/plan-*.json 2>/dev/null"
 
 ALT=$T/alt; cp -R "$ROOT" "$ALT"
-jq '.routes.alt_primary = {label:"Alt Primary",provider:"alt-primary-provider",model:"alt-primary-1",option_key:"effort",driver_kind:"alt-primary"}
-  | .routes.alt_mid = {label:"Alt Mid",provider:"alt-mid-provider",model:"alt-mid-1",option_key:"effort",driver_kind:"alt-shared"}
+jq '.routes.ap = {label:"Alt Primary",provider:"alt-primary-provider",model:"alt-primary-1",option_key:"effort",driver_kind:"alt-primary"}
+  | .routes.am = {label:"Alt Mid",provider:"alt-mid-provider",model:"alt-mid-1",option_key:"effort",driver_kind:"alt-shared"}
   | .routes.neon.driver_kind = "alt-shared"
-  | .ui_gates.plan = [{route:"alt_primary",efforts:{low:"medium",medium:"medium",high:"medium"},trigger_effort:"high"},{route:"alt_mid",efforts:{low:"medium",medium:"medium",high:"medium"},trigger_effort:"high"},{route:"neon",efforts:{low:"medium",medium:"medium",high:"medium"},trigger_effort:"high"}]
+  | .ui_gates.plan = [{route:"ap",efforts:{low:"medium",medium:"medium",high:"medium"},trigger_effort:"high"},{route:"am",efforts:{low:"medium",medium:"medium",high:"medium"},trigger_effort:"high"},{route:"neon",efforts:{low:"medium",medium:"medium",high:"medium"},trigger_effort:"high"}]
   | .ui_gates.review = .ui_gates.plan' "$ALT/routing.json" > "$T/alt-routing.tmp" && mv "$T/alt-routing.tmp" "$ALT/routing.json"
 ds_skills routing --skill-dir "$ALT" sync || bad "alt ui routing sync"
 A1=$(ds_skills routing --skill-dir "$ALT" ui-gate-tsv plan | sed -n 1p); A2=$(ds_skills routing --skill-dir "$ALT" ui-gate-tsv plan | sed -n 2p); A3=$(ds_skills routing --skill-dir "$ALT" ui-gate-tsv plan | sed -n 3p)
@@ -154,7 +154,7 @@ pm_write() { local ev=$1 cfg=$2 gate=$3 k=$4 route=$5 ui=$6 eff=$7 tier2=$8 body
   local name="$gate-$k.json" model dk acct fs row extra
   model=$(jq -r --arg r "$route" '.routes[$r] | .model // .model_id' "$cfg")
   dk=$(jq -r --arg r "$route" '.routes[$r].driver_kind' "$cfg")
-  case $route in alt_mid) acct=alt-mid-a ;; neon) acct=neon-a ;; deepseek) acct=deepseek-a ;; *) acct=fallback-a ;; esac
+  case $route in am) acct=alt-mid-a ;; neon) acct=neon-a ;; deepseek) acct=deepseek-a ;; *) acct=fallback-a ;; esac
   jq -n --argjson body "$body" '{structured_output:$body,provenance:{}}' > "$ev/$name"
   fs=$(shasum -a 256 "$ev/$name" | awk '{print $1}')
   row=$(jq -cn --arg gate "$gate" --arg k "$k" --arg route "$route" --arg model "$model" --arg eff "$eff" --arg acct "$acct" --arg dk "$dk" --arg tier "$tier2" --arg name "$name" --arg fs "$fs" \
@@ -187,7 +187,7 @@ pmrun() { ( cd "$T" && EVID="$T/$1" bash "$2" --diff "$T/pdiff" >"$T/pout" 2>&1 
 pmc() { local n=$1 w=$2 s=$3; shift 3; pm_ev "$n" "$@"; pmrun "$n" "$s"; if [ "$w" = 0 ]; then chk "$n" test "$PRC" = 0; else chk "$n" test "$PRC" = 1; fi; }
 PM=$ROOT/scripts/premerge-and-merge.sh; APM=$ALT/scripts/premerge-and-merge.sh; OP_EFF=$(rt ui-effort plan medium '' "$P1ROUTE"); PH=$(rt ui-effort plan high '' "$P1ROUTE"); RV_M=$(rt ui-effort review medium '' "$R1ROUTE"); RV_H=$(rt ui-effort review low '' "$R1ROUTE"); DESC="the primary UI tier"
 pmc "premerge accepts ui=true Neon plan/review" 0 "$PM" medium "$ROOT/routing.json" "$P1ROUTE" true "$OP_EFF" medium "$R1ROUTE" true "$RV_M" -
-pmc "premerge accepts active alt_mid" 0 "$APM" medium "$ALT/routing.json" "$A2R" true "$AE2" medium "$A2R" true "$AE2" -
+pmc "premerge accepts active am" 0 "$APM" medium "$ALT/routing.json" "$A2R" true "$AE2" medium "$A2R" true "$AE2" -
 pmc "premerge rejects ui=true Neon medium plan low" 1 "$PM" medium "$ROOT/routing.json" "$P1ROUTE" true low medium "$R1ROUTE" true "$RV_M" -
 pmc "premerge rejects ui=true Neon medium review low" 1 "$PM" medium "$ROOT/routing.json" "$P1ROUTE" true "$OP_EFF" medium "$R1ROUTE" true low -
 pmc "premerge rejects ui=true Neon high-tier plan low" 1 "$PM" high "$ROOT/routing.json" "$P1ROUTE" true low high "$R1ROUTE" true "$RV_H" security

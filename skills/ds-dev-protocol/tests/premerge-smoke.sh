@@ -5,7 +5,7 @@ set -uo pipefail; unset SKILL
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P); PM=$ROOT/scripts/premerge-and-merge.sh
 . "$(dirname "$0")/ds-skills-env.sh"; rt() { ds_skills routing --skill-dir "$ROOT" "$@"; }
 IFS=$'\t' read -r NP NR NM NO NDK <<< "$(rt gate-tsv plan | sed -n 1p)"; IFS=$'\t' read -r OP OR OM OO ODK <<< "$(rt gate-tsv review | sed -n 1p)"
-IFS=$'\t' read -r IR IP IM ID IE IPIN IDK ICM <<< "$(rt impl-tsv)"; NEON_ACCT=neon-a; REV_ACCT=neon-a
+IFS=$'\t' read -r IR IP IM ID IE IPIN IDK ICM <<< "$(rt impl-tsv | sed -n 1p)"; NEON_ACCT=neon-a; REV_ACCT=neon-a
 export NR NM NEON_ACCT NDK OR OM REV_ACCT ODK IR IM IE
 T=$(mktemp -d "${TMPDIR:-/tmp}/premerge-smoke.XXXXXX"); T=$(cd "$T" && pwd -P)
 export T HOME="$T/home" XDG_STATE_HOME="$T/state" PATH="$T/bin:$PATH"

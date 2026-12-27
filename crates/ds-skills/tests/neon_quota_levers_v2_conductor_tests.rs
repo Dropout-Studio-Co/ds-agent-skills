@@ -749,7 +749,16 @@ fn implement_sh_audit_pre_gate_and_fail_closed() {
         &[],
     );
     assert_eq!(tsv.0, 0, "{}", both(&tsv));
-    let pin = tsv.1.trim().split('\t').nth(5).unwrap().to_string();
+    let pin = tsv
+        .1
+        .lines()
+        .next()
+        .unwrap()
+        .trim()
+        .split('\t')
+        .nth(5)
+        .unwrap()
+        .to_string();
     assert!(calls_txt.contains(&format!("--model {pin}")), "{calls_txt}");
     assert!(evid.join("audit-notes-pre-gate-audit.md").is_file());
     let o = imrun(
@@ -1277,7 +1286,7 @@ fn docs_contracts_and_size_limits() {
         skill_md.len()
     );
     for needle in [
-        "opencode/gemini-helium",
+        "Gemini Helium",
         "Gemini 4 Hydrogen",
         "--from-child",
         "--audit",
@@ -1321,7 +1330,7 @@ fn docs_contracts_and_size_limits() {
         "ds-skills verify",
         "ds-skills gate-prep",
         "ds-skills cleanup",
-        "opencode/gemini-helium",
+        "Gemini Helium",
         "Gemini 4 Hydrogen",
         "Shopify Hydrogen",
         "trail skeleton",

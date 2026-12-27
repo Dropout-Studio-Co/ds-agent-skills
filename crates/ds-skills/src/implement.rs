@@ -3,8 +3,9 @@
 //! Helpers for `scripts/implement.sh`: the plan lookup, the brief builder, the
 //! OpenCode export classifier, the delimiter-leak scan, the process reaper and
 //! the outcome checks of one implementer round. Every row goes to
-//! `EVID/impl.log` in the Python helper's key order, and the route, model,
-//! effort and cost cap come only from `routing.json` through [`crate::routing`].
+//! `EVID/impl.log` in the Python helper's key order, and the ordered implementer
+//! routes, model, effort and cost cap come only from `routing.json` through
+//! [`crate::routing`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -538,9 +539,12 @@ fn setup_row(fields: &mut RowFields, values: &[String]) {
 // Commands
 // ---------------------------------------------------------------------------
 
-fn check(implementer: &routing::Implementer, evid: &Path) -> u8 {
+fn check(implementers: &[routing::Implementer], evid: &Path) -> u8 {
     let mut bad: Vec<String> = Vec::new();
-    let maximum = implementer.max_cost_usd.as_f64().unwrap_or(0.0);
+    if implementers.is_empty() {
+        println!("no implementer routes are configured");
+        return 1;
+    }
     // Python raises out of `rows()` here, so an unreadable log is exit 1, never
     // an empty log that reports "routes ok".
     let rows = match rows(&evid.join("impl.log")) {
@@ -550,6 +554,21 @@ fn check(implementer: &routing::Implementer, evid: &Path) -> u8 {
             return 1;
         }
     };
+    let round_of = |row: &Value| -> i64 {
+        match row.get("round") {
+            Some(Value::Number(number)) => number
+                .as_i64()
+                .or_else(|| {
+                    number
+                        .as_f64()
+                        .filter(|value| value.fract() == 0.0)
+                        .map(|value| value as i64)
+                })
+                .unwrap_or(0),
+            _ => 0,
+        }
+    };
+    let mut unavailable: BTreeMap<(String, i64, String), BTreeSet<usize>> = BTreeMap::new();
     for (index, row) in rows.iter().enumerate() {
         let number = index + 1;
         let Some(row) = row.as_ref().filter(|row| row.is_object()) else {
@@ -570,14 +589,19 @@ fn check(implementer: &routing::Implementer, evid: &Path) -> u8 {
         {
             continue;
         }
-        if route.and_then(Value::as_str) != Some(implementer.route.as_str()) {
+        let route_name = route.and_then(Value::as_str);
+        let Some((tier_idx, implementer)) = implementers
+            .iter()
+            .enumerate()
+            .find(|(_, candidate)| route_name == Some(candidate.route.as_str()))
+        else {
             bad.push(format!(
-                "impl.log line {number}: route {} is not the {} implementer route",
-                pytext::py_repr(route.unwrap_or(&Value::Null)),
-                implementer.route
+                "impl.log line {number}: route {} is not a configured implementer route",
+                pytext::py_repr(route.unwrap_or(&Value::Null))
             ));
             continue;
-        }
+        };
+        let mut valid = true;
         if row.get("model").and_then(Value::as_str) != Some(implementer.model.as_str())
             || row.get("effort").and_then(Value::as_str) != Some(implementer.effort.as_str())
         {
@@ -585,14 +609,43 @@ fn check(implementer: &routing::Implementer, evid: &Path) -> u8 {
                 "impl.log line {number}: {} row is not {} {}",
                 implementer.route, implementer.model, implementer.effort
             ));
+            valid = false;
         }
+        let maximum = implementer.max_cost_usd.as_f64().unwrap_or(0.0);
         let cost = num_value(row.get("cost_usd"));
-        if cost > maximum || cost < 0.0 {
+        if !cost.is_finite() || cost > maximum || cost < 0.0 {
             bad.push(format!(
                 "impl.log line {number}: cost_usd {} is outside 0..{}",
                 pytext::py_str(row.get("cost_usd").unwrap_or(&Value::Null)),
                 pytext::py_str(&implementer.max_cost_usd)
             ));
+            valid = false;
+        }
+        let key = (
+            row.get("step")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            round_of(row),
+            row.get("plan_sha256")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        );
+        let justified = tier_idx == 0
+            || (0..tier_idx).all(|earlier| {
+                unavailable
+                    .get(&key)
+                    .is_some_and(|tiers| tiers.contains(&earlier))
+            });
+        if !justified {
+            bad.push(format!(
+                "impl.log line {number}: {} fallback row needs every earlier tier to have logged a valid unavailable row in the same (step, round, plan_sha256)",
+                implementer.route
+            ));
+        }
+        if valid && justified && status.and_then(Value::as_str) == Some("unavailable") {
+            unavailable.entry(key).or_default().insert(tier_idx);
         }
     }
     if bad.is_empty() {
@@ -882,11 +935,22 @@ fn sid(argv: &[String]) -> u8 {
     0
 }
 
-fn dsclass(setup: &Setup, argv: &[String]) -> u8 {
+fn dsclass_result(setup: &Setup, argv: &[String]) -> Result<String, (u8, String)> {
     let Some([export_path, events_path, session]) = argv.get(..3) else {
-        eprintln!("implement_lib.py: dsclass needs EXPORT EVENTS SID");
-        return 2;
+        return Err((
+            2,
+            "implement_lib.py: dsclass needs EXPORT EVENTS SID [ROUTE]".to_string(),
+        ));
     };
+    if argv.len() > 4 {
+        return Err((
+            2,
+            "implement_lib.py: dsclass needs EXPORT EVENTS SID [ROUTE]".to_string(),
+        ));
+    }
+    let implementer = setup
+        .route(argv.get(3).map(String::as_str))
+        .map_err(|problem| (2, format!("implement_lib.py: dsclass: {problem}")))?;
     let document = pytext::read_text(Path::new(export_path))
         .and_then(|text| pytext::loads(&text))
         .filter(Value::is_object)
@@ -924,7 +988,7 @@ fn dsclass(setup: &Setup, argv: &[String]) -> u8 {
     }
     let expected = format!(
         "{}/{}#{}",
-        setup.implementer.provider, setup.implementer.model_id, setup.implementer.effort
+        implementer.provider, implementer.model_id, implementer.effort
     );
     let mut errors: Vec<String> = Vec::new();
     for message in &messages {
@@ -938,8 +1002,7 @@ fn dsclass(setup: &Setup, argv: &[String]) -> u8 {
         Err(problem) => {
             // Python's `open(evf)` raises for an unreadable events file, so the
             // classification is a failure, not "no provider error, cost 0".
-            eprintln!("implement_lib.py: dsclass: {problem}");
-            return 1;
+            return Err((1, format!("implement_lib.py: dsclass: {problem}")));
         }
     };
     let mut steps: Vec<f64> = Vec::new();
@@ -948,8 +1011,7 @@ fn dsclass(setup: &Setup, argv: &[String]) -> u8 {
             Ok(Some(event)) => event,
             Ok(None) => continue,
             Err(problem) => {
-                eprintln!("implement_lib.py: dsclass: {problem}");
-                return 1;
+                return Err((1, format!("implement_lib.py: dsclass: {problem}")));
             }
         };
         if event.get("type").and_then(Value::as_str) == Some("step_finish")
@@ -968,7 +1030,7 @@ fn dsclass(setup: &Setup, argv: &[String]) -> u8 {
     let cost = costs
         .into_iter()
         .fold(f64::NEG_INFINITY, |left, right| left.max(right));
-    let maximum = setup.implementer.max_cost_usd.as_f64().unwrap_or(0.0);
+    let maximum = implementer.max_cost_usd.as_f64().unwrap_or(0.0);
     let observed_list: Vec<String> = observed.iter().cloned().collect();
     let provider_errors: Vec<&String> = errors
         .iter()
@@ -991,7 +1053,7 @@ fn dsclass(setup: &Setup, argv: &[String]) -> u8 {
                 .collect::<Vec<_>>()
                 .join(",")
         )
-    } else if cost > maximum || cost < 0.0 {
+    } else if !cost.is_finite() || cost > maximum || cost < 0.0 {
         format!("cost: {}", pytext::py_float(cost))
     } else {
         String::new()
@@ -1007,14 +1069,28 @@ fn dsclass(setup: &Setup, argv: &[String]) -> u8 {
         integer(num_value(tokens.get("input"))),
         integer(num_value(tokens.get("output"))),
     ) else {
-        eprintln!("implement_lib.py: dsclass: tokens are not whole numbers");
-        return 1;
+        return Err((
+            1,
+            "implement_lib.py: dsclass: tokens are not whole numbers".to_string(),
+        ));
     };
-    println!(
+    Ok(format!(
         "{status}\t{summary}\t{input}\t{output}\t{}",
         pytext::py_float(cost)
-    );
-    0
+    ))
+}
+
+fn dsclass(setup: &Setup, argv: &[String]) -> u8 {
+    match dsclass_result(setup, argv) {
+        Ok(line) => {
+            println!("{line}");
+            0
+        }
+        Err((code, problem)) => {
+            eprintln!("{problem}");
+            code
+        }
+    }
 }
 
 /// One events-file line: `Ok(None)` for a line the helper skips, `Err` when the
@@ -2309,7 +2385,13 @@ fn final_command(setup: &Setup, argv: &[String]) -> u8 {
     };
     let evid = PathBuf::from(ev);
     let worktree = PathBuf::from(wt);
-    let implementer = &setup.implementer;
+    let implementer = match setup.route(Some(route.as_str())) {
+        Ok(implementer) => implementer,
+        Err(problem) => {
+            eprintln!("implement_lib.py: final: {problem}");
+            return 2;
+        }
+    };
     let regular = |path: &Path| -> Option<bool> {
         fs::symlink_metadata(path)
             .ok()
@@ -3552,7 +3634,31 @@ fn audit_notes_command(argv: &[String]) -> u8 {
 
 struct Setup {
     cfg: Value,
-    implementer: routing::Implementer,
+    implementers: Vec<routing::Implementer>,
+}
+
+impl Setup {
+    /// Resolve `None` or an empty route to the primary implementer, or an exact
+    /// configured implementer route name.
+    fn route(&self, name: Option<&str>) -> Result<&routing::Implementer, String> {
+        let primary = self
+            .implementers
+            .first()
+            .ok_or_else(|| "no implementer routes are configured".to_string())?;
+        match name {
+            None | Some("") => Ok(primary),
+            Some(name) => self
+                .implementers
+                .iter()
+                .find(|imp| imp.route == name)
+                .ok_or_else(|| {
+                    format!(
+                        "route {} is not a configured implementer route",
+                        pytext::py_repr_str(name)
+                    )
+                }),
+        }
+    }
 }
 
 /// Run one `ds-skills implement --skill-dir DIR <command>` invocation.
@@ -3567,14 +3673,14 @@ pub fn cli(skill_dir: &Path, args: &[String]) -> u8 {
             return 2;
         }
     };
-    let implementer = match routing::implementer(&cfg) {
-        Ok(implementer) => implementer,
+    let implementers = match routing::implementer_routes(&cfg) {
+        Ok(implementers) => implementers,
         Err(problem) => {
             eprintln!("implement_lib.py: invalid routing.json: {problem}");
             return 2;
         }
     };
-    let setup = Setup { cfg, implementer };
+    let setup = Setup { cfg, implementers };
     let Some(command) = args.first().map(String::as_str) else {
         eprintln!("implement_lib.py: unknown command ");
         return 1;
@@ -3582,7 +3688,7 @@ pub fn cli(skill_dir: &Path, args: &[String]) -> u8 {
     let rest = args.get(1..).unwrap_or_default();
     match command {
         "check" => match rest.first() {
-            Some(evid) => check(&setup.implementer, Path::new(evid)),
+            Some(evid) => check(&setup.implementers, Path::new(evid)),
             None => 2,
         },
         "laststart" => match rest.first() {
@@ -3606,7 +3712,14 @@ pub fn cli(skill_dir: &Path, args: &[String]) -> u8 {
             };
             let mut fields = RowFields::default();
             setup_row(&mut fields, rest.get(1..).unwrap_or_default());
-            match log_row(Path::new(evid), &fields, &setup.implementer) {
+            let implementer = match setup.route(Some(fields.route.as_str())) {
+                Ok(implementer) => implementer,
+                Err(problem) => {
+                    eprintln!("implement_lib.py: row: {problem}");
+                    return 2;
+                }
+            };
+            match log_row(Path::new(evid), &fields, implementer) {
                 Ok(()) => 0,
                 Err(problem) => {
                     eprintln!("implement_lib.py: row: {problem}");
@@ -4802,8 +4915,8 @@ mod tests {
     fn plan_setup() -> Setup {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/ds-dev-protocol");
         let cfg = routing::load(&dir).unwrap();
-        let implementer = routing::implementer(&cfg).unwrap();
-        Setup { cfg, implementer }
+        let implementers = routing::implementer_routes(&cfg).unwrap();
+        Setup { cfg, implementers }
     }
 
     fn plan_lookup_case(
@@ -5076,5 +5189,463 @@ mod tests {
             "an active authorized epoch refuses the brief-low.json fallback"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn routing_setup() -> Setup {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/ds-dev-protocol");
+        let cfg = routing::load(&dir).unwrap();
+        let implementers = routing::implementer_routes(&cfg).unwrap();
+        Setup { cfg, implementers }
+    }
+
+    fn temp_case_dir(label: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ds-impl-{label}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_export(
+        path: &Path,
+        session: &str,
+        provider: &str,
+        id: &str,
+        variant: &str,
+        cost: &str,
+    ) {
+        let text = format!(
+            "{{\"info\": {{\"id\": \"{session}\", \"tokens\": {{\"input\": 10, \"output\": 5}}, \"cost\": {cost}}}, \"messages\": [{{\"type\": \"assistant\", \"model\": {{\"providerID\": \"{provider}\", \"id\": \"{id}\", \"variant\": \"{variant}\"}}}}]}}\n"
+        );
+        fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn dsclass_resolves_primary_or_fallback_route_and_rejects_unknown_routes() {
+        let setup = routing_setup();
+        let dir = temp_case_dir("dsclass");
+        let events = dir.join("events");
+        fs::write(&events, "").unwrap();
+        let primary = &setup.implementers[0];
+        let fallback = &setup.implementers[1];
+        let primary_export = dir.join("primary.json");
+        write_export(
+            &primary_export,
+            "s1",
+            &primary.provider,
+            &primary.model_id,
+            &primary.effort,
+            "0",
+        );
+        let args3 = vec![
+            primary_export.display().to_string(),
+            events.display().to_string(),
+            "s1".to_string(),
+        ];
+        let line = dsclass_result(&setup, &args3).unwrap();
+        assert!(line.starts_with("ok\t"), "{line}");
+        assert_eq!(line.split('\t').nth(2), Some("10"));
+        let mut args4 = args3.clone();
+        args4.push("deepseek".to_string());
+        assert!(dsclass_result(&setup, &args4).unwrap().starts_with("ok\t"));
+        let mut empty_route = args3.clone();
+        empty_route.push(String::new());
+        assert!(
+            dsclass_result(&setup, &empty_route)
+                .unwrap()
+                .starts_with("ok\t")
+        );
+
+        let fallback_export = dir.join("fallback.json");
+        write_export(
+            &fallback_export,
+            "s2",
+            &fallback.provider,
+            &fallback.model_id,
+            &fallback.effort,
+            "0",
+        );
+        let fargs = vec![
+            fallback_export.display().to_string(),
+            events.display().to_string(),
+            "s2".to_string(),
+            "helium_opencode".to_string(),
+        ];
+        let fline = dsclass_result(&setup, &fargs).unwrap();
+        assert!(fline.starts_with("ok\t"), "{fline}");
+
+        let mismatch = vec![
+            primary_export.display().to_string(),
+            events.display().to_string(),
+            "s1".to_string(),
+            "helium_opencode".to_string(),
+        ];
+        let mline = dsclass_result(&setup, &mismatch).unwrap();
+        assert!(mline.starts_with("unavailable\tmodel "), "{mline}");
+
+        let cost_export = dir.join("cost.json");
+        write_export(
+            &cost_export,
+            "s3",
+            &fallback.provider,
+            &fallback.model_id,
+            &fallback.effort,
+            "0.01",
+        );
+        let cargs = vec![
+            cost_export.display().to_string(),
+            events.display().to_string(),
+            "s3".to_string(),
+            "helium_opencode".to_string(),
+        ];
+        let cline = dsclass_result(&setup, &cargs).unwrap();
+        assert!(cline.starts_with("unavailable\tcost: 0.01"), "{cline}");
+
+        for bad in ["ghost", "neon"] {
+            let args = vec![
+                primary_export.display().to_string(),
+                events.display().to_string(),
+                "s1".to_string(),
+                bad.to_string(),
+            ];
+            let err = dsclass_result(&setup, &args).unwrap_err();
+            assert_eq!(err.0, 2, "{bad}");
+            assert!(err.1.contains("implementer route"), "{bad}: {}", err.1);
+        }
+        assert_eq!(dsclass_result(&setup, &args3[..2]).unwrap_err().0, 2);
+        let mut five = args4.clone();
+        five.push("extra".to_string());
+        assert_eq!(dsclass_result(&setup, &five).unwrap_err().0, 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn row_and_final_stamp_the_resolved_implementer_route() {
+        let setup = routing_setup();
+        let dir = temp_case_dir("stamp");
+        let evid = dir.join("evid");
+        fs::create_dir_all(&evid).unwrap();
+        let skill = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/ds-dev-protocol");
+        let primary = &setup.implementers[0];
+        let fallback = &setup.implementers[1];
+        let row_args = |route: &str, model: &str, effort: &str| -> Vec<String> {
+            vec![
+                "row".into(),
+                evid.display().to_string(),
+                "s".into(),
+                "1".into(),
+                "p".into(),
+                "high".into(),
+                route.into(),
+                model.into(),
+                effort.into(),
+                "done".into(),
+                "-".into(),
+                "-".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+            ]
+        };
+        assert_eq!(
+            cli(&skill, &row_args("", &primary.model, &primary.effort)),
+            0
+        );
+        assert_eq!(
+            cli(
+                &skill,
+                &row_args("helium_opencode", &fallback.model, &fallback.effort)
+            ),
+            0
+        );
+        assert_eq!(
+            cli(
+                &skill,
+                &row_args("ghost", &fallback.model, &fallback.effort)
+            ),
+            2
+        );
+        let log = fs::read_to_string(evid.join("impl.log")).unwrap();
+        let rows: Vec<Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["route"], "");
+        assert_eq!(rows[0]["provider"], "opencode-go");
+        assert_eq!(rows[0]["driver_kind"], "opencode");
+        assert_eq!(rows[0]["account"], "opencode");
+        assert_eq!(rows[1]["route"], "helium_opencode");
+        assert_eq!(rows[1]["provider"], "google-ai-plan");
+        assert_eq!(rows[1]["driver_kind"], "opencode");
+        assert_eq!(rows[1]["account"], "opencode");
+
+        let repo = dir.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@e"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        fs::write(repo.join("a.txt"), "a\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-qm", "base"]);
+        let base = String::from_utf8_lossy(
+            &Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        let plan_path = evid.join("plan.json");
+        fs::write(&plan_path, "{\"structured_output\":{\"files\":[]}}\n").unwrap();
+        fs::create_dir_all(repo.join(".impl")).unwrap();
+        fs::write(repo.join(".impl/result.json"), "{\"status\":\"done\"}\n").unwrap();
+        let final_args = |route: &str, model: &str, effort: &str| -> Vec<String> {
+            vec![
+                evid.display().to_string(),
+                repo.display().to_string(),
+                plan_path.display().to_string(),
+                "main-r1-abcdef12".into(),
+                "s".into(),
+                "1".into(),
+                "p".into(),
+                "high".into(),
+                route.into(),
+                model.into(),
+                effort.into(),
+                "-".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "-".into(),
+                base.clone(),
+            ]
+        };
+        let fallback_args = final_args("helium_opencode", &fallback.model, &fallback.effort);
+        assert_eq!(final_command(&setup, &fallback_args), 0);
+        let ghost_args = final_args("ghost", &fallback.model, &fallback.effort);
+        assert_eq!(final_command(&setup, &ghost_args), 2);
+        let report: Value = serde_json::from_str(
+            &fs::read_to_string(evid.join("impl-main-r1-abcdef12.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["route"], "helium_opencode");
+        assert_eq!(report["provider"], "google-ai-plan");
+        assert_eq!(report["driver_kind"], "opencode");
+        assert_eq!(report["account"], "opencode");
+        let log = fs::read_to_string(evid.join("impl.log")).unwrap();
+        let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        assert_eq!(last["route"], "helium_opencode");
+        assert_eq!(last["provider"], "google-ai-plan");
+        assert_eq!(last["driver_kind"], "opencode");
+        assert_eq!(last["account"], "opencode");
+        assert_eq!(log.lines().count(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn impl_row(
+        imp: &routing::Implementer,
+        status: &str,
+        step: Option<&str>,
+        round: Option<i64>,
+        plan: Option<&str>,
+    ) -> Value {
+        let mut row = serde_json::json!({
+            "route": imp.route,
+            "model": imp.model,
+            "effort": imp.effort,
+            "cost_usd": 0,
+            "status": status,
+        });
+        if let Some(step) = step {
+            row["step"] = Value::String(step.to_string());
+        }
+        if let Some(round) = round {
+            row["round"] = Value::from(round);
+        }
+        if let Some(plan) = plan {
+            row["plan_sha256"] = Value::String(plan.to_string());
+        }
+        row
+    }
+
+    fn check_rows(setup: &Setup, rows: &[Value]) -> u8 {
+        let dir = temp_case_dir("check");
+        let text: Vec<String> = rows
+            .iter()
+            .map(|row| serde_json::to_string(row).unwrap())
+            .collect();
+        fs::write(
+            dir.join("impl.log"),
+            if text.is_empty() {
+                String::new()
+            } else {
+                format!("{}\n", text.join("\n"))
+            },
+        )
+        .unwrap();
+        let code = check(&setup.implementers, &dir);
+        let _ = fs::remove_dir_all(&dir);
+        code
+    }
+
+    #[test]
+    fn check_accepts_fallback_only_after_prior_tier_unavailable_in_same_scope() {
+        let setup = routing_setup();
+        let primary = &setup.implementers[0];
+        let fallback = &setup.implementers[1];
+        assert_eq!(check_rows(&setup, &[]), 0);
+        assert_eq!(
+            check_rows(
+                &setup,
+                &[
+                    impl_row(primary, "unavailable", Some("s"), Some(1), Some("p")),
+                    impl_row(fallback, "done", Some("s"), Some(1), Some("p")),
+                ]
+            ),
+            0
+        );
+        assert_eq!(
+            check_rows(
+                &setup,
+                &[
+                    impl_row(primary, "unavailable", None, None, None),
+                    impl_row(fallback, "done", None, None, None),
+                ]
+            ),
+            0
+        );
+        assert_eq!(
+            check_rows(
+                &setup,
+                &[impl_row(fallback, "done", Some("s"), Some(1), Some("p"))]
+            ),
+            1
+        );
+        assert_eq!(
+            check_rows(
+                &setup,
+                &[impl_row(
+                    fallback,
+                    "unavailable",
+                    Some("s"),
+                    Some(1),
+                    Some("p")
+                )]
+            ),
+            1
+        );
+        assert_eq!(
+            check_rows(
+                &setup,
+                &[
+                    impl_row(primary, "failed", Some("s"), Some(1), Some("p")),
+                    impl_row(fallback, "done", Some("s"), Some(1), Some("p")),
+                ]
+            ),
+            1
+        );
+        for mutate in [
+            |row: &mut Value| row["model"] = Value::String("wrong".into()),
+            |row: &mut Value| row["cost_usd"] = Value::from(1.0),
+            |row: &mut Value| row["effort"] = Value::String("medium".into()),
+        ] {
+            let mut bad = impl_row(primary, "unavailable", Some("s"), Some(1), Some("p"));
+            mutate(&mut bad);
+            assert_eq!(
+                check_rows(
+                    &setup,
+                    &[
+                        bad,
+                        impl_row(fallback, "done", Some("s"), Some(1), Some("p")),
+                    ]
+                ),
+                1
+            );
+        }
+        for (step, round, plan) in [
+            (Some("s"), Some(2), Some("p")),
+            (Some("other"), Some(1), Some("p")),
+            (Some("s"), Some(1), Some("other")),
+        ] {
+            assert_eq!(
+                check_rows(
+                    &setup,
+                    &[
+                        impl_row(primary, "unavailable", Some("s"), Some(1), Some("p")),
+                        impl_row(fallback, "done", step, round, plan),
+                    ]
+                ),
+                1,
+                "{step:?} {round:?} {plan:?}"
+            );
+        }
+        let mut wrong = impl_row(fallback, "done", Some("s"), Some(1), Some("p"));
+        wrong["model"] = Value::String(primary.model.clone());
+        assert_eq!(
+            check_rows(
+                &setup,
+                &[
+                    impl_row(primary, "unavailable", Some("s"), Some(1), Some("p")),
+                    wrong,
+                ]
+            ),
+            1
+        );
+        let mut chain = setup.implementers.clone();
+        let mut third = fallback.clone();
+        third.route = "third".into();
+        third.provider = "third".into();
+        third.model_id = "model".into();
+        third.model = "third/model".into();
+        third.pinned = "third/model#high".into();
+        third.label = "Third".into();
+        third.max_cost_usd = serde_json::json!(0);
+        chain.push(third.clone());
+        let setup3 = Setup {
+            cfg: setup.cfg.clone(),
+            implementers: chain,
+        };
+        assert_eq!(
+            check_rows(
+                &setup3,
+                &[
+                    impl_row(primary, "unavailable", Some("s"), Some(1), Some("p")),
+                    impl_row(&third, "done", Some("s"), Some(1), Some("p")),
+                ]
+            ),
+            1
+        );
+        assert_eq!(
+            check_rows(
+                &setup3,
+                &[
+                    impl_row(primary, "unavailable", Some("s"), Some(1), Some("p")),
+                    impl_row(fallback, "unavailable", Some("s"), Some(1), Some("p")),
+                    impl_row(&third, "done", Some("s"), Some(1), Some("p")),
+                ]
+            ),
+            0
+        );
+        let mut start = impl_row(primary, "start", Some("s"), Some(1), Some("p"));
+        start["route"] = Value::String(String::new());
+        start.as_object_mut().unwrap().remove("model");
+        start.as_object_mut().unwrap().remove("effort");
+        assert_eq!(check_rows(&setup, &[start]), 0);
     }
 }
