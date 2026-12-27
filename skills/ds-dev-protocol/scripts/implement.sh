@@ -16,7 +16,7 @@ usage: EVID=<dir> implement.sh <low|medium|high> --bootstrap <cmd|none> [--step 
   a route that exceeds its max_cost_usd or whose spend cannot be verified halts with exit 3 and never falls back
   env: IMPL_DEADLINE (seconds for one round: the probe, the main run and its one resume; default 3600)
 exit: 0 done (conductor reads the diff, then re-runs the bootstrap), 1 failed round, 2 usage or precondition (no model call),
-      3 all implementer routes unavailable or a route exceeded max_cost_usd (no fallback; log blocked external and stop; zero reviewer calls),
+      3 all implementer routes unavailable, a route exceeded max_cost_usd, or spend could not be verified (no fallback; log blocked external and stop; zero reviewer calls),
       4 round cap (3 per step and plan), 5 escalate (EVID/escalation-<tag>.md),
       6 worktree processes survived (the worktree is tainted: read, run or commit nothing from it; remove it, use a new path)
 EOF
@@ -131,8 +131,7 @@ ds() { local name=$1 agent=$2 msg=$3 evf=$EVID/impl-$tag-${EP}$1.events rc; shif
   SID=$(py sid "$evf"); SID=${SID:--}; local ex=$EVID/impl-$tag-${EP}$name-export.json; : > "$ex"
   [ "$SID" = - ] || { (cd "$RUN/x" && oc opencode session export --standalone "$SID") 9<"$SENTINEL" > "$ex" 2>> "$err" & PGID=$!; wait $!; reap || tainted; PGID=""; }
   # dsclass decides the round, so only a clean exit with a known kind and integer input
-  # tokens is accepted. A failed or unparseable helper is `unavailable` (exit 3 on the
-  # probe or the resume), never an empty KIND that a later test reads as a pass.
+  # tokens is accepted. A failed or unparseable helper is `unavailable` (exit 3 with no fallback), never an empty KIND that a later test reads as a pass.
   local cls; cls=$(py dsclass "$ex" "$evf" "$SID" "$RT"); rc=$?
   if [ "$rc" != 0 ]; then KIND=unavailable; WHY="dsclass failed (exit $rc)"; return; fi
   KIND=unavailable; IFS=$'\t' read -r KIND WHY TIN TOUT COST <<< "$cls"
