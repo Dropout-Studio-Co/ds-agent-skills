@@ -42,7 +42,7 @@ const MAX_BYTES: usize = 65536;
 const MAX_SKILL: usize = 25600;
 const MAX_DESC: usize = 450;
 
-const USAGE: &str = "usage: routing_lib.py <check|sync|check-triggers GATE RAW|opencode-config|impl-tsv|gate-tsv GATE|ui-gate-tsv GATE|conductor-tsv|effort GATE TIER [trigger] [route]|ui-effort GATE TIER [trigger] [route]>";
+const USAGE: &str = "usage: routing_lib.py <check|sync|check-triggers GATE RAW|opencode-config [route]|impl-tsv|gate-tsv GATE|ui-gate-tsv GATE|conductor-tsv|effort GATE TIER [trigger] [route]|ui-effort GATE TIER [trigger] [route]>";
 
 /// Tiers each gate accepts, in effort order.
 fn tiers(gate: &str) -> &'static [&'static str] {
@@ -570,12 +570,55 @@ pub fn load(skill_dir: &Path) -> Result<Value, String> {
         "implementer model_id",
         true,
     )?;
-    if cfg
-        .get("implementer")
-        .and_then(|value| value.get("fallbacks"))
-        .is_some()
-    {
-        return Err("implementer must not declare fallbacks".to_string());
+    let implementer_spec = cfg.get("implementer").filter(|value| value.is_object());
+    if let Some(fallbacks) = implementer_spec.and_then(|value| value.get("fallbacks")) {
+        let problem =
+            "implementer fallbacks must be a non-empty list of unique active model_id routes";
+        let Some(items) = fallbacks.as_array().filter(|items| !items.is_empty()) else {
+            return Err(problem.to_string());
+        };
+        let implementer_route = implementer_spec.and_then(|value| as_text(value.get("route")));
+        let mut seen: Vec<&str> = Vec::new();
+        for item in items {
+            let Some(name) = item.as_str() else {
+                return Err(problem.to_string());
+            };
+            if implementer_route == Some(name) {
+                return Err("implementer fallbacks must not name the implementer route".to_string());
+            }
+            if seen.contains(&name) {
+                return Err("implementer fallbacks must be unique".to_string());
+            }
+            let Some(route) = routes.get(name).filter(|route| route.is_object()) else {
+                return Err(format!(
+                    "implementer fallback route {} is not defined",
+                    py_repr_str(name)
+                ));
+            };
+            if route.get("model").is_some() || route.get("option_key").is_some() || pending(route) {
+                return Err(format!(
+                    "implementer fallback route {} is not an active model_id route",
+                    py_repr_str(name)
+                ));
+            }
+            if route.get("model_id").is_none() || route.get("max_cost_usd").is_none() {
+                return Err(format!(
+                    "implementer fallback route {} needs model_id and max_cost_usd",
+                    py_repr_str(name)
+                ));
+            }
+            ident(
+                route.get("provider"),
+                &format!("implementer fallback {name} provider"),
+                true,
+            )?;
+            ident(
+                route.get("model_id"),
+                &format!("implementer fallback {name} model_id"),
+                true,
+            )?;
+            seen.push(name);
+        }
     }
     let conductor_spec = cfg.get("conductor").filter(|value| value.is_object());
     if let Some(fallbacks) = conductor_spec.and_then(|value| value.get("fallbacks")) {
@@ -691,7 +734,7 @@ impl Contract {
     }
 }
 
-/// Derived implementer route: one model per role, no substitution.
+/// Derived implementer route: the primary implementer or one ordered fallback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Implementer {
     pub route: String,
@@ -737,7 +780,7 @@ fn required_text(value: &Value, key: &str) -> Result<String, String> {
         .ok_or_else(|| format!("{key} must be a non-empty string"))
 }
 
-/// The active implementer route.
+/// The primary implementer route.
 pub fn implementer(cfg: &Value) -> Result<Implementer, String> {
     let spec = cfg
         .get("implementer")
@@ -763,6 +806,69 @@ pub fn implementer(cfg: &Value) -> Result<Implementer, String> {
             .ok_or_else(|| "implementer route needs max_cost_usd".to_string())?,
         label: required_text(route, "label")?,
     })
+}
+
+/// The primary implementer route followed by every configured fallback, all
+/// pinned to `implementer.effort`.
+pub fn implementer_routes(cfg: &Value) -> Result<Vec<Implementer>, String> {
+    let primary = implementer(cfg)?;
+    let mut routes = vec![primary.clone()];
+    let spec = cfg.get("implementer").filter(|value| value.is_object());
+    let Some(fallbacks) = spec.and_then(|value| value.get("fallbacks")) else {
+        return Ok(routes);
+    };
+    let items = fallbacks
+        .as_array()
+        .filter(|items| !items.is_empty())
+        .ok_or_else(|| {
+            "implementer fallbacks must be a non-empty list of unique active model_id routes"
+                .to_string()
+        })?;
+    for item in items {
+        let name = item.as_str().ok_or_else(|| {
+            "implementer fallbacks must be a non-empty list of unique active model_id routes"
+                .to_string()
+        })?;
+        let route = route_of(cfg, name)?;
+        let provider = required_text(route, "provider")?;
+        let model_id = required_text(route, "model_id")?;
+        let model = format!("{provider}/{model_id}");
+        routes.push(Implementer {
+            route: name.to_string(),
+            provider,
+            model_id,
+            pinned: format!("{model}#{}", primary.effort),
+            model,
+            effort: primary.effort.clone(),
+            driver_kind: required_text(route, "driver_kind")?,
+            max_cost_usd: route
+                .get("max_cost_usd")
+                .cloned()
+                .ok_or_else(|| "implementer route needs max_cost_usd".to_string())?,
+            label: required_text(route, "label")?,
+        });
+    }
+    Ok(routes)
+}
+
+/// Resolve `None` to the primary implementer or a named implementer route.
+pub fn implementer_for(cfg: &Value, route: Option<&str>) -> Result<Implementer, String> {
+    let routes = implementer_routes(cfg)?;
+    match route {
+        None => routes
+            .into_iter()
+            .next()
+            .ok_or_else(|| "implementer must name an active route with model_id".to_string()),
+        Some(name) => routes
+            .into_iter()
+            .find(|candidate| candidate.route == name)
+            .ok_or_else(|| {
+                format!(
+                    "route {} is not a configured implementer route",
+                    py_repr_str(name)
+                )
+            }),
+    }
 }
 
 /// The active conductor route.
@@ -1091,8 +1197,22 @@ pub fn describe(cfg: &Value) -> Result<String, String> {
     } else {
         format!("; fallback {}", fallbacks.join(">"))
     };
+    let implementer_chain = implementer_routes(cfg)?;
+    let implementer_fallback = if implementer_chain.len() > 1 {
+        format!(
+            "implement.sh, fallback {}",
+            implementer_chain
+                .iter()
+                .skip(1)
+                .map(|route| route.route.as_str())
+                .collect::<Vec<_>>()
+                .join(">")
+        )
+    } else {
+        "implement.sh, no model fallback".to_string()
+    };
     Ok(format!(
-        "ds-dev-protocol: Always on by default for all work across every harness, model, AI agent & T3 Code; off only on explicit request, session-only (never globally). {who} conducts ({} always), plans ({}); {} {} implementer (implement.sh, no model fallback); {reviewer} review/security/epoch ({}, {}, {}); UI {} (plan {}, review {}){}.",
+        "ds-dev-protocol: Always on by default for all work across every harness, model, AI agent & T3 Code; off only on explicit request, session-only (never globally). {who} conducts ({} always), plans ({}); {} {} implementer ({implementer_fallback}); {reviewer} review/security/epoch ({}, {}, {}); UI {} (plan {}, review {}){}.",
         capitalize(&conductor.effort),
         effort_text(gate_spec(cfg, "plan")?, tiers("plan"), true)?,
         implementer.label,
@@ -1137,6 +1257,7 @@ fn ui_routes<'a>(
 pub fn render_block(cfg: &Value) -> Result<String, String> {
     let conductor = conductor(cfg)?;
     let implementer = implementer(cfg)?;
+    let implementer_chain = implementer_routes(cfg)?;
     let conductor_routes = conductor_routes(cfg)?;
     let plan_specs = gate_specs(cfg, "plan", false)?;
     let review_specs = gate_specs(cfg, "review", false)?;
@@ -1168,9 +1289,13 @@ pub fn render_block(cfg: &Value) -> Result<String, String> {
         .find(|value| **value != conductor.effort)
         .cloned()
         .unwrap_or_else(|| "any other".to_string());
+    let mut other_labels = vec![implementer.label.clone(), required_text(reviewer, "label")?];
+    for fallback in implementer_chain.iter().skip(1) {
+        other_labels.push(fallback.label.clone());
+    }
     let mut non_conductor: Vec<String> = Vec::new();
-    for candidate in [&implementer.label, &required_text(reviewer, "label")?] {
-        if *candidate != conductor.label && !non_conductor.contains(candidate) {
+    for candidate in &other_labels {
+        if candidate != &conductor.label && !non_conductor.contains(candidate) {
             non_conductor.push(candidate.clone());
         }
     }
@@ -1178,6 +1303,21 @@ pub fn render_block(cfg: &Value) -> Result<String, String> {
         implementer.label.clone()
     } else {
         non_conductor.join("/")
+    };
+    let implementer_fallback = if implementer_chain.len() > 1 {
+        let extras: Vec<String> = implementer_chain
+            .iter()
+            .skip(1)
+            .map(|fallback| format!("{} `{}`", fallback.label, fallback.pinned))
+            .collect();
+        format!("; last-resort {}", extras.join("; "))
+    } else {
+        String::new()
+    };
+    let implementer_path = if implementer_chain.len() > 1 {
+        "primary implementer, ordered fallback only when unavailable"
+    } else {
+        "sole implementer, no fallback"
     };
     let ui = cfg
         .get("ui_gates")
@@ -1295,8 +1435,12 @@ pub fn render_block(cfg: &Value) -> Result<String, String> {
             required_text(planner, "driver_kind")?
         ),
         format!(
-            "| Implementer | {} `{}`, `variant: {}` always | `scripts/implement.sh`, mechanical runner, no OS sandbox; sole implementer, no fallback |",
-            implementer.label, implementer.pinned, implementer.effort
+            "| Implementer | {} `{}`, `variant: {}` always{} | `scripts/implement.sh`, mechanical runner, no OS sandbox; {} |",
+            implementer.label,
+            implementer.pinned,
+            implementer.effort,
+            implementer_fallback,
+            implementer_path
         ),
         {
             let review_text = effort_text(review_spec, tiers("review"), false)?;
@@ -1401,8 +1545,15 @@ pub fn render_skill(text: &str, cfg: &Value) -> Result<String, String> {
     Ok(out)
 }
 
-/// Re-pin the `model` field of `opencode/opencode.json`, keeping its layout.
+/// Re-pin the `model` field of `opencode/opencode.json` to the primary
+/// implementer, keeping its layout.
 pub fn render_opencode(text: &str, cfg: &Value) -> Result<String, String> {
+    render_opencode_for(text, cfg, None)
+}
+
+/// Re-pin the `model` field of `opencode/opencode.json` to the primary or a
+/// named implementer route, keeping its layout.
+pub fn render_opencode_for(text: &str, cfg: &Value, route: Option<&str>) -> Result<String, String> {
     let problem = "opencode/opencode.json is not valid JSON".to_string();
     let data = pyjson::loads_cpython(text).map_err(|_| problem.clone())?;
     let Some(agents) = data.get("agents").filter(|value| value.is_object()) else {
@@ -1411,7 +1562,7 @@ pub fn render_opencode(text: &str, cfg: &Value) -> Result<String, String> {
     if agents.get("implementer").is_none() {
         return Err("opencode/opencode.json needs an agents.implementer entry".to_string());
     }
-    let pinned = implementer(cfg)?.pinned;
+    let pinned = implementer_for(cfg, route)?.pinned;
     if data.get("model").and_then(Value::as_str) == Some(pinned.as_str()) {
         return Ok(text.to_string());
     }
@@ -1515,6 +1666,25 @@ fn tsv(fields: &[&str]) -> String {
     fields.join("\t")
 }
 
+/// One 8-column `impl-tsv` line per configured implementer route, in priority order.
+fn implementer_tsv_lines(cfg: &Value) -> Result<Vec<String>, String> {
+    let mut lines = Vec::new();
+    for imp in implementer_routes(cfg)? {
+        let max_cost = imp.max_cost_text();
+        lines.push(tsv(&[
+            &imp.route,
+            &imp.provider,
+            &imp.model,
+            &imp.model_id,
+            &imp.effort,
+            &imp.pinned,
+            &imp.driver_kind,
+            &max_cost,
+        ]));
+    }
+    Ok(lines)
+}
+
 /// `print()` one line.
 ///
 /// CPython encodes the whole argument before writing it, so a lone surrogate
@@ -1571,8 +1741,12 @@ fn dispatch(skill_dir: &Path, args: &[String]) -> Result<u8, String> {
             Ok(0)
         }
         "opencode-config" => {
+            if rest.len() > 1 {
+                return Err("opencode-config takes at most one route".to_string());
+            }
+            let route = rest.first().map(String::as_str);
             let path = abspath(skill_dir).join("opencode").join("opencode.json");
-            let text = render_opencode(&read(&path)?, &load(skill_dir)?)?;
+            let text = render_opencode_for(&read(&path)?, &load(skill_dir)?, route)?;
             let bytes = pyjson::encode_utf8(&text)?;
             let mut stdout = std::io::stdout().lock();
             let _ = stdout.write_all(bytes.as_bytes());
@@ -1586,18 +1760,9 @@ fn dispatch(skill_dir: &Path, args: &[String]) -> Result<u8, String> {
             let cfg = load(skill_dir)?;
             match command {
                 "impl-tsv" => {
-                    let imp = implementer(&cfg)?;
-                    let max_cost = imp.max_cost_text();
-                    emit(&tsv(&[
-                        &imp.route,
-                        &imp.provider,
-                        &imp.model,
-                        &imp.model_id,
-                        &imp.effort,
-                        &imp.pinned,
-                        &imp.driver_kind,
-                        &max_cost,
-                    ]))?;
+                    for line in implementer_tsv_lines(&cfg)? {
+                        emit(&line)?;
+                    }
                     Ok(0)
                 }
                 "gate-tsv" if rest.len() == 1 => {
@@ -1713,8 +1878,10 @@ mod tests {
         }
         let conductor = r#"{"route":"neon","effort":"medium","fallbacks":["neon_opencode"]}"#;
         assert_eq!(cfg["conductor"], v(conductor));
-        let implementer = r#"{"route":"deepseek","effort":"high"}"#;
+        let implementer = r#"{"route":"deepseek","effort":"high","fallbacks":["helium_opencode"]}"#;
         assert_eq!(cfg["implementer"], v(implementer));
+        let helium = r#"{"label":"Gemini 4 Helium","provider":"google-ai-plan","model_id":"gemini-helium","driver_kind":"opencode","max_cost_usd":0}"#;
+        assert_eq!(cfg["routes"]["helium_opencode"], v(helium));
         for (section, gates) in [("gates", &GATES[..]), ("ui_gates", &UI_GATES[..])] {
             for &gate in gates {
                 let s = cfg[section][gate].as_array().unwrap();
@@ -1928,6 +2095,224 @@ mod tests {
         let description = describe(&alt).unwrap();
         assert!(description.chars().count() <= MAX_DESC);
         let rendered = render_skill(&text, &alt).unwrap();
+        assert!(rendered.len() <= MAX_SKILL);
+    }
+
+    #[test]
+    fn load_validates_implementer_fallbacks() {
+        let mut cfg = production();
+        assert_eq!(cfg["implementer"]["fallbacks"], json!(["helium_opencode"]));
+        assert!(with_cfg(&cfg).is_ok());
+        cfg["implementer"]
+            .as_object_mut()
+            .unwrap()
+            .remove("fallbacks");
+        assert!(with_cfg(&cfg).is_ok());
+        let invalid: &[fn(&mut Value)] = &[
+            |c| c["implementer"]["fallbacks"] = json!([]),
+            |c| c["implementer"]["fallbacks"] = json!("helium_opencode"),
+            |c| c["implementer"]["fallbacks"] = json!([1]),
+            |c| c["implementer"]["fallbacks"] = json!(["helium_opencode", "helium_opencode"]),
+            |c| c["implementer"]["fallbacks"] = json!(["deepseek"]),
+            |c| c["implementer"]["fallbacks"] = json!(["ghost"]),
+            |c| {
+                c["routes"]["pt"] = pending_route();
+                c["implementer"]["fallbacks"] = json!(["pt"]);
+            },
+            |c| c["implementer"]["fallbacks"] = json!(["neon_opencode"]),
+            |c| c["implementer"]["fallbacks"] = json!(["neon"]),
+            |c| {
+                c["routes"]["no_cost"] = json!({"label":"No Cost","provider":"no-cost","model_id":"no-cost-1","driver_kind":"opencode"});
+                c["implementer"]["fallbacks"] = json!(["no_cost"]);
+            },
+            |c| {
+                c["routes"]["slash_provider"] = json!({"label":"Slash Provider","provider":"bad/provider","model_id":"slash-1","driver_kind":"opencode","max_cost_usd":0});
+                c["implementer"]["fallbacks"] = json!(["slash_provider"]);
+            },
+            |c| {
+                c["routes"]["slash_model"] = json!({"label":"Slash Model","provider":"slash-provider","model_id":"bad/model","driver_kind":"opencode","max_cost_usd":0});
+                c["implementer"]["fallbacks"] = json!(["slash_model"]);
+            },
+            |c| {
+                c["routes"]["hash_provider"] = json!({"label":"Hash Provider","provider":"bad#provider","model_id":"hash-1","driver_kind":"opencode","max_cost_usd":0});
+                c["implementer"]["fallbacks"] = json!(["hash_provider"]);
+            },
+            |c| {
+                c["routes"]["space_model"] = json!({"label":"Space Model","provider":"space-provider","model_id":"bad model","driver_kind":"opencode","max_cost_usd":0});
+                c["implementer"]["fallbacks"] = json!(["space_model"]);
+            },
+        ];
+        for mutate in invalid {
+            let mut cfg = production();
+            mutate(&mut cfg);
+            assert!(with_cfg(&cfg).is_err());
+        }
+    }
+
+    #[test]
+    fn implementer_routes_returns_primary_then_fallbacks_at_primary_effort() {
+        let cfg = production();
+        let primary = implementer(&cfg).unwrap();
+        assert_eq!(primary.route, "deepseek");
+        assert_eq!(primary.effort, "high");
+        let routes = implementer_routes(&cfg).unwrap();
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0], primary);
+        let fallback = &routes[1];
+        assert_eq!(fallback.route, "helium_opencode");
+        assert_eq!(fallback.label, "Gemini 4 Helium");
+        assert_eq!(fallback.provider, "google-ai-plan");
+        assert_eq!(fallback.model_id, "gemini-helium");
+        assert_eq!(fallback.model, "google-ai-plan/gemini-helium");
+        assert_eq!(fallback.pinned, "google-ai-plan/gemini-helium#high");
+        assert_eq!(fallback.effort, "high");
+        assert_eq!(fallback.driver_kind, "opencode");
+        assert_eq!(fallback.max_cost_text(), "0");
+
+        let mut medium = production();
+        medium["implementer"]["effort"] = json!("medium");
+        let pinned = implementer_routes(&medium).unwrap();
+        assert_eq!(pinned[1].effort, "medium");
+        assert_eq!(pinned[1].pinned, "google-ai-plan/gemini-helium#medium");
+
+        let mut no_fallbacks = production();
+        no_fallbacks["implementer"]
+            .as_object_mut()
+            .unwrap()
+            .remove("fallbacks");
+        let single = implementer_routes(&no_fallbacks).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].route, "deepseek");
+
+        assert_eq!(implementer_for(&cfg, None).unwrap().route, "deepseek");
+        assert_eq!(
+            implementer_for(&cfg, Some("deepseek")).unwrap().route,
+            "deepseek"
+        );
+        assert_eq!(
+            implementer_for(&cfg, Some("helium_opencode"))
+                .unwrap()
+                .route,
+            "helium_opencode"
+        );
+        for bad in ["neon", "ghost", ""] {
+            assert!(implementer_for(&cfg, Some(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn impl_tsv_emits_one_line_per_implementer_route() {
+        let cfg = production();
+        let lines = implementer_tsv_lines(&cfg).unwrap();
+        assert_eq!(lines.len(), 2);
+        let first: Vec<&str> = lines[0].split('\t').collect();
+        assert_eq!(
+            first,
+            vec![
+                "deepseek",
+                "opencode-go",
+                "opencode-go/deepseek-v4.1-flash",
+                "deepseek-v4.1-flash",
+                "high",
+                "opencode-go/deepseek-v4.1-flash#high",
+                "opencode",
+                "0",
+            ]
+        );
+        let second: Vec<&str> = lines[1].split('\t').collect();
+        assert_eq!(
+            second,
+            vec![
+                "helium_opencode",
+                "google-ai-plan",
+                "google-ai-plan/gemini-helium",
+                "gemini-helium",
+                "high",
+                "google-ai-plan/gemini-helium#high",
+                "opencode",
+                "0",
+            ]
+        );
+    }
+
+    #[test]
+    fn opencode_config_renders_primary_or_named_implementer_and_rejects_unknown_routes() {
+        let cfg = production();
+        let text = fs::read_to_string(skill().join("opencode/opencode.json")).unwrap();
+        let primary = render_opencode_for(&text, &cfg, None).unwrap();
+        assert!(
+            primary.contains("\"model\": \"opencode-go/deepseek-v4.1-flash#high\""),
+            "{primary}"
+        );
+        assert_eq!(render_opencode(&text, &cfg).unwrap(), primary);
+        let fallback = render_opencode_for(&text, &cfg, Some("helium_opencode")).unwrap();
+        assert!(
+            fallback.contains("\"model\": \"google-ai-plan/gemini-helium#high\""),
+            "{fallback}"
+        );
+        for bad in ["neon", "ghost", ""] {
+            assert!(
+                render_opencode_for(&text, &cfg, Some(bad)).is_err(),
+                "{bad}"
+            );
+        }
+        let dir = skill();
+        assert_eq!(cli(&dir, &["opencode-config".into(), "ghost".into()]), 2);
+        assert_eq!(
+            cli(
+                &dir,
+                &["opencode-config".into(), "one".into(), "two".into()]
+            ),
+            2
+        );
+        assert_eq!(
+            cli(&dir, &["opencode-config".into(), "helium_opencode".into()]),
+            0
+        );
+    }
+
+    #[test]
+    fn describe_and_render_skill_document_implementer_fallbacks_within_budgets() {
+        let text = fs::read_to_string(skill().join("SKILL.md")).unwrap();
+        let cfg = production();
+        let description = describe(&cfg).unwrap();
+        assert!(
+            description.contains("implementer (implement.sh, fallback helium_opencode)"),
+            "{description}"
+        );
+        assert_eq!(description.chars().count(), 446);
+        assert!(description.chars().count() <= MAX_DESC);
+        let rendered = render_skill(&text, &cfg).unwrap();
+        assert!(rendered.len() <= MAX_SKILL, "{} bytes", rendered.len());
+        assert!(
+            rendered.contains("Gemini 4 Helium `google-ai-plan/gemini-helium#high`"),
+            "{rendered}"
+        );
+        let block = render_block(&cfg).unwrap();
+        let start = block
+            .lines()
+            .find(|line| line.contains("Start check (MUST):"))
+            .unwrap();
+        assert!(start.contains("Gemini 4 Helium"), "{start}");
+        let row = block
+            .lines()
+            .find(|line| line.starts_with("| Implementer |"))
+            .unwrap();
+        assert!(row.contains("Gemini 4 Helium"), "{row}");
+        assert!(row.contains("google-ai-plan/gemini-helium#high"), "{row}");
+
+        let mut no_fallbacks = production();
+        no_fallbacks["implementer"]
+            .as_object_mut()
+            .unwrap()
+            .remove("fallbacks");
+        let plain = describe(&no_fallbacks).unwrap();
+        assert!(
+            plain.contains("implementer (implement.sh, no model fallback)"),
+            "{plain}"
+        );
+        assert!(plain.chars().count() <= MAX_DESC);
+        let rendered = render_skill(&text, &no_fallbacks).unwrap();
         assert!(rendered.len() <= MAX_SKILL);
     }
 }

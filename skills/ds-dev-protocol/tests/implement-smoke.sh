@@ -1,41 +1,37 @@
 #!/usr/bin/env bash
 # tests/implement-smoke.sh - fakes-only tests for the routing-driven scripts/implement.sh; temp HOME, no model call, no network.
 set -uo pipefail; unset SKILL
-ROOT=$(cd "$(dirname "$0")/.." && pwd -P); IM=$ROOT/scripts/implement.sh
-command -v jq >/dev/null || { printf 'implement-smoke.sh: jq not on PATH\n' >&2; exit 1; }
+ROOT=$(cd "$(dirname "$0")/.." && pwd -P); IM=$ROOT/scripts/implement.sh; command -v jq >/dev/null || { printf 'implement-smoke.sh: jq not on PATH\n' >&2; exit 1; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/impl-smoke.XXXXXX"); T=$(cd "$T" && pwd -P); FAILED=0 OUTSIDE=0; trap '[ "$OUTSIDE" = 0 ] || kill "$OUTSIDE" 2>/dev/null; rm -rf "$T"' EXIT
 ok() { printf 'ok   impl: %s\n' "$1"; }; bad() { printf 'FAIL impl: %s\n' "$1"; FAILED=1; [ -z "${CI:-}" ] || [ ! -f "$T/out" ] || sed 's/^/  | /' "$T/out" | tail -n 20; }
 chk() { local d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
-. "$(dirname "$0")/ds-skills-env.sh"; rt() { ds_skills routing --skill-dir "$ROOT" "$@"; }; DSBIN=$DS_SKILLS_BIN; IFS=$'\t' read -r IR IP IMDL ID IE IPIN IDK ICM <<< "$(rt impl-tsv)"; IFS=$'\t' read -r PN PR PM PO PDK <<< "$(rt gate-tsv plan)"
-export T HOME=$T/home; EVR=$HOME/.local/state/dev-evidence; E=$EVR/task; PLANEFF=$(rt effort plan medium); PA0=neon-a; PMODEL=$PM
-export DEF_PROVIDER="$IP" DEF_ID="$ID" DEF_VARIANT="$IE" PM PR PA0 PDK PLANEFF
+. "$(dirname "$0")/ds-skills-env.sh"; rt() { ds_skills routing --skill-dir "$ROOT" "$@"; }; DSBIN=$DS_SKILLS_BIN; IFS=$'\t' read -r IR IP IMDL ID IE IPIN IDK ICM <<< "$(rt impl-tsv | sed -n 1p)"; IFS=$'\t' read -r HR HP HMDL HID HHE HPIN HDK HFX <<< "$(rt impl-tsv | sed -n 2p)"; IFS=$'\t' read -r PN PR PM PO PDK <<< "$(rt gate-tsv plan)"
+export T HOME=$T/home; EVR=$HOME/.local/state/dev-evidence; E=$EVR/task; PLANEFF=$(rt effort plan medium); PA0=neon-a; export IPIN HPIN HMDL HHE PM PR PA0 PDK PLANEFF
 mkdir -p "$E" "$T/bin" "$T/oc" "$T/sys"; TO=$(command -v timeout) || { echo "implement-smoke: timeout(1) not on PATH" >&2; exit 1; }; case $TO in /usr/bin/timeout|/bin/timeout) ;; *) ln -s "$TO" "$T/sys/timeout" ;; esac
 cat > "$T/oc/opencode" <<'FAKE'
 #!/bin/bash
-printf 'opencode %s | cfg=%s free=%s cc=%s xdg=%s state=%s tmp=%s pwd=%s\n' "$*" "${OPENCODE_CONFIG_DIR:-}" "${OPENCODE_DISABLE_FREE_MODELS:-}" "${OPENCODE_DISABLE_CLAUDE_CODE:-}" "${XDG_CACHE_HOME:-}" "${XDG_STATE_HOME:-}" "${TMPDIR:-}" "$PWD" >> "$T/calls.log"
+occ=$(printf '%s' "${OPENCODE_CONFIG_CONTENT:-}" | jq -r .model 2>/dev/null); printf 'opencode %s | cfg=%s free=%s cc=%s xdg=%s state=%s tmp=%s pwd=%s brief=%s occ=%s\n' "$*" "${OPENCODE_CONFIG_DIR:-}" "${OPENCODE_DISABLE_FREE_MODELS:-}" "${OPENCODE_DISABLE_CLAUDE_CODE:-}" "${XDG_CACHE_HOME:-}" "${XDG_STATE_HOME:-}" "${TMPDIR:-}" "$PWD" "$([ -f .impl/brief.md ] && echo 1 || echo 0)" "$occ" >> "$T/calls.log"
 LEAK='<|tool_calls_cbegin|>'
-if [ "$1 $2" = "session export" ]; then id=${!#}; n=$(cat "$T/runseq" 2>/dev/null || echo 0)
-  m=$DEF_ID; e=null; extra=
-  case $n in
-    1) m=${FAKE_PROBE_MODEL:-$m} ;;
-    3) [ -z "${FAKE_ERR_RESUME:-}" ] || e="{\"type\": \"$FAKE_ERR_RESUME\"}" ;;
-    *) [ -z "${FAKE_ERR:-}" ] || e="{\"type\": \"$FAKE_ERR\"}" ;;
-  esac
+if [ "$1 $2" = "session export" ]; then id=${!#}; pin=$(cat "$T/curmodel" 2>/dev/null || printf '%s' "$IPIN"); p=${pin%%/*}; r=${pin#*/}; m=${r%%#*}; v=${r#*#}; e=null; extra=; fb=0; [ "$pin" = "$HPIN" ] && fb=1; ag=$(cat "$T/curagent" 2>/dev/null || echo); rs=$(cat "$T/curresume" 2>/dev/null || echo 0)
+  if [ "$ag" = implementer-probe ]; then m=${FAKE_PROBE_MODEL:-$m}
+    if { [ -n "${FAKE_PRIMARY_PROBE_DOWN:-}" ] && [ "$fb" = 0 ]; } || { [ -n "${FAKE_FALLBACK_DOWN:-}" ] && [ "$fb" = 1 ]; }; then e='{"type": "provider.go-limit"}'; fi
+  elif [ "$rs" = 1 ]; then [ -z "${FAKE_ERR_RESUME:-}" ] || e="{\"type\": \"$FAKE_ERR_RESUME\"}"
+    if { [ -n "${FAKE_PRIMARY_RESUME_DOWN:-}" ] && [ "$fb" = 0 ]; } || { [ -n "${FAKE_FALLBACK_DOWN:-}" ] && [ "$fb" = 1 ]; }; then e='{"type": "provider.go-limit"}'; fi
+  else [ -z "${FAKE_ERR:-}" ] || e="{\"type\": \"$FAKE_ERR\"}"
+    if { [ -n "${FAKE_PRIMARY_MAIN_DOWN:-}" ] && [ "$fb" = 0 ]; } || { [ -n "${FAKE_FALLBACK_DOWN:-}" ] && [ "$fb" = 1 ]; }; then e='{"type": "provider.go-limit"}'; fi
+  fi
   # The cumulative session export keeps an earlier turn's leak; a clean resume turn must still be judged on its own events.
   { [ -z "$FAKE_LEAK" ] && [ -z "$FAKE_LEAK_RESUME" ]; } || extra=', {"type": "text", "part": {"text": "'"$LEAK"'"}}'
-  printf '{"info": {"id": "%s", "cost": 0, "tokens": {"input": %s, "output": 2}}, "messages": [{"type": "assistant", "model": {"providerID": "%s", "id": "%s", "variant": "%s"}, "error": %s}%s]}\n' "$id" "${FAKE_TIN:-5}" "$DEF_PROVIDER" "$m" "$DEF_VARIANT" "$e" "$extra"
+  printf '{"info": {"id": "%s", "cost": 0, "tokens": {"input": %s, "output": 2}}, "messages": [{"type": "assistant", "model": {"providerID": "%s", "id": "%s", "variant": "%s"}, "error": %s}%s]}\n' "$id" "${FAKE_TIN:-5}" "$p" "$m" "$v" "$e" "$extra"
   exit 0; fi
 n=$(( $(cat "$T/runseq" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$T/runseq"
-agent=""; resume=0; while [ $# -gt 0 ]; do [ "$1" = --agent ] && agent=$2; [ "$1" = --session ] && resume=1; shift; done
+agent=""; resume=0; model=""; while [ $# -gt 0 ]; do [ "$1" = --agent ] && agent=$2; [ "$1" = --session ] && resume=1; [ "$1" = --model ] && model=$2; shift; done
+printf '%s' "$model" > "$T/curmodel"; printf '%s' "$agent" > "$T/curagent"; printf '%s' "$resume" > "$T/curresume"
+fb=0; [ "$model" = "$HPIN" ] && fb=1
 id=ses_main; c=${FAKE_COST:-0}; leak=0
-if [ "$agent" = implementer-probe ]; then id=ses_probe; c=0
-elif [ "$resume" = 1 ]; then c=${FAKE_RESUME_COST:-0}; [ -z "${FAKE_RESUME_ACTION:-}" ] || eval "$FAKE_RESUME_ACTION"
-else [ -z "${FAKE_ACTION:-}" ] || eval "$FAKE_ACTION"; fi
-case $n in
-  1) [ -z "${FAKE_PROBE_LEAK:-}" ] || leak=1 ;;
-  3) [ -z "${FAKE_LEAK_RESUME:-}" ] || leak=1; [ -z "${FAKE_RESUME_SLEEP:-}" ] || exec sleep "$FAKE_RESUME_SLEEP"; [ -z "${FAKE_DEEP_RESUME:-}" ] || printf '{"type": "tool", "part": {"input": %s%s}}\n' "$(printf '%600s' | tr ' ' '[')" "$(printf '%600s' | tr ' ' ']')" ;;
-  *) [ -z "${FAKE_LEAK:-}" ] || leak=1 ;;
-esac
+if [ "$agent" = implementer-probe ]; then id=ses_probe; c=0; [ -z "${FAKE_PROBE_LEAK:-}" ] || leak=1
+elif [ "$resume" = 1 ]; then c=${FAKE_RESUME_COST:-0}; [ -z "${FAKE_LEAK_RESUME:-}" ] || leak=1; [ -z "${FAKE_RESUME_SLEEP:-}" ] || exec sleep "$FAKE_RESUME_SLEEP"; [ -z "${FAKE_DEEP_RESUME:-}" ] || printf '{"type": "tool", "part": {"input": %s%s}}\n' "$(printf '%600s' | tr ' ' '[')" "$(printf '%600s' | tr ' ' ']')"; [ -z "${FAKE_RESUME_ACTION:-}" ] || eval "$FAKE_RESUME_ACTION"
+else [ -z "${FAKE_LEAK:-}" ] || leak=1; act=${FAKE_ACTION:-}; [ "$fb" = 1 ] && [ -n "${FAKE_FALLBACK_ACTION:-}" ] && act=$FAKE_FALLBACK_ACTION; [ -z "$act" ] || eval "$act"; fi
 # A leak is the delimiter in THIS turn's own assistant text; a tool output quoting it is not.
 [ "$leak" = 0 ] || printf '{"type": "text", "sessionID": "%s", "part": {"text": "%s"}}\n' "$id" "$LEAK"
 [ -z "${FAKE_TOOLQUOTE:-}" ] || printf '{"type": "tool", "sessionID": "%s", "part": {"output": "%s"}}\n' "$id" "$LEAK"
@@ -48,22 +44,16 @@ REAL_LSOF=$(command -v lsof) || { echo "implement-smoke: lsof not on PATH" >&2; 
 FAKE
 printf '#!/bin/bash\n[ -e "$T/nops" ] && exit 127\nexec "%s" "$@"\n' "$(command -v ps)" > "$T/bin/ps"
 chmod +x "$T/bin"/* "$T/oc"/*
-export W=$T/wt; R=$T/repo; git init -q -b main "$R"; mkdir -p "$R/src" "$R/tests"; printf 'a\n' > "$R/src/a.txt"
-printf "it('x', () => {})\n" > "$R/tests/a.test.js"; printf '{"dependencies": {"left-pad": "^0.1.0"}, "devDependencies": {}}\n' > "$R/package.json"; printf 'lock\n' > "$R/bun.lock"
+export W=$T/wt; R=$T/repo; git init -q -b main "$R"; mkdir -p "$R/src" "$R/tests"; printf 'a\n' > "$R/src/a.txt"; printf "it('x', () => {})\n" > "$R/tests/a.test.js"; printf '{"dependencies": {"left-pad": "^0.1.0"}, "devDependencies": {}}\n' > "$R/package.json"; printf 'lock\n' > "$R/bun.lock"
 printf '*.ok\nignored.txt\n' > "$R/.gitignore"; git -C "$R" add -A; git -C "$R" -c user.name=t -c user.email=t@e commit -qm base; git -C "$R" worktree add -q --detach "$W"
-# mkplan NAME [field=value ...]: a T3-verified Neon plan row (route/model/provenance/engine) that `ds-skills implement plan` accepts.
-mkplan() { local f=plan-$1.json; shift; local fs row kv
-  printf '{"structured_output": {"gate": "plan", "tier": "medium", "acceptance_criteria": ["ac"], "design": "d-%s", "files": ["src/a.txt", "src/b.txt", "tests/", "docs/", "package.json", "bun.lock", ".github/"], "tests": ["t"]}}\n' "${f%.json}" > "$E/$f"; fs=$(shasum -a 256 "$E/$f" | awk '{print $1}')
-  row=$(jq -cn --arg route "$PR" --arg model "$PM" --arg effort "$PLANEFF" --arg dk "$PDK" --arg file "$f" --arg fs "$fs" --arg acct "$PA0" \
-    '{gate:"plan",status:"ok",route:$route,model:$model,effort:$effort,driver_kind:$dk,provenance_mode:"t3-verified",engine:"t3-delegate",file:$file,file_sha256:$fs,key:$fs,session_id:"child-1",parent_thread_id:"parent-1",account:$acct}')
+mkplan() { local f=plan-$1.json; shift; local fs row kv; printf '{"structured_output": {"gate": "plan", "tier": "medium", "acceptance_criteria": ["ac"], "design": "d-%s", "files": ["src/a.txt", "src/b.txt", "tests/", "docs/", "package.json", "bun.lock", ".github/"], "tests": ["t"]}}\n' "${f%.json}" > "$E/$f"; fs=$(shasum -a 256 "$E/$f" | awk '{print $1}'); row=$(jq -cn --arg route "$PR" --arg model "$PM" --arg effort "$PLANEFF" --arg dk "$PDK" --arg file "$f" --arg fs "$fs" --arg acct "$PA0" '{gate:"plan",status:"ok",route:$route,model:$model,effort:$effort,driver_kind:$dk,provenance_mode:"t3-verified",engine:"t3-delegate",file:$file,file_sha256:$fs,key:$fs,session_id:"child-1",parent_thread_id:"parent-1",account:$acct}')
   for kv in "$@"; do row=$(printf '%s' "$row" | jq -c --arg k "${kv%%=*}" --arg v "${kv#*=}" '.[$k]=$v'); done
   printf '%s\n' "$row" >> "$E/gates.log"
 }
-fresh() { rm -f "$T/taint" "$T/nolsof" "$T/nops" "$T/runseq"; git -C "$W" reset -q --hard; git -C "$W" clean -qffdx; rm -rf "$E"; mkdir -p "$E"; mkplan p1; : > "$T/calls.log"; unset FAKE_ACTION FAKE_RESUME_ACTION FAKE_COST FAKE_RESUME_COST FAKE_ERR FAKE_ERR_RESUME FAKE_PROBE_MODEL FAKE_PROBE_LEAK FAKE_LEAK FAKE_LEAK_RESUME FAKE_DEEP_RESUME FAKE_TIN FAKE_TOOLQUOTE FAKE_RESUME_SLEEP IMPL_DEADLINE NOOC NOEV CWD XDG_CACHE_HOME XDG_STATE_HOME; }
+fresh() { rm -f "$T/taint" "$T/nolsof" "$T/nops" "$T/runseq" "$T/curmodel" "$T/curagent" "$T/curresume"; git -C "$W" reset -q --hard; git -C "$W" clean -qffdx; rm -rf "$E"; mkdir -p "$E"; mkplan p1; TAG=main-r1-$(shasum -a 256 "$E/plan-p1.json" | awk '{print $1}' | cut -c1-8); : > "$T/calls.log"; unset FAKE_ACTION FAKE_RESUME_ACTION FAKE_COST FAKE_RESUME_COST FAKE_ERR FAKE_ERR_RESUME FAKE_PROBE_MODEL FAKE_PROBE_LEAK FAKE_LEAK FAKE_LEAK_RESUME FAKE_DEEP_RESUME FAKE_TIN FAKE_TOOLQUOTE FAKE_RESUME_SLEEP FAKE_PRIMARY_PROBE_DOWN FAKE_PRIMARY_MAIN_DOWN FAKE_PRIMARY_RESUME_DOWN FAKE_FALLBACK_DOWN FAKE_FALLBACK_ACTION IMPL_DEADLINE NOOC NOEV CWD XDG_CACHE_HOME XDG_STATE_HOME; }
 im() { local p="$T/bin:$T/sys:/usr/bin:/bin:/usr/sbin:/sbin"; [ -n "${NOOC:-}" ] || p="$T/oc:$p"
   ( cd "${CWD:-$W}" && if [ -z "${NOEV:-}" ]; then export EVID=$E; else unset EVID; fi; PATH=$p bash "$IM" "$@" ) > "$T/out" 2>&1; IRC=$?; }
-nmodel() { grep -cE '^(opencode|claude) ' "$T/calls.log"; }
-clean() { [ -z "$(git -C "$W" status --porcelain --untracked-files=all)" ]; }
+nmodel() { grep -cE '^(opencode|claude) ' "$T/calls.log"; }; clean() { [ -z "$(git -C "$W" status --porcelain --untracked-files=all)" ]; }
 RES='printf "{\"status\": \"done\", \"tests_run\": [\"t\"], \"not_checked\": []}" > .impl/result.json'; SK=it.sk
 # --- preconditions: exit 2, no opencode call ---
 pre() { local d=$1; shift; im "$@"; if [ "$IRC" = 2 ] && [ "$(nmodel)" = 0 ]; then ok "pre: $d"; else bad "pre: $d (rc $IRC, $(nmodel) calls)"; fi; }
@@ -95,12 +85,21 @@ chk "happy: export cwd is not the worktree" bash -c "! grep '^opencode session e
 chk "happy: log start then implementer done" bash -c "head -1 '$E/impl.log' | grep -q '\"status\": \"start\"' && tail -1 '$E/impl.log' | grep -q '\"route\": \"$IR\", \"model\": \"$IMDL\", \"effort\": \"$IE\", \"status\": \"done\"'"
 chk "happy: result in EVID, .impl gone, ignored gone, change kept" bash -c "ls '$E'/impl-main-r1-*-result.json && test ! -e '$W/.impl' && test ! -e '$W/ignored.txt' && grep -q b '$W/src/a.txt'"; chk "no other DeepSeek variant in the scripts" bash -c "! grep -qE '#(medium|low|max)' '$IM' '$CRATE/src/implement.rs'"
 # --- DeepSeek High only: unavailability exits 3 with zero claude calls ---
-unavail() { local d=$1; shift; im medium --bootstrap none; if [ "$IRC" = 3 ] && ! grep -q '^claude' "$T/calls.log" && tail -1 "$E/impl.log" | grep -q "\"route\": \"$IR\".*\"model\": \"$IMDL\".*\"effort\": \"$IE\".*\"status\": \"unavailable\""; then ok "unavailable: $d"; else bad "unavailable: $d (rc $IRC)"; fi; }
+unavail() { local d=$1; shift; im medium --bootstrap none; if [ "$IRC" = 3 ] && ! grep -q '^claude' "$T/calls.log" && grep -q "\"route\": \"$IR\".*\"model\": \"$IMDL\".*\"effort\": \"$IE\".*\"status\": \"unavailable\"" "$E/impl.log" && tail -1 "$E/impl.log" | grep -q "\"route\": \"$HR\".*\"model\": \"$HMDL\".*\"effort\": \"$HHE\".*\"status\": \"unavailable\""; then ok "unavailable: $d"; else bad "unavailable: $d (rc $IRC)"; fi; }
 fresh; NOOC=1 unavail "opencode not on PATH"
-fresh; FAKE_PROBE_MODEL=beam-free unavail "probe returns a free model"; chk "unavailable: no main run after a bad probe" bash -c "! grep -q -- '--agent implementer ' '$T/calls.log'"
-fresh; FAKE_COST=0.01 FAKE_ACTION="$RES" unavail "non-zero cost"
+fresh; FAKE_PROBE_MODEL=beam-free unavail "probe returns a free model"; chk "unavailable: no main run after a bad probe" bash -c "! grep -q -- '--agent implementer ' '$T/calls.log'"; fresh; FAKE_COST=0.01 FAKE_ACTION="echo b > src/a.txt; $RES" im medium --bootstrap none
+chk "cost cap: primary non-zero cost halts exit 3 with zero fallback calls" bash -c "[ $IRC = 3 ] && grep -q '\"route\": \"$IR\".*\"status\": \"unavailable\", \"reason\": \"cost: 0.01\"' '$E/impl.log' && ! grep -qF -- '--model $HPIN' '$T/calls.log' && ! grep -q '\"route\": \"$HR\"' '$E/impl.log' && grep -q 'cost cap' '$T/out' && grep -q src/a.txt '$E'/impl-*-$IR-discarded.patch && [ -z \"\$(git -C '$W' status --porcelain --untracked-files=all)\" ]"
 fresh; FAKE_ERR=provider.go-limit FAKE_ACTION="echo b > src/a.txt" unavail "provider error mid-run"
 chk "unavailable: partial patch kept, tree clean" bash -c "grep -q src/a.txt '$E'/impl-*-discarded.patch && [ -z \"\$(git -C '$W' status --porcelain --untracked-files=all)\" ]"
+# --- implementer fallback chain: fallback only on unavailable; all unavailable exits 3 and retries primary next round ---
+fresh; FAKE_PRIMARY_PROBE_DOWN=1 FAKE_ACTION="$RES" im medium --bootstrap none
+chk "fallback: primary probe unavailable -> fallback succeeds and check passes" bash -c "[ $IRC = 0 ] && grep -qF -- '--agent implementer --model $HPIN' '$T/calls.log' && grep -F -- '--agent implementer --model $HPIN' '$T/calls.log' | grep -qF 'occ=$HPIN' && ! grep -qF -- '--agent implementer --model $IPIN' '$T/calls.log' && [ \$(grep -c '^opencode run ' '$T/calls.log') = 3 ] && EVID='$E' bash '$IM' --check"
+fresh; FAKE_PRIMARY_MAIN_DOWN=1 FAKE_ACTION="echo b > src/a.txt" FAKE_FALLBACK_ACTION="$RES" im medium --bootstrap none
+chk "fallback: primary main unavailable saves patch, restores brief, fallback succeeds" bash -c "[ $IRC = 0 ] && ls '$E'/impl-*-$IR-discarded.patch >/dev/null && grep -q src/a.txt '$E'/impl-*-$IR-discarded.patch && grep -F -- '--agent implementer --model $HPIN' '$T/calls.log' | grep -q 'brief=1' && grep -F -- '--agent implementer --model $HPIN' '$T/calls.log' | grep -qF 'occ=$HPIN' && [ -f '$E'/impl-$TAG-probe.events ] && [ -f '$E'/impl-$TAG-main.events ] && [ -f '$E'/impl-$TAG-$HR-probe.events ] && [ -f '$E'/impl-$TAG-$HR-main.events ] && [ -f '$E'/impl-$TAG-$HR-main-export.json ] && [ ! -e '$E'/impl-$TAG-$IR-probe.events ] && EVID='$E' bash '$IM' --check"
+fresh; FAKE_PRIMARY_PROBE_DOWN=1 FAKE_FALLBACK_DOWN=1 im medium --bootstrap none
+chk "fallback: both routes unavailable exits 3 with both logged" bash -c "[ $IRC = 3 ] && grep -q '\"route\": \"$IR\".*\"status\": \"unavailable\"' '$E/impl.log' && tail -1 '$E/impl.log' | grep -q '\"route\": \"$HR\".*\"status\": \"unavailable\"'"
+: > "$T/calls.log"; FAKE_ACTION="$RES" im medium --bootstrap none
+chk "fallback: next round retries primary only once it recovers" bash -c "[ $IRC = 0 ] && grep -qF -- '--agent implementer --model $IPIN' '$T/calls.log' && ! grep -qF -- '--model $HPIN' '$T/calls.log'"
 # --- bounded auto-resume: delimiter leak / premature stop, once ---
 fresh; FAKE_ACTION="echo b > src/a.txt" FAKE_RESUME_ACTION="$RES" im medium --bootstrap none
 chk "resume: premature stop resumes once and finishes" bash -c "[ $IRC = 0 ] && [ \$(grep -c '^opencode run ' '$T/calls.log') = 3 ] && tail -1 '$E/impl.log' | grep -q '\"status\": \"done\"' && grep -q b '$W/src/a.txt'"
@@ -111,10 +110,11 @@ chk "resume: a second stop fails cleanly" bash -c "[ $IRC = 1 ] && [ \$(grep -c 
 fresh; FAKE_LEAK=1 FAKE_LEAK_RESUME=1 im medium --bootstrap none
 chk "resume: leak on the resume fails as a leak" bash -c "[ $IRC = 1 ] && tail -1 '$E/impl.log' | grep -q '\"status\": \"failed\", \"reason\": \"tool-call delimiter leak\"' && [ \$(grep -c '^opencode run ' '$T/calls.log') = 3 ]"
 fresh; FAKE_TOOLQUOTE=1 FAKE_ACTION="$RES" im medium --bootstrap none
-chk "leak: a tool output quoting the delimiter does not trigger a resume" bash -c "[ $IRC = 0 ] && [ \$(grep -c '^opencode run ' '$T/calls.log') = 2 ] && tail -1 '$E/impl.log' | grep -q '\"status\": \"done\"' && ! grep -q '\"status\": \"failed\"' '$E/impl.log'"
+chk "leak: a tool output quoting the delimiter does not trigger a resume" bash -c "[ $IRC = 0 ] && [ \$(grep -c '^opencode run ' '$T/calls.log') = 2 ] && tail -1 '$E/impl.log' | grep -q '\"status\": \"done\"' && ! grep -q '\"status\": \"failed\"' '$E/impl.log'"; fresh; FAKE_PRIMARY_RESUME_DOWN=1 FAKE_ACTION="echo b > src/a.txt" FAKE_FALLBACK_ACTION="$RES" im medium --bootstrap none
+chk "resume unavailable: primary resume unavailable falls back to helium" bash -c "[ $IRC = 0 ] && grep -F -- '--agent implementer --model $HPIN' '$T/calls.log' | grep -qF 'occ=$HPIN' && EVID='$E' bash '$IM' --check"
 fresh; FAKE_ACTION="echo b > src/a.txt" FAKE_ERR_RESUME=provider.go-limit im medium --bootstrap none
 chk "resume unavailable: exit 3, cost 0, no failed row" bash -c "[ $IRC = 3 ] && tail -1 '$E/impl.log' | grep -q '\"status\": \"unavailable\"' && tail -1 '$E/impl.log' | grep -q '\"cost_usd\": 0' && ! grep -q '\"status\": \"failed\"' '$E/impl.log' && ls '$E'/impl-*-discarded.patch >/dev/null"
-for d in "provider error:FAKE_ERR_RESUME=provider.go-limit" "cost 99:FAKE_RESUME_COST=99"; do fresh; export "${d#*:}"; FAKE_ACTION="echo b > src/a.txt" FAKE_DEEP_RESUME=1 im medium --bootstrap none; chk "resume: a 600-deep events line cannot hide ${d%%:*}" bash -c "[ $IRC = 3 ] && tail -1 '$E/impl.log' | grep -q '\"status\": \"unavailable\"' && ! grep -q '\"status\": \"done\"' '$E/impl.log'"; done
+for d in "provider error:FAKE_ERR_RESUME=provider.go-limit" "cost 99:FAKE_RESUME_COST=99"; do fresh; export "${d#*:}"; FAKE_ACTION="echo b > src/a.txt" FAKE_DEEP_RESUME=1 im medium --bootstrap none; chk "resume: a 600-deep events line cannot hide ${d%%:*}" bash -c "[ $IRC = 3 ] && tail -1 '$E/impl.log' | grep -q '\"status\": \"unavailable\"' && ! grep -q '\"status\": \"done\"' '$E/impl.log' && ! grep -qF -- '--model $HPIN' '$T/calls.log' && grep -q src/a.txt '$E'/impl-*-$IR-discarded.patch && [ -z \"\$(git -C '$W' status --porcelain --untracked-files=all)\" ]"; done
 fresh; IMPL_DEADLINE=20 FAKE_ACTION="echo b > src/a.txt; sleep 1" FAKE_RESUME_SLEEP=600 im medium --bootstrap none
 chk "resume timeout keeps its own timeout reason" bash -c "[ $IRC = 1 ] && tail -1 '$E/impl.log' | grep -qE '\"status\": \"failed\", \"reason\": \"timeout after ([1-9]|1[0-9])s\"' && [ \$(grep -c '^opencode run ' '$T/calls.log') = 3 ] && [ -z \"\$(git -C '$W' status --porcelain --untracked-files=all)\" ]"
 # --- not_checked is copied into EVID/impl-<tag>.json ---
@@ -167,20 +167,20 @@ chk "reaper: an lsof that cannot list processes taints the worktree" bash -c "[ 
 fresh; touch "$T/nops"; FAKE_ACTION="$RES" im medium --bootstrap none
 chk "reaper: a ps that cannot report the parent chain taints the worktree" bash -c "[ $IRC = 6 ] && grep -q 'ps cannot report the parent chain' '$T/out' && tail -1 '$E/impl.log' | grep -q '\"reason\": \"the process reaper could not confirm'"
 # --- rounds, discard, check ---
-fresh; PS=$(shasum -a 256 "$E/plan-p1.json" | awk '{print $1}'); for i in 1 2 3; do printf '{"step": "main", "round": %s, "plan_sha256": "%s", "route": "deepseek", "status": "failed"}\n' "$i" "$PS" >> "$E/impl.log"; done
-im medium --bootstrap none; chk "round cap: exit 4, no model call, no do-it-yourself" bash -c "[ $IRC = 4 ] && [ \$(grep -cE '^(opencode|claude) ' '$T/calls.log') = 0 ] && ! grep -q 'implement the step yourself' '$IM'"
+fresh; PS=$(shasum -a 256 "$E/plan-p1.json" | awk '{print $1}'); for i in 1 2 3; do printf '{"step": "main", "round": %s, "plan_sha256": "%s", "route": "deepseek", "status": "failed"}\n' "$i" "$PS" >> "$E/impl.log"; done; im medium --bootstrap none; chk "round cap: exit 4, no model call, no do-it-yourself" bash -c "[ $IRC = 4 ] && [ \$(grep -cE '^(opencode|claude) ' '$T/calls.log') = 0 ] && ! grep -q 'implement the step yourself' '$IM'"
 mkplan p2; FAKE_ACTION="$RES" im medium --bootstrap none; chk "a new plan restarts the rounds" test "$IRC" = 0
 fresh; echo '{"status": "start", "step": "main"}' >> "$E/impl.log"; echo junk > "$W/junk.txt"; im --discard --bootstrap "touch $T/boot2"
 chk "--discard: reset, bootstrap, discarded row" bash -c "[ $IRC = 0 ] && [ -z \"\$(git -C '$W' status --porcelain --untracked-files=all)\" ] && test -e '$T/boot2' && tail -1 '$E/impl.log' | grep -q '\"status\": \"discarded\"'"
 fresh; git -C "$R" -c user.name=t -c user.email=t@e commit -q --allow-empty -m other; H0=$(git -C "$W" rev-parse HEAD); BASE=$(git -C "$R" rev-parse HEAD) im --discard --bootstrap none
 chk "--discard ignores BASE from the environment" bash -c "[ $IRC = 0 ] && [ \"\$(git -C '$W' rev-parse HEAD)\" = '$H0' ]"
 FAKE_ACTION="$RES" im medium --bootstrap none; chk "after --discard the next call runs" test "$IRC" = 0
-DOK="{\"route\": \"$IR\", \"model\": \"$IMDL\", \"effort\": \"$IE\", \"status\": \"done\", \"step\": \"s\", \"round\": 1}"; DUN="{\"route\": \"$IR\", \"model\": \"$IMDL\", \"effort\": \"$IE\", \"status\": \"unavailable\", \"step\": \"s\", \"round\": 2}"
+DOK="{\"route\": \"$IR\", \"model\": \"$IMDL\", \"effort\": \"$IE\", \"status\": \"done\", \"step\": \"s\", \"round\": 1}"; DUN="{\"route\": \"$IR\", \"model\": \"$IMDL\", \"effort\": \"$IE\", \"status\": \"unavailable\", \"step\": \"s\", \"round\": 2}"; HOK="{\"route\": \"$HR\", \"model\": \"$HMDL\", \"effort\": \"$HHE\", \"status\": \"done\", \"step\": \"s\", \"round\": 2}"
 ck() { local d=$1 want=$2 rc; shift 2; rm -f "$E/impl.log"; for r in "$@"; do echo "$r" >> "$E/impl.log"; done
   ( EVID=$E bash "$IM" --check ) >/dev/null 2>&1; rc=$?; if [ "$rc" = "$want" ]; then ok "check: $d"; else bad "check: $d (rc $rc)"; fi; }
 ck "no log passes" 0; ck "valid log passes" 0 '{"route": "", "status": "start", "step": "s"}' "$DOK" "$DUN" '{"route": "", "status": "discarded"}'
 ck "deepseek effort medium fails" 1 "${DOK/\"$IE\"/\"medium\"}"; ck "deepseek beam-free fails" 1 "${DOK/$ID/beam-free}"
 ck "sonnet route fails" 1 '{"route": "sonnet", "model": "claude-sonnet-5-5", "effort": "high", "status": "done"}'; ck "route kimi fails" 1 '{"route": "kimi", "status": "done"}'; ck "non-zero cost fails" 1 "${DOK/\"step\"/\"cost_usd\": 1, \"step\"}"
+ck "fallback without primary unavailable fails" 1 "$HOK"; ck "fallback after primary unavailable passes" 0 "$DUN" "$HOK"; ck "fallback after primary failed fails" 1 "${DUN/\"unavailable\"/\"failed\"}" "$HOK"; ck "fallback after invalid primary unavailable fails" 1 "${DUN/$IMDL/bogus}" "$HOK"; ck "fallback row must match its own model" 1 "$DUN" "${HOK/$HMDL/$IMDL}"
 fresh; : > "$E/gates.log"; printf 'facts\n' > "$E/facts.md"; FS=$(shasum -a 256 "$E/facts.md" | awk '{print $1}'); printf '{"structured_output":{"gate":"plan","tier":"low","acceptance_criteria":["ac"],"design":"d","files":["src/a.txt"],"tests":["t"],"risks":[],"rollback":"r"},"facts_sha256":"%s","ts":"2026-10-01T00:00:00Z"}\n' "$FS" > "$E/brief-low.json"
 NOOC=1 im low --bootstrap none; chk "low tier uses brief-low.json without a plan row" test "$IRC" = 3; NOOC=1 im medium --bootstrap none; chk "medium tier never uses brief-low.json" test "$IRC" = 2
 # --- brief: the installed tdd skill (a sibling of the skill folder) is appended for the implementer ---
