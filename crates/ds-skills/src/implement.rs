@@ -1041,7 +1041,9 @@ fn dsclass_result(setup: &Setup, argv: &[String]) -> Result<String, (u8, String)
         .iter()
         .filter(|error| error.starts_with("provider."))
         .collect();
-    let why: String = if session == "-" {
+    let why: String = if !cost.is_finite() || cost > maximum || cost < 0.0 {
+        format!("cost: {}", pytext::py_float(cost))
+    } else if session == "-" {
         "no session".to_string()
     } else if info.get("id").and_then(Value::as_str) != Some(session.as_str()) {
         "export is not this session".to_string()
@@ -1058,8 +1060,6 @@ fn dsclass_result(setup: &Setup, argv: &[String]) -> Result<String, (u8, String)
                 .collect::<Vec<_>>()
                 .join(",")
         )
-    } else if !cost.is_finite() || cost > maximum || cost < 0.0 {
-        format!("cost: {}", pytext::py_float(cost))
     } else {
         String::new()
     };
@@ -5375,6 +5375,45 @@ mod tests {
         let mut five = args4.clone();
         five.push("extra".to_string());
         assert_eq!(dsclass_result(&setup, &five).unwrap_err().0, 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dsclass_cost_breach_precedes_model_and_provider_errors() {
+        let setup = routing_setup();
+        let dir = temp_case_dir("dsclass-cost-first");
+        let events = dir.join("events");
+        fs::write(&events, "").unwrap();
+        let primary = &setup.implementers[0];
+        let wrong_model = dir.join("wrong-model.json");
+        write_export(
+            &wrong_model,
+            "s1",
+            "wrong-provider",
+            "wrong-model",
+            &primary.effort,
+            "0.05",
+        );
+        let args = vec![
+            wrong_model.display().to_string(),
+            events.display().to_string(),
+            "s1".to_string(),
+        ];
+        let line = dsclass_result(&setup, &args).unwrap();
+        assert_eq!(line, "unavailable\tcost: 0.05\t10\t5\t0.05");
+        let provider_error = dir.join("provider-error.json");
+        let text = format!(
+            "{{\"info\": {{\"id\": \"s2\", \"tokens\": {{\"input\": 10, \"output\": 5}}, \"cost\": 0.05}}, \"messages\": [{{\"type\": \"assistant\", \"model\": {{\"providerID\": \"{}\", \"id\": \"{}\", \"variant\": \"{}\"}}, \"error\": {{\"type\": \"provider.go-limit\"}}}}]}}\n",
+            primary.provider, primary.model_id, primary.effort
+        );
+        fs::write(&provider_error, text).unwrap();
+        let args = vec![
+            provider_error.display().to_string(),
+            events.display().to_string(),
+            "s2".to_string(),
+        ];
+        let line = dsclass_result(&setup, &args).unwrap();
+        assert_eq!(line, "unavailable\tcost: 0.05\t10\t5\t0.05");
         let _ = fs::remove_dir_all(&dir);
     }
 

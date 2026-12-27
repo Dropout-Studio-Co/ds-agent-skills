@@ -13,7 +13,7 @@ usage: EVID=<dir> implement.sh <low|medium|high> --bootstrap <cmd|none> [--step 
        EVID=<dir> implement.sh --check                             (validate that EVID/impl.log uses the pinned implementer route)
   run from the root of a clean, linked task worktree; the brief comes from the last plan gate.sh logged in EVID
   the ordered implementer routes, models, effort, account and cost cap come from routing.json; fallback only on unavailable
-  a route that exceeds its max_cost_usd halts with exit 3 and never falls back
+  a route that exceeds its max_cost_usd or whose spend cannot be verified halts with exit 3 and never falls back
   env: IMPL_DEADLINE (seconds for one round: the probe, the main run and its one resume; default 3600)
 exit: 0 done (conductor reads the diff, then re-runs the bootstrap), 1 failed round, 2 usage or precondition (no model call),
       3 all implementer routes unavailable or a route exceeded max_cost_usd (no fallback; log blocked external and stop; zero reviewer calls),
@@ -151,7 +151,7 @@ outcome() { local st why fo rc; fo=$(cd / && py final "$EVID" "$WT" "$pf" "$tag"
     *) patch_out "$1"; discard; exit 1 ;; esac; }
 unavail() { py row "$EVID" "$step" "$round" "$ps" "$tier" "$1" "$2" "$3" unavailable "$WHY" "$SID" "$TIN" "$TOUT" "$COST" || die "cannot append unavailable row to $EVID/impl.log"
   printf 'implement %s round %s route=%s unavailable: %s\n' "$step" "$round" "$1" "$WHY" >&2; }
-cost_halt() { unavail "$RT" "$DSM" "$RE"; [ "${1:-}" = patch ] && { patch_out "$RT"; discard; }; printf 'implement.sh: route %s hit its cost cap of %s USD; no fallback after a cost cap\n' "$RT" "$MAXCOST" >&2; exit 3; }
+cost_halt() { unavail "$RT" "$DSM" "$RE"; [ "${1:-}" = patch ] && { patch_out "$RT"; discard; }; printf 'implement.sh: route %s hit its cost cap of %s USD or left its spend unverified (%s); no fallback after a cost cap\n' "$RT" "$MAXCOST" "$WHY" >&2; exit 3; }
 # Stop detection: the implementer owes .impl/result.json; a `<|tool_calls_cbegin|>` prompt delimiter in THIS turn's own
 # assistant text means the model leaked a tool-call start token and the turn terminated early instead of working. Only the
 # current turn's events file is read: the cumulative session export still holds an earlier turn's leak on a resume, and a
@@ -168,11 +168,11 @@ for idx in "${!ROUTES[@]}"; do
   if [ "$idx" = 0 ]; then EP=""; else EP="$RT-"; fi
   [ ! -L "$WT/.impl" ] && [ -f "$WT/.impl/brief.md" ] && [ ! -L "$WT/.impl/brief.md" ] || mkimpl
   ds probe implementer-probe "Reply with OK only."
-  if [ "$KIND" != ok ]; then [ "$KIND" != timeout ] || WHY="probe $WHY"; case $WHY in cost:*) cost_halt ;; esac; unavail "$RT" "$DSM" "$RE"
+  if [ "$KIND" != ok ]; then [ "$KIND" != timeout ] || WHY="probe $WHY"; case $WHY in cost:*|dsclass\ *) cost_halt ;; esac; unavail "$RT" "$DSM" "$RE"
     TRIED="${TRIED:+$TRIED, }$PINNED"; continue; fi
   ds main implementer "Implement the attached brief exactly. Write .impl/result.json last, then stop." -f "$WT/.impl/brief.md"
   if [ "$KIND" = timeout ]; then outcome "$RT" "$DSM" "$RE" "$WHY"; fi
-  if [ "$KIND" = unavailable ]; then case $WHY in cost:*) cost_halt patch ;; esac; fi
+  if [ "$KIND" = unavailable ]; then case $WHY in cost:*|dsclass\ *) cost_halt patch ;; esac; fi
   if [ "$KIND" = ok ]; then LE=0; leaked main && LE=1; LK=$LE; resdone || LK=1
     # ONE bounded auto-resume per route, only while HEAD is intact, the deadline has time left, the session exists
     # and the run stayed under the 250K input-token ceiling. A second stop fails the round and counts as one strike.
@@ -182,7 +182,7 @@ for idx in "${!ROUTES[@]}"; do
         TMO=$REM; ds resume implementer "Resume and finish the brief. Write .impl/result.json last, then stop." --session "$SID"; TMO=$DEADLINE
         # The resume's own classification decides: unavailable logs unavailable and moves to the next route;
         # a timeout keeps its reason, and anything unparseable is unavailable.
-        if [ "$KIND" = unavailable ]; then case $WHY in cost:*) cost_halt patch ;; esac; unavail "$RT" "$DSM" "$RE"; TRIED="${TRIED:+$TRIED, }$PINNED"
+        if [ "$KIND" = unavailable ]; then case $WHY in cost:*|dsclass\ *) cost_halt patch ;; esac; unavail "$RT" "$DSM" "$RE"; TRIED="${TRIED:+$TRIED, }$PINNED"
           patch_out "$RT"; discard || { [ $((idx + 1)) -lt ${#ROUTES[@]} ] && exit 1; }; continue; fi
         if [ "$KIND" = timeout ]; then outcome "$RT" "$DSM" "$RE" "$WHY"; fi
         if [ "$KIND" = ok ] && resdone && ! leaked resume; then outcome "$RT" "$DSM" "$RE" -; fi
