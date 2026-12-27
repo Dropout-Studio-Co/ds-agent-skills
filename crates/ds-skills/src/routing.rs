@@ -2102,7 +2102,11 @@ mod tests {
     fn load_validates_implementer_fallbacks() {
         let mut cfg = production();
         assert_eq!(cfg["implementer"]["fallbacks"], json!(["helium_opencode"]));
-        cfg["implementer"]["fallbacks"] = json!(["helium_opencode"]);
+        assert!(with_cfg(&cfg).is_ok());
+        cfg["implementer"]
+            .as_object_mut()
+            .unwrap()
+            .remove("fallbacks");
         assert!(with_cfg(&cfg).is_ok());
         let invalid: &[fn(&mut Value)] = &[
             |c| c["implementer"]["fallbacks"] = json!([]),

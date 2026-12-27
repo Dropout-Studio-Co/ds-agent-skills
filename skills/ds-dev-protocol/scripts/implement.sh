@@ -13,9 +13,10 @@ usage: EVID=<dir> implement.sh <low|medium|high> --bootstrap <cmd|none> [--step 
        EVID=<dir> implement.sh --check                             (validate that EVID/impl.log uses the pinned implementer route)
   run from the root of a clean, linked task worktree; the brief comes from the last plan gate.sh logged in EVID
   the ordered implementer routes, models, effort, account and cost cap come from routing.json; fallback only on unavailable
+  a route that exceeds its max_cost_usd halts with exit 3 and never falls back
   env: IMPL_DEADLINE (seconds for one round: the probe, the main run and its one resume; default 3600)
 exit: 0 done (conductor reads the diff, then re-runs the bootstrap), 1 failed round, 2 usage or precondition (no model call),
-      3 all implementer routes unavailable (log blocked external and stop; zero reviewer calls),
+      3 all implementer routes unavailable or a route exceeded max_cost_usd (no fallback; log blocked external and stop; zero reviewer calls),
       4 round cap (3 per step and plan), 5 escalate (EVID/escalation-<tag>.md),
       6 worktree processes survived (the worktree is tainted: read, run or commit nothing from it; remove it, use a new path)
 EOF
@@ -78,12 +79,13 @@ ROUTES=(); OCCFGS=()
 while IFS= read -r line; do [ -n "$line" ] || continue; ROUTES+=("$line"); done <<< "$routing_tsv"
 [ ${#ROUTES[@]} -gt 0 ] || die "invalid routing.json: impl-tsv printed no implementer route"
 for line in "${ROUTES[@]}"; do
-  IFS=$'\t' read -r RT _ DSM _ RE PINNED _ MAXCOST <<< "$line"
-  [ -n "$RT" ] && [ -n "$DSM" ] && [ -n "$PINNED" ] && [ -n "$MAXCOST" ] || die "invalid routing.json: impl-tsv printed an incomplete implementer route"
-  OCCFG=$(ds_skills routing --skill-dir "$SKILL" opencode-config "$RT") || die "invalid opencode/opencode.json for route $RT"
+  IFS=$'\t' read -r r_rt _ r_m _ r_e r_pin _ r_mc <<< "$line"
+  [ -n "$r_rt" ] && [ -n "$r_m" ] && [ -n "$r_pin" ] && [ -n "$r_mc" ] || die "invalid routing.json: impl-tsv printed an incomplete implementer route"
+  OCCFG=$(ds_skills routing --skill-dir "$SKILL" opencode-config "$r_rt") || die "invalid opencode/opencode.json for route $r_rt"
   [ -n "$OCCFG" ] || die "invalid opencode/opencode.json: the config is empty"
   OCCFGS+=("$OCCFG")
 done
+RT=""; RM=""; RE=""; DSM=""; PINNED=""; MAXCOST=""; OCCFG=""
 [ -z "$(git status --porcelain --untracked-files=all)" ] || die "worktree is not clean; commit or discard changes first"
 [ ! -e "$WT/.impl" ] && [ ! -L "$WT/.impl" ] || die "$WT/.impl exists; run implement.sh --discard first"
 # laststart exits 0 (a trailing start), 1 (none) or anything else (the helper failed); only 1 may pass.
@@ -115,7 +117,7 @@ else die "cannot pin the ds-skills binary: no sha256 tool"; fi
 line=$(hash_line "$PINBIN" 2>/dev/null); PINSHA=${line%%[[:space:]]*}; [ -n "$PINSHA" ] || die "cannot pin the ds-skills binary: $PINBIN"
 trap 'rm -rf "$RUN"; [ "$TAINT" = 1 ] || rm -rf "$WT/.impl"' EXIT; trap 'trap - INT TERM HUP; reap || tainted; printf "implement.sh: interrupted; run implement.sh --discard next\n" >&2; exit 130' INT TERM HUP
 brief=$EVID/impl-$tag-brief.md; err=$EVID/impl-$tag.err; : > "$err"; py brief "$SKILL/implementer-brief.md" "$pf" "$WT" "$notes" "$brief" || die "cannot build the brief"
-mkimpl() { mkdir -p "$WT/.impl" && cp "$brief" "$WT/.impl/brief.md"; }
+mkimpl() { [ ! -L "$WT/.impl" ] && [ ! -L "$WT/.impl/brief.md" ] && mkdir -p "$WT/.impl" && cp "$brief" "$WT/.impl/brief.md" || die "cannot prepare $WT/.impl/brief.md"; }
 patch_out() { { git status --porcelain --untracked-files=all; git diff --binary "$BASE"; } > "$EVID/impl-$tag-$1-discarded.patch" 2>/dev/null; }
 # The OpenCode config pinning env is the role-limit and routing pin; the child inherits the caller's XDG and TMPDIR values.
 oc() { exec env OPENCODE_CONFIG_DIR="$SKILL/opencode" OPENCODE_CONFIG_CONTENT="$OCCFG" OPENCODE_DISABLE_CLAUDE_CODE=1 \
@@ -147,8 +149,9 @@ outcome() { local st why fo rc; fo=$(cd / && py final "$EVID" "$WT" "$pf" "$tag"
       printf 'implement.sh: done. Conductor: read the full diff (git status; git diff HEAD) before running anything from it, then re-run the bootstrap.\n'; exit 0 ;;
     escalate) patch_out "$1"; discard; printf 'implement.sh: escalated; read %s\n' "$EVID/escalation-$tag.md"; exit 5 ;;
     *) patch_out "$1"; discard; exit 1 ;; esac; }
-unavail() { py row "$EVID" "$step" "$round" "$ps" "$tier" "$1" "$2" "$3" unavailable "$WHY" "$SID" "$TIN" "$TOUT" "$COST"
+unavail() { py row "$EVID" "$step" "$round" "$ps" "$tier" "$1" "$2" "$3" unavailable "$WHY" "$SID" "$TIN" "$TOUT" "$COST" || die "cannot append unavailable row to $EVID/impl.log"
   printf 'implement %s round %s route=%s unavailable: %s\n' "$step" "$round" "$1" "$WHY" >&2; }
+cost_halt() { unavail "$RT" "$DSM" "$RE"; [ "${1:-}" = patch ] && { patch_out "$RT"; discard; }; printf 'implement.sh: route %s hit its cost cap of %s USD; no fallback after a cost cap\n' "$RT" "$MAXCOST" >&2; exit 3; }
 # Stop detection: the implementer owes .impl/result.json; a `<|tool_calls_cbegin|>` prompt delimiter in THIS turn's own
 # assistant text means the model leaked a tool-call start token and the turn terminated early instead of working. Only the
 # current turn's events file is read: the cumulative session export still holds an earlier turn's leak on a resume, and a
@@ -163,12 +166,13 @@ for idx in "${!ROUTES[@]}"; do
   IFS=$'\t' read -r RT _ DSM _ RE PINNED _ MAXCOST <<< "${ROUTES[$idx]}"
   RM=$DSM; OCCFG=${OCCFGS[$idx]}; T0=$SECONDS; TMO=$DEADLINE
   if [ "$idx" = 0 ]; then EP=""; else EP="$RT-"; fi
-  [ -f "$WT/.impl/brief.md" ] || mkimpl
+  [ ! -L "$WT/.impl" ] && [ -f "$WT/.impl/brief.md" ] && [ ! -L "$WT/.impl/brief.md" ] || mkimpl
   ds probe implementer-probe "Reply with OK only."
-  if [ "$KIND" != ok ]; then [ "$KIND" != timeout ] || WHY="probe $WHY"; unavail "$RT" "$DSM" "$RE"
+  if [ "$KIND" != ok ]; then [ "$KIND" != timeout ] || WHY="probe $WHY"; case $WHY in cost:*) cost_halt ;; esac; unavail "$RT" "$DSM" "$RE"
     TRIED="${TRIED:+$TRIED, }$PINNED"; continue; fi
   ds main implementer "Implement the attached brief exactly. Write .impl/result.json last, then stop." -f "$WT/.impl/brief.md"
   if [ "$KIND" = timeout ]; then outcome "$RT" "$DSM" "$RE" "$WHY"; fi
+  if [ "$KIND" = unavailable ]; then case $WHY in cost:*) cost_halt patch ;; esac; fi
   if [ "$KIND" = ok ]; then LE=0; leaked main && LE=1; LK=$LE; resdone || LK=1
     # ONE bounded auto-resume per route, only while HEAD is intact, the deadline has time left, the session exists
     # and the run stayed under the 250K input-token ceiling. A second stop fails the round and counts as one strike.
@@ -178,7 +182,7 @@ for idx in "${!ROUTES[@]}"; do
         TMO=$REM; ds resume implementer "Resume and finish the brief. Write .impl/result.json last, then stop." --session "$SID"; TMO=$DEADLINE
         # The resume's own classification decides: unavailable logs unavailable and moves to the next route;
         # a timeout keeps its reason, and anything unparseable is unavailable.
-        if [ "$KIND" = unavailable ]; then unavail "$RT" "$DSM" "$RE"; TRIED="${TRIED:+$TRIED, }$PINNED"
+        if [ "$KIND" = unavailable ]; then case $WHY in cost:*) cost_halt patch ;; esac; unavail "$RT" "$DSM" "$RE"; TRIED="${TRIED:+$TRIED, }$PINNED"
           patch_out "$RT"; discard || { [ $((idx + 1)) -lt ${#ROUTES[@]} ] && exit 1; }; continue; fi
         if [ "$KIND" = timeout ]; then outcome "$RT" "$DSM" "$RE" "$WHY"; fi
         if [ "$KIND" = ok ] && resdone && ! leaked resume; then outcome "$RT" "$DSM" "$RE" -; fi

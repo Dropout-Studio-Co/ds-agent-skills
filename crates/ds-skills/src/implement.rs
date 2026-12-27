@@ -587,6 +587,7 @@ fn check(implementers: &[routing::Implementer], evid: &Path) -> u8 {
             .is_some_and(|text| text == "start" || text == "discarded")
             && empty_start
         {
+            unavailable.clear();
             continue;
         }
         let route_name = route.and_then(Value::as_str);
@@ -1027,9 +1028,13 @@ fn dsclass_result(setup: &Setup, argv: &[String]) -> Result<String, (u8, String)
         .unwrap_or_else(|| Value::Object(Map::new()));
     let mut costs = vec![num_value(info.get("cost"))];
     costs.extend(steps);
-    let cost = costs
-        .into_iter()
-        .fold(f64::NEG_INFINITY, |left, right| left.max(right));
+    let cost = if costs.iter().any(|value| value.is_nan()) {
+        f64::NAN
+    } else if costs.iter().any(|value| *value < 0.0) {
+        costs.into_iter().fold(f64::INFINITY, f64::min)
+    } else {
+        costs.into_iter().fold(f64::NEG_INFINITY, f64::max)
+    };
     let maximum = implementer.max_cost_usd.as_f64().unwrap_or(0.0);
     let observed_list: Vec<String> = observed.iter().cloned().collect();
     let provider_errors: Vec<&String> = errors
@@ -2385,6 +2390,10 @@ fn final_command(setup: &Setup, argv: &[String]) -> u8 {
     };
     let evid = PathBuf::from(ev);
     let worktree = PathBuf::from(wt);
+    if route.is_empty() {
+        eprintln!("implement_lib.py: final: route is empty");
+        return 2;
+    }
     let implementer = match setup.route(Some(route.as_str())) {
         Ok(implementer) => implementer,
         Err(problem) => {
@@ -5305,6 +5314,52 @@ mod tests {
         let cline = dsclass_result(&setup, &cargs).unwrap();
         assert!(cline.starts_with("unavailable\tcost: 0.01"), "{cline}");
 
+        let nan_events = dir.join("nan_events");
+        fs::write(
+            &nan_events,
+            "{\"type\": \"step_finish\", \"part\": {\"cost\": NaN}}\n",
+        )
+        .unwrap();
+        let nan_export = dir.join("nan.json");
+        write_export(
+            &nan_export,
+            "s4",
+            &primary.provider,
+            &primary.model_id,
+            &primary.effort,
+            "0",
+        );
+        let nargs = vec![
+            nan_export.display().to_string(),
+            nan_events.display().to_string(),
+            "s4".to_string(),
+        ];
+        let nline = dsclass_result(&setup, &nargs).unwrap();
+        assert!(nline.starts_with("unavailable\tcost: nan"), "{nline}");
+
+        let neg_events = dir.join("neg_events");
+        fs::write(
+            &neg_events,
+            "{\"type\": \"step_finish\", \"part\": {\"cost\": -1}}\n",
+        )
+        .unwrap();
+        let neg_export = dir.join("neg.json");
+        write_export(
+            &neg_export,
+            "s5",
+            &primary.provider,
+            &primary.model_id,
+            &primary.effort,
+            "0",
+        );
+        let gargs = vec![
+            neg_export.display().to_string(),
+            neg_events.display().to_string(),
+            "s5".to_string(),
+        ];
+        let gline = dsclass_result(&setup, &gargs).unwrap();
+        assert!(gline.starts_with("unavailable\tcost: -1"), "{gline}");
+
         for bad in ["ghost", "neon"] {
             let args = vec![
                 primary_export.display().to_string(),
@@ -5436,6 +5491,8 @@ mod tests {
                 base.clone(),
             ]
         };
+        let empty_args = final_args("", &primary.model, &primary.effort);
+        assert_eq!(final_command(&setup, &empty_args), 2);
         let fallback_args = final_args("helium_opencode", &fallback.model, &fallback.effort);
         assert_eq!(final_command(&setup, &fallback_args), 0);
         let ghost_args = final_args("ghost", &fallback.model, &fallback.effort);
@@ -5646,6 +5703,32 @@ mod tests {
         start["route"] = Value::String(String::new());
         start.as_object_mut().unwrap().remove("model");
         start.as_object_mut().unwrap().remove("effort");
-        assert_eq!(check_rows(&setup, &[start]), 0);
+        assert_eq!(check_rows(&setup, &[start.clone()]), 0);
+        assert_eq!(
+            check_rows(
+                &setup,
+                &[
+                    impl_row(primary, "unavailable", Some("s"), Some(1), Some("p")),
+                    start.clone(),
+                    impl_row(fallback, "done", Some("s"), Some(1), Some("p")),
+                ]
+            ),
+            1,
+            "a start row clears prior fallback justification"
+        );
+        let mut discarded = start.clone();
+        discarded["status"] = Value::String("discarded".into());
+        assert_eq!(
+            check_rows(
+                &setup,
+                &[
+                    impl_row(primary, "unavailable", Some("s"), Some(1), Some("p")),
+                    discarded,
+                    impl_row(fallback, "done", Some("s"), Some(1), Some("p")),
+                ]
+            ),
+            1,
+            "a discarded row clears prior fallback justification"
+        );
     }
 }
