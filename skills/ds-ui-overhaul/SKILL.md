@@ -47,6 +47,9 @@ Unless a newer repository authority says otherwise:
 - Honor reduced-motion preferences (`prefers-reduced-motion` on web, OS Reduce Motion / Animator Duration
   Scale on native, mobile, desktop, and TV) and omit gratuitous animation.
 - Verify nested parent/child surface contrast, overflow/clipping, focus visibility, and target sizes.
+- **Single-`<h1>` & desktop-first DOM parity:** never render duplicate CSS-hidden mobile/desktop `<h1>` elements or place hidden mobile headers before desktop headers in DOM order.
+- **Elevation polarity & reference parity:** ban inverted elevation (`surface-2` controls on lighter `surface-3` cards); inspect a visual reference before coding bespoke chrome.
+- **Svelte attribute brace trap:** guard against unescaped `{n}` inside HTML attributes (for example, `pattern="[A-Z]{3}"` compiles to `[A-Z]3`).
 
 ## Required and specialist skills
 

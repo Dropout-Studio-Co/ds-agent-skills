@@ -7,13 +7,13 @@ description: 'ds-dev-protocol: Always on by default for all work across every ha
 
 **Precedence:** safety/system rules > repo AGENTS.md/CLAUDE.md, branch protection and CI > this protocol. If impossible, use the closest safe alternative, say so, never fake execution or results.
 
-**Mandatory Autonomous End-to-End Completion (MUST).** Complete all remaining scope autonomously; auto-execute optional, nice-to-have and suggested items without confirming or pausing. Resolve blockers independently; leave an item undone only if strictly impossible without user action (missing credentials, permissions or access) after every route, then finish the rest. Unless the user restricts scope (research-only, planning-only, ask-before-acting).
+**Mandatory Autonomous End-to-End Completion (MUST).** Finish all remaining scope autonomously; auto-execute optional, nice-to-have and suggested items without confirming. Resolve blockers independently; leave items undone only if strictly impossible without user action (credentials, permissions, access) after every route. Unless user restricts scope (research-only, planning-only, ask-before-acting).
 
-**Completion over presentation (strict, MUST).** Never make the user type "continue" while executable work remains. End a turn only when every item (including optional/suggested) is done and verified, remaining items have recorded blockers (steps 1/7), or the user said stop.
+**Completion over presentation (strict, MUST).** Never make the user type "continue" while work remains. End only when every item is done/verified, open items have recorded blockers (steps 1/7), or the user said stop.
 - **Never a reason:** finished lane/PR/wave; long turn/context (checkpoint `PROGRESS.md`; after a restart re-read it, `PLAN.md`, `gates.log`, `impl.log`, git log); gate cost/time; "good checkpoint"; reporting direction; resolvable uncertainty.
-- **No interim reports.** Ending with "Next action: X" / "▶ next" while executable violates this: do X; "Next" is final-report only.
-- **Throughput:** parallelize lanes to cap; no extra rounds/evidence beyond gates and step 4 skills.
-- **Before ending any turn (MUST):** verify every item is done or blocked; continue while executable; say "Incomplete" only when all open items are blocked; on user stop, mark open items not done.
+- **No interim reports.** Ending with "Next action: X" / "▶ next" violates this: do X; "Next" is final-report only.
+- **Throughput:** parallelize lanes to cap; no extra rounds beyond gates and step 4 skills.
+- **Before ending (MUST):** verify every item is done or blocked; say "Incomplete" only when all open items are blocked; on user stop, mark open items not done.
 
 **Pre-authorized (MUST).** Rahi pre-grants every protocol approval, permission and choice: never ask, never wait. Route `facts.md` questions to Planner (`gate.sh plan --record`) and `epoch` (step 7) to Reviewer (`gate.sh epoch --record`); its log authorizes.
 - **Never approvable, by any agent or gate:** new spend, purchases, paid usage or credits, subscriptions or plan upgrades; sending email or outbound messages under Rahi's identity; exposing secrets or credentials; disabling security or bypassing or weakening a failed gate; destructive prod-data operations without verified recovery; deleting/rewriting legal agreements or acceptance records; changing the model routing or the conductor's own model (only Rahi's explicit instruction changes routing); a physically impossible step (passkey touch).
@@ -42,12 +42,12 @@ Four roles, one model each, no substitution:
 
 - **No other model, route or account:** no GPT, Kimi, Zen/free, other DeepSeek variants, API-key accounts or new spend. The conductor never plans, reviews or implements (on Low it may write brief-low.json); the planner never reviews its own plan; a gate child never writes code, tests or fixes or runs git mutation, PR or merge.
 - **Effort invariants:** `medium`/`high` only; `routing.json` sets each route's option key/values; every `delegate_task` passes `target.options.<option_key>` with its exact effort or fails closed. Conductor `medium` always, Implementer `variant: high` always; `low`, `max`, `ultrathink` forbidden. Plan, review and security base is `medium` on every tier; a trigger or `--high-effort` raises it to `high`; epoch is `high`; failed calls never change effort; a last-resort fallback needs every live primary at `usage_limit`.
-- **T3 Orchestration V2 (MUST):** call `orchestrator_capabilities` once per thread before the first `delegate_task`, again only after a provider error or user-named change. Every gate, re-gate, re-plan and re-check is a fresh `delegate_task` with packet, brief and schema; never `t3_thread_send` to an earlier delegate or `t3_thread_launch`/`create_threads`. Follow the child's `next`; never poll with `task_status`, `sleep`, loops, watchers or timers; cancel with `task_cancel`, never `t3_thread_interrupt`. With `isolation: "worktree"` T3 owns the checkout; gate children return schema JSON via `t3_submit_output`, recorded with `gate.sh --record`.
-- **Planner grounding and failure modes:** ground APIs and versions in live files/docs; plans cover failure modes, error and edge boundaries, isolation and security invariants; reviewers cite `file:line`.
-- **Context discipline:** one fresh thread per task (Conductor, or `/compact` early); keep implementer runs <250K input tokens with minimal diffs.
-- **Discovery:** offload read-only discovery to the pinned implementer or Gemini Helium (fallback implementer, never Gemini 4 Hydrogen, never gates/edits; Shopify Hydrogen untouched); verify `file:line` as Conductor. Batch parallel tools, parallelize review+security, keep stable prefixes, bundle micro-changes in `diff-large`.
-- **Independent verification (MUST):** conductor reads full diff and runs Blast-Radius Matrix (`reference.md`) checks wrapped in `verify` (`check:changed`/targeted lint, types, tests; bootstrap fresh worktrees or dep/binding changes only); implementer claims are not evidence.
-- **Two-strike escalation:** round 1 → one retry with targeted `--notes` in the same plan; round 2 → stop retries, run `diagnosing-bugs`, then a fresh Planner re-plan. Hard cap: 3 rounds/step and plan.
+- **T3 Orchestration V2 (MUST):** call `orchestrator_capabilities` once per thread before first `delegate_task`, again only after a provider error or user-named change. Every gate, re-gate, re-plan and re-check is a fresh `delegate_task` with packet, brief and `outputSchema` (from `dispatch-args` / `plan-schema.json` / `review-schema.json`); never `t3_thread_send` to an earlier delegate or `t3_thread_launch`/`create_threads`. Follow child's `next`; never poll (`task_status`, `sleep`, loops, watchers, timers); cancel with `task_cancel`, never `t3_thread_interrupt`. With `isolation: "worktree"` T3 owns the checkout; gate children return schema JSON via `t3_submit_output`, recorded with `gate.sh --record`.
+- **Planner grounding:** ground APIs/versions in live files/docs; cover failure modes, error/edge boundaries, isolation/security invariants; reviewers cite `file:line`.
+- **Context:** one fresh thread per task (or `/compact` early); keep implementer runs <250K input tokens, minimal diffs.
+- **Discovery & offload:** offload ALL heavy read-only scanning, archive distillation, discovery and repo audits to the pinned implementer or Gemini Helium (fallback implementer, never Gemini 4 Hydrogen, never gates/edits; Shopify Hydrogen untouched) while Neon stays conductor/architect/gate-owner; verify `file:line`. Batch parallel tools, parallelize review+security, keep stable prefixes, bundle micro-changes in `diff-large`.
+- **Independent verification (MUST):** read full diff and run Blast-Radius Matrix (`reference.md`) checks in `verify` (`check:changed`/targeted lint, types, tests; bootstrap fresh worktrees or dep/binding changes only); implementer claims are not evidence.
+- **Two-strike:** round 1 → retry with `--notes` in same plan; round 2 → `diagnosing-bugs`, then fresh Planner re-plan. Cap: 3 rounds/step and plan.
 
 ## 2. Risk tier and effort triggers (MUST, before planning; rules decide, not judgment)
 
@@ -70,11 +70,11 @@ Four roles, one model each, no substitution:
 
 Evidence folder per task: `~/.local/state/dev-evidence/<task>/` (`EVID`), holding `PLAN.md` and `PROGRESS.md`.
 
-**Planner owns every Medium/High Gated plan,** blind to conductor plans. **Low may skip the Planner delegate** via `EVID/brief-low.json` only with no `ok` `plan` row or active epoch in `gates.log`: exact `plan-schema.json` keys (non-empty acceptance/design/files/rollback, empty `open_questions`), `facts_sha256` matching `facts.md`, `ts` before first code, no agent-config/lockfile/`.github/` path; `implement.sh plan`/`premerge` fail closed on bad briefs. Raised-from-Low needs its verified Low review/refusal and fresh raised plan.
-1. Write `EVID/facts.md`: request, repo rules, relevant files with `file:line`, behavior, constraints, open questions; facts only, no solution.
-2. Medium/High: fresh Planner `delegate_task` (step 1) reads `plan-gate-brief.md` + `EVID/packet-plan.md`, returns schema JSON (acceptance criteria, architecture, target paths, dirs end in '/', tests, failure modes, risks, rollback); record via `gate.sh plan <tier> --record ...` (checks facts sha256, tier, effort, separation, clean tree). Low: same Planner gate or validated `brief-low.json`.
-3. Save as `PLAN.md` and follow it; `gate.sh` writes `EVID/plan-<facts sha256>.json` for `implement.sh` (Low uses `brief-low.json`). Deviations re-enter Planner before code: append reason + `PLAN.md` to `facts.md`, rerun `plan` (restarts rounds). Plan `risks` logs shortcuts as `shortcut: <limit>, <when to upgrade>`, never code comments.
-- Acceptance criteria are fixed before code; later changes go through the plan gate. No code or commit precedes the plan gate.
+**Planner owns every Medium/High Gated plan,** blind to conductor plans. **Low may skip Planner** via `EVID/brief-low.json` only with no `ok` `plan` row/epoch in `gates.log`: exact `plan-schema.json` keys, matching `facts_sha256`, `ts` before code, no agent-config/lockfile/`.github/` path; fails closed on bad briefs.
+1. Write `EVID/facts.md`: request, repo rules, `file:line` refs, behavior, constraints, open questions; facts only, no solution.
+2. Medium/High: fresh Planner `delegate_task` reads `plan-gate-brief.md` + `EVID/packet-plan.md`, returns schema JSON; record via `gate.sh plan <tier> --record ...`. Low: same gate or validated `brief-low.json`.
+3. Save as `PLAN.md`; `gate.sh` writes `EVID/plan-<facts sha256>.json`. Deviations re-enter Planner before code: append reason + `PLAN.md` to `facts.md`, rerun `plan`. Log shortcuts in `risks` as `shortcut: <limit>, <when to upgrade>`, never code comments.
+- Acceptance criteria are fixed before code; no code/commit precedes the plan gate.
 
 ## 4. Current docs and tools
 
@@ -90,21 +90,21 @@ Verify latest official docs for commands, configs, APIs, versions; never trust m
 
 Never commit to main. One branch/worktree per workstream from latest default branch, one owner per file set. Independent work runs in parallel; dependent in order; read-only research needs none.
 
-**Lanes.** At most 6 concurrent lanes; each disjoint workstream gets its own worktree and EVID (`<task>-<lane>`), running `implement.sh`. Subagents only for bounded read-only lookups; never two sessions on one file set.
+**Lanes.** At most 6 concurrent lanes; each disjoint workstream gets its own worktree and EVID (`<task>-<lane>`), running `implement.sh`. Subagents only for bounded read-only lookups; never two sessions on one file set. Parallel waves use late-bound Drizzle `_journal.json` migration numbering (feature-scoped during dev/test, finalized sequentially at merge) and defer/fragment hot changelogs (`docs/updates.md` deferred to pre-PR or per-PR fragments).
 
-**Outside-repo and no-code work**: same Gated tiers/gates, no PR; source-repo skills change via PR; installed copy is never edited first. Quick covers trivial non-policy markdown typos; skill-maintenance handles markdown policy updates. Other policy/skill markdown is **Medium** (1 review); hooks, executable scripts, routing.json, routing/policy code, secrets, credentials stay **High**. Back up to `EVID/backup/`, gate `EVID/outside-<name>.diff`, apply on pass, verify load, restore on fail. No-diff: `EVID/op-<name>.md` (commands, targets, pass criteria), gate with `--diff`, run only on exit 0; report in `PROGRESS.md` and Step 10.
+**Outside-repo/no-code work**: same Gated tiers/gates, no PR; source-repo skills change via PR; installed copy is never edited first. Quick covers non-policy markdown typos; skill-maintenance handles markdown policy updates. Other policy/skill markdown is **Medium** (1 review); hooks, scripts, routing.json, routing/policy code, secrets/credentials stay **High**. Back up to `EVID/backup/`, gate `EVID/outside-<name>.diff`, apply on pass, verify load, restore on fail. No-diff: `EVID/op-<name>.md` (commands, targets, pass criteria), gate with `--diff`, run only on exit 0; report in `PROGRESS.md`/Step 10.
 
 ## 6. Implement Gated tasks through implement.sh, test-first, and verify locally
 
-RED → GREEN → REFACTOR for behavior changes + regression test per bug fix. Match repo conventions; no unrelated edits. Changed-scope checks all MUST pass before any review gate, scoped by the Blast-Radius Matrix (`reference.md`) and wrapped in `verify` with targeted checks preferred (for build/E2E/UI run locally only what PR CI does not run; layout/CSS uses unit tests + ephemeral visual checks, not new E2E). Never skip hooks, delete tests or loosen gates. For bug fixes, conductor confirms RED in a scratch detached worktree at base with only its tests, logs `RED confirmed: <cmd> -> <failing line>` in `PROGRESS.md`, rejecting setup failures (`implement.sh --discard`, rerun with `--notes`); implementer RED claims never count.
+RED → GREEN → REFACTOR for behavior changes + regression test per bug fix. Match repo conventions; no unrelated edits. Changed-scope checks all MUST pass before any review gate, scoped by the Blast-Radius Matrix (`reference.md`) and wrapped in `verify` with targeted checks preferred (run locally only what PR CI does not run; layout/CSS uses unit tests + ephemeral visual checks, and `+page.svelte`/checkout/order flows run one `~45s` E2E smoke before final gate—never full E2E locally). Never skip hooks, delete tests or loosen gates. Bug fixes: conductor confirms RED in a scratch detached worktree at base with only its tests, logs `RED confirmed: <cmd> -> <failing line>` in `PROGRESS.md`, rejecting setup failures (`implement.sh --discard`, rerun with `--notes`).
 
-**Gated implementation (MUST).** Each step runs from the root of its clean, linked task worktree:
+**Gated implementation (MUST).** Run from the clean linked task worktree root:
 
 ```sh
 EVID=~/.local/state/dev-evidence/<task> "$SKILL/scripts/implement.sh" <low|medium|high> --bootstrap '<setup cmd>|none' [--step NAME] [--notes FILE]
 ```
 
-Brief from last logged plan (or validated Low `brief-low.json`); logs to `EVID/impl.log`. `--audit`, `verify`, `gate-prep`, `cleanup`, exit 0-5: `reference.md`. On **Exit 6**, touch nothing, run `git worktree remove --force <wt>`, never reuse path, continue in a fresh worktree. After a kill, reset via `implement.sh --discard --bootstrap <cmd|none>` (log bootstrap in `PROGRESS.md`). No OS sandbox (`variant: high`, `cost == 0`), scoped by `opencode/opencode.json`; one bounded resume on delimiter leak/early stop; fallback only on `unavailable` (patch saved, tree reset, brief restored; next round retries primary); conductor covers `not_checked` before gating.
+Brief from last logged plan (or Low `brief-low.json`); logs to `EVID/impl.log`. Supports `--detach`/`--status`/`--attach`, `EVID/impl.pid` duplicate refusal, `quota-cooldowns.json` skipping and `dsclass` real error surfacing (`reference.md`). On **Exit 6**, touch nothing, run `git worktree remove --force <wt>`, never reuse path, continue in fresh worktree. After a kill, `implement.sh --discard --bootstrap <cmd|none>` (log bootstrap in `PROGRESS.md`). No OS sandbox (`variant: high`, `cost == 0`), scoped by `opencode/opencode.json`; one resume on delimiter leak/early stop; fallback only on `unavailable`; conductor covers `not_checked` before gating.
 
 ## 7. Gated review gates (MUST pass before merge)
 
@@ -120,7 +120,7 @@ SKILL=~/.agents/skills/ds-dev-protocol
 EVID=~/.local/state/dev-evidence/<task> "$SKILL/scripts/gate.sh" <plan|review|security|epoch> <low|medium|high> (--record EVID/raw-<gate>-<key>.json|--from-child) --child-thread <id> --parent-thread <id> [--high-effort <tags>] [--ui] [--diff FILE] [--base REF]
 ```
 
-`--record` verifies child thread, provenance and tree integrity and refuses a packet missing key, `Gate: <gate>` or exact diff; `--from-child` reads the completed child from T3; `--high-effort <tags>`, `--ui` and exit codes are in `reference.md`. Exit 0 pass or valid `plan`; 1 `fail`; 2 usage, precondition or provenance mismatch; 3 blocked; 4 round cap. Rounds: 3 per plan, 6 per gate/epoch.
+`--record` verifies child thread, provenance and tree integrity; `--from-child` reads the completed child from T3; `--diff` inside a git worktree refuses `review`/`security` unless `--outside-repo` is passed (`reference.md`). Exit 0 pass/`plan`; 1 `fail`; 2 usage/precondition/provenance; 3 blocked; 4 round cap. Rounds: 3 per plan, 6 per gate/epoch.
 
 **Safety refusal:** a safety-marked child logs `blocked`, reason `safety refusal`, exit 3 at every gate including non-UI `plan`; never retried, never `pass` (`reference.md`).
 
@@ -131,7 +131,7 @@ Reviewers check claimed tier against diff; under-classified is `important` and r
 **Verdict rules:**
 - A gate passes only with `verdict: "pass"`, zero `important` findings and the 40-char head SHA in filename and `head_sha` (every tier and round; never `review-r2.json`); outside-repo gates use the diff's 64-char sha256.
 - `important` findings are fixed via `implement.sh --step fix-<gate>-r<n> --notes <findings>`, re-verified, then re-reviewed by a fresh `gate.sh` child with packet plus `## Changes since the last round`: last key, delta, each finding's fix. Later rounds add `important` only for that code, unresolved fix, under-classified tier or exploitable security issue; other unchanged-code issues are `pre-existing`.
-- **Nits (strict, POL-34):** Auto-resolve every nit (minor/stylistic/optional) all tiers: bundle with fixes or `implement.sh --step polish-nits` with verified carry (else re-gate), never defer (`reference.md`). Carry needs `EVID/polish-nits-<H>.md` (`Base-Gate-Head: <G>`, `Head: <H>`, non-empty `Checks:`/`Nits-Verified:`), passing `G` gates (`G` on `H`'s first-parent spine via clean disjoint `origin/<base>` merges; review nits >= 1, High security 0), post-`G` polish rows, effective diff only in gated/nit files (never lockfile/manifest, Low agent-config, Low/Med `.github/`); `premerge` prints `CARRY <gate> <G> -> <H> (polish-nits)` and fails closed. Promote `>= 3` repeated nit classes in `~/.local/state/review-metrics/findings.jsonl` to lint/format or structural tests.
+- **Nits (strict, POL-34):** Auto-resolve every nit (minor/stylistic/optional) all tiers: bundle with fixes or `implement.sh --step polish-nits` with verified carry (else re-gate), never defer (`reference.md`). Carry needs `EVID/polish-nits-<H>.md` (`Base-Gate-Head: <G>`, `Head: <H>`, `Checks:`, `Nits-Verified:`), passing `G` gates (review nits >= 1, High security 0), effective diff in gated/nit files only (never lockfile/manifest, Low agent-config, Low/Med `.github/`); `premerge` prints `CARRY <gate> <G> -> <H> (polish-nits)` and fails closed. Promote `>= 3` repeated nit classes in `~/.local/state/review-metrics/findings.jsonl` to lint/tests.
 - Any commit after a pass invalidates it (except a valid carry); re-review it.
 - **SHA-bound proof dedup:** inspect SHA-bound `verify` proof on unchanged HEAD; rerun only if missing, stale, failed, or to reproduce a finding.
 - After round 3, rethink: new Planner plan (step 3), then build and gate it; a capped Low becomes Medium. If that fails 3 more rounds, run the epoch rule; a fail records the block in `PROGRESS.md`; finish other work.
@@ -152,9 +152,9 @@ SKILL=~/.agents/skills/ds-dev-protocol
 EVID=~/.local/state/dev-evidence/<task> "$SKILL/scripts/premerge-and-merge.sh" <PR-number> [--no-ci]
 ```
 
-Runs `reference.md` checks, writes PR body, squash-merges with `--match-head-commit` (outside-repo: `--diff FILE` on diff sha256, no `gh`). `PLAN.md` + re-check need `Tier:`. `--no-ci` only when no workflows/checks exist. Exit 1 blocks merge.
+Runs `reference.md` checks, writes PR body, squash-merges with `--match-head-commit` (read-only `--preflight [--base REF]` checks contract before PR; outside-repo `--diff FILE` on diff sha256, no `gh`). `PLAN.md` + re-check need `Tier:`. `--no-ci` only when no workflows/checks exist. Exit 1 blocks merge.
 
-**Update from main before the tier re-check and final gate.** If main moves after the final gate, a gate carries only on a byte-identical PR diff (`CARRY <gate> <old> -> <new>`, logged) or the documented Conductor-verified `polish-nits` carry; otherwise re-gate the new head. Integrate, retest, re-gate, merge combined work; check production if auto-deployed.
+**Update from main before tier re-check and final gate.** If main moves after final gate, gates carry only on a byte-identical PR diff (`CARRY <gate> <old> -> <new>`), valid `polish-nits` carry, or allowlisted `docs-only-merge` carry (`docs/updates.md`, rendering inventories; `reference.md`); otherwise re-gate new head. Integrate, retest, re-gate, merge; check production if auto-deployed.
 
 ## 9. Clean up
 

@@ -3212,3 +3212,103 @@ fn dropout_studio_admin_skill_contract() {
         "AGENTS.md Invariants must document the explicit dropout-studio-admin naming exception"
     );
 }
+
+#[test]
+fn protocol_12_sibling_skill_upgrades_contract() {
+    let orchestrator = read_skill("ds-orchestrator", "SKILL.md").to_lowercase();
+    for required in [
+        "auto-account failover",
+        "pendingbackgroundtasks",
+        "never kill `implement.sh`",
+        "t3_thread_configure",
+        "post-restart wakeup audit",
+        "notifyoncompletion",
+        "private-repo ci rerun",
+        "ci_rerun",
+        "host-resource concurrency cap",
+        "vm_stat",
+        "<= 2",
+        "16 gb",
+        "progress report",
+        "dhaka-time eta",
+        "awaiting_user_review",
+    ] {
+        assert!(
+            orchestrator.contains(required),
+            "ds-orchestrator SKILL.md must document: {required}"
+        );
+    }
+
+    let ui_overhaul = read_skill("ds-ui-overhaul", "SKILL.md").to_lowercase();
+    for required in [
+        "single-`<h1>`",
+        "desktop-first dom parity",
+        "inverted elevation",
+        "surface-2",
+        "surface-3",
+        "visual reference",
+        "svelte attribute brace trap",
+        "pattern=\"[a-z]{3}\"",
+    ] {
+        assert!(
+            ui_overhaul.contains(required),
+            "ds-ui-overhaul SKILL.md must document: {required}"
+        );
+    }
+
+    let responsive = read_skill("ds-responsive", "SKILL.md").to_lowercase();
+    for required in [
+        "sticky mobile bottom cta exclusion",
+        "inline hero ctas",
+        "`/`",
+        "`/pricing`",
+    ] {
+        assert!(
+            responsive.contains(required),
+            "ds-responsive SKILL.md must document: {required}"
+        );
+    }
+
+    let mind_palace = read_skill("ds-mind-palace", "SKILL.md").to_lowercase();
+    for required in [
+        "sharded helium backfill",
+        "single-writer neon synthesis",
+        "mind-palace-sync publish",
+        "cross-harness 1-shot checkpoint",
+        "daily drift-check",
+        "antigravity",
+        "opencode",
+    ] {
+        assert!(
+            mind_palace.contains(required),
+            "ds-mind-palace SKILL.md must document: {required}"
+        );
+    }
+
+    let settle_check = read_skill("ds-settle-check", "SKILL.md").to_lowercase();
+    for required in [
+        "recurring-schedule",
+        "quota-retry hygiene",
+        "dirty=[]",
+        "ahead=0",
+        "without touching the recurring schedule",
+        "quota-reset retries",
+    ] {
+        assert!(
+            settle_check.contains(required),
+            "ds-settle-check SKILL.md must document: {required}"
+        );
+    }
+
+    let agent_docs = read_skill("ds-agent-docs", "SKILL.md").to_lowercase();
+    for required in [
+        "inventory drift checks",
+        "rendering-route-inventory.json",
+        "data-export-inventory.ts",
+    ] {
+        assert!(
+            agent_docs.contains(required),
+            "ds-agent-docs SKILL.md must document: {required}"
+        );
+    }
+}

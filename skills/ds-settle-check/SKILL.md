@@ -35,6 +35,9 @@ Verify whether the current thread and its directly linked parent/child threads a
    - Treat anything unverified, half-wired, or broken as remaining.
 5. **Zero-Exception Settle Gate:**
    - Settleable **only** when 100% of items (required, optional, and human) across the current thread and all linked parent/child threads are complete and verified.
+6. **Recurring-Schedule & Quota-Retry Hygiene:**
+   - Cleanly settle completed one-shot scheduled-task threads (`dirty=[]`, `ahead=0`) and remove their unused worktrees without touching the recurring schedule.
+   - Detect old settled threads reopened by T3 quota-reset retries so stale completions are reconciled cleanly rather than mistaken for fresh work.
 
 ## Output Format
 

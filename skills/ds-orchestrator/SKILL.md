@@ -119,6 +119,14 @@ Return a compact report using the Telegraphic Proof-First Report template in [`r
 - **Deferrals and risks:** reason, owner, next step and evidence for anything deferred or unresolved.
 - **Dual reporting:** this proof-first report covers workstream execution reports; raw verification proof lives in the parent ledger and external evidence files, and inline proof appears in workstream execution reports. Settle-readiness and settle-check replies use the short, humanized Settle-Check Verdict in [`references/t3-primitives-and-templates.md`](references/t3-primitives-and-templates.md) §7: natural, everyday English without robotic bracket tags, caveman shorthand, technical jargon, or a recap of completed work — a short 1–2 sentence confirmation when clean, or a brief lead-in sentence plus short plain-English bullets (and an optional 1-line next-step note) when anything remains.
 
+## 10. Operational Resilience, Failover and Reporting
+
+- **Auto-account failover across active threads:** when a provider hits a quota limit across active threads, wait for running `pendingBackgroundTasks` to finish, never kill `implement.sh`, interrupt only quota-stuck turns via `t3_thread_interrupt`, switch the account with `t3_thread_configure`, and steer each affected thread with the updated failover chain.
+- **Post-restart wakeup audit:** after any harness or host restart, audit all active child threads and open PRs with `t3_thread_list`, `t3_thread_read`, and live PR state because `notifyOnCompletion` only fires on run 1 and restarts drop background runs.
+- **Private-repo CI rerun rule:** on visibility-flip repositories, never invoke `ci_rerun` on a failed job once the repository is back to `PRIVATE`; close and reopen the PR to trigger fresh public-flip CI.
+- **Host-resource concurrency cap:** check CPU, RAM, and disk headroom via `vm_stat` and `df` before fanning out heavy worktrees; cap concurrent heavy writers to `<= 2` on 16 GB machines (within the 3–5 per-project writer cap).
+- **Standardized `progress report` and Phase-1 review gate:** answer status requests with a 2-part `progress report` (Active and Queued sections with Dhaka-time ETA); hold read-only evaluation threads in `awaiting_user_review` after Phase 1 until explicitly released.
+
 ## Hard Guardrails
 
 - **No hardcoding:** never hardcode a repository, model name, provider instance or CLI flag in this skill, its references or any brief.
