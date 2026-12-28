@@ -4,9 +4,9 @@ set -euo pipefail
 usage() { cat <<'EOF'
 usage: EVID=<dir> gate.sh <plan|review|security|epoch> <low|medium|high>
          --record <json-file> --child-thread <id> --parent-thread <id>
-         [--high-effort <tags>] [--ui] [--diff FILE] [--base REF]
-       EVID=<dir> gate.sh <plan|review|security|epoch> <low|medium|high> --from-child --child-thread <id> --parent-thread <id> [--high-effort <tags>] [--ui] [--diff FILE] [--base REF]
-       EVID=<dir> gate.sh <plan|review|security|epoch> <low|medium|high> --preflight [--high-effort <tags>] [--ui] [--diff FILE] [--base REF]
+         [--high-effort <tags>] [--ui] [--diff FILE] [--outside-repo] [--base REF]
+       EVID=<dir> gate.sh <plan|review|security|epoch> <low|medium|high> --from-child --child-thread <id> --parent-thread <id> [--high-effort <tags>] [--ui] [--diff FILE] [--outside-repo] [--base REF]
+       EVID=<dir> gate.sh <plan|review|security|epoch> <low|medium|high> --preflight [--high-effort <tags>] [--ui] [--diff FILE] [--outside-repo] [--base REF]
   --preflight: local preconditions only (clean tree, base ref, merge-base, non-empty diff,
                agent-config guard, binary-as-text guard, packet binding); no --record, no T3 call, no gates.log row
   --from-child: read the verified child output from t3_thread_read, atomically write EVID/raw-<gate>-<key>.json,
@@ -30,7 +30,7 @@ SKILL=${SKILL:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
 gate=$1; tier=$2; shift 2
 key=""
 refuse() { [ "$preflight" = 0 ] || die "$*"; ( ds_skills gate --skill-dir "$SKILL" --log-invalid --evid "$EVID" --gate "$gate" --tier "$tier" --key "${key:-}" --ui "${ui:-0}" --high-effort "${high_effort:-}" --effort "${effort:-}" --child-thread "${child:-}" --parent-thread "${parent:-}" --reason "$*" ) >/dev/null 2>&1 || true; die "$*"; }
-record=""; child=""; parent=""; ui=0; diff=""; base=""; preflight=0; from_child=0; effort=""; high_effort=""
+record=""; child=""; parent=""; ui=0; diff=""; base=""; preflight=0; from_child=0; outside_repo=0; effort=""; high_effort=""
 while [ $# -gt 0 ]; do case $1 in
   --record|--child-thread|--parent-thread|--diff|--base)
     [ $# -ge 2 ] && [ -n "$2" ] || die "$1 needs a value"
@@ -43,6 +43,7 @@ while [ $# -gt 0 ]; do case $1 in
   --ui) ui=1 ;;
   --preflight) preflight=1 ;;
   --from-child) from_child=1 ;;
+  --outside-repo) outside_repo=1 ;;
   *) die "unknown argument: $1" ;;
 esac; shift; done
 case $gate in plan|review|security|epoch) ;; *) die "bad gate: $gate" ;; esac
@@ -65,6 +66,10 @@ if [ "$tier" = low ] && { [ "$gate" = security ] || [ "$gate" = epoch ]; }; then
 if [ "$gate" = security ] && [ "$tier" != high ]; then die "security gate requires tier high"; fi
 if [ "$gate" = plan ] && [ -n "$diff${base:-}" ]; then die "plan reads EVID/facts.md; no --diff or --base"; fi
 if [ "$gate" = epoch ] && [ -n "$diff${base:-}" ]; then die "epoch reads EVID/epoch.md; no --diff or --base"; fi
+if [ "$outside_repo" = 1 ]; then
+  if [ "$gate" = plan ] || [ "$gate" = epoch ]; then die "--outside-repo is valid on review and security only"; fi
+  [ -n "$diff" ] || die "--outside-repo requires --diff"
+fi
 if [ -n "$high_effort" ]; then
   if ctout=$(ds_skills routing --skill-dir "$SKILL" check-triggers "$gate" "$high_effort" 2>&1); then :; else rc=$?; if [ "$rc" = 127 ]; then die "$ctout"; fi; die "invalid --high-effort tags: $high_effort"; fi
 fi
@@ -75,6 +80,9 @@ etrig=0; [ -z "$high_effort" ] || etrig=1; cmd=effort; [ "$ui" = 0 ] || cmd=ui-e
 if effout=$(ds_skills routing --skill-dir "$SKILL" "$cmd" "$gate" "$tier" "$etrig" 2>&1); then effort=$effout; else rc=$?; if [ "$rc" = 127 ]; then die "$effout"; fi; refuse "routing $cmd gave no verified effort (exit $rc)"; fi
 case $effort in low|medium|high) ;; *) refuse "routing $cmd printed no verified tier effort: ${effort:-<empty>}" ;; esac
 repo=0; git rev-parse --git-dir >/dev/null 2>&1 && repo=1 || true
+if [ "$repo" = 1 ] && [ -n "$diff" ] && [ "$outside_repo" = 0 ] && { [ "$gate" = review ] || [ "$gate" = security ]; }; then
+  refuse "--diff inside a git worktree is disallowed for $gate; omit --diff or pass --outside-repo"
+fi
 reponame=outside; head=""; base_ref=""; mb=""; dsha=""; repocheck=0
 tmpd=$(mktemp -d "${TMPDIR:-/tmp}/gate.XXXXXX"); trap 'rm -rf "$tmpd"' EXIT; want=$tmpd/source
 if [ "$gate" = plan ]; then

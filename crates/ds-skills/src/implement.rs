@@ -135,6 +135,53 @@ fn one(value: &str) -> String {
     collapsed.chars().take(300).collect()
 }
 
+/// Sanitize an error summary for TSV output: collapse whitespace (removing tabs/newlines)
+/// and cap at 240 characters.
+fn sanitize_error(value: &str) -> String {
+    let collapsed = pytext::py_split(value).join(" ");
+    collapsed.chars().take(240).collect()
+}
+
+/// Extract `<type>: <message>` from a structured error object (and optional event message).
+fn format_error_parts(
+    err: Option<&Map<String, Value>>,
+    fallback_msg: Option<&str>,
+) -> Option<String> {
+    let kind = err
+        .and_then(|map| {
+            map.get("type")
+                .or_else(|| map.get("name"))
+                .and_then(Value::as_str)
+        })
+        .filter(|text| !pytext::py_strip(text).is_empty());
+    let msg = err
+        .and_then(|map| {
+            map.get("message").and_then(Value::as_str).or_else(|| {
+                map.get("data")
+                    .and_then(Value::as_object)
+                    .and_then(|data| data.get("message"))
+                    .and_then(Value::as_str)
+            })
+        })
+        .or(fallback_msg)
+        .filter(|text| !pytext::py_strip(text).is_empty());
+    let raw = match (kind, msg) {
+        (Some(k), Some(m)) => format!("{k}: {m}"),
+        (Some(k), None) => k.to_string(),
+        (None, Some(m)) => m.to_string(),
+        (None, None) => return None,
+    };
+    let clean = sanitize_error(&raw);
+    (!clean.is_empty()).then_some(clean)
+}
+
+/// Extract a sanitized error string from an OpenCode `type == "error"` event.
+fn extract_event_error(event: &Value) -> Option<String> {
+    let err = event.get("error").and_then(Value::as_object);
+    let fallback_msg = event.get("message").and_then(Value::as_str);
+    format_error_parts(err, fallback_msg)
+}
+
 /// `[json.loads(line) for line in ...]`, blank lines skipped, `None` per bad
 /// line.
 ///
@@ -994,7 +1041,22 @@ fn dsclass_result(setup: &Setup, argv: &[String]) -> Result<String, (u8, String)
     let mut errors: Vec<String> = Vec::new();
     for message in &messages {
         if let Some(Value::Object(error)) = message.get("error") {
-            errors.push(pytext::py_str(error.get("type").unwrap_or(&Value::Null)));
+            let kind = pytext::py_str(error.get("type").unwrap_or(&Value::Null));
+            let detail = error
+                .get("message")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    error
+                        .get("data")
+                        .and_then(Value::as_object)
+                        .and_then(|data| data.get("message"))
+                        .and_then(Value::as_str)
+                })
+                .filter(|text| !pytext::py_strip(text).is_empty());
+            match detail {
+                Some(msg) => errors.push(sanitize_error(&format!("{kind}: {msg}"))),
+                None => errors.push(kind),
+            }
         }
     }
     let events = match pytext::read_existing(Path::new(events_path)) {
@@ -1007,6 +1069,7 @@ fn dsclass_result(setup: &Setup, argv: &[String]) -> Result<String, (u8, String)
         }
     };
     let mut steps: Vec<f64> = Vec::new();
+    let mut event_errors: Vec<String> = Vec::new();
     for line in pytext::universal_lines(&events) {
         let event = match parsed_event(line, "dsclass") {
             Ok(Some(event)) => event,
@@ -1019,6 +1082,11 @@ fn dsclass_result(setup: &Setup, argv: &[String]) -> Result<String, (u8, String)
             && let Some(Value::Object(part)) = event.get("part")
         {
             steps.push(num_value(part.get("cost")));
+        } else if event.get("type").and_then(Value::as_str) == Some("error")
+            && let Some(err_text) = extract_event_error(&event)
+            && !event_errors.contains(&err_text)
+        {
+            event_errors.push(err_text);
         }
     }
     let tokens = info
@@ -1041,14 +1109,27 @@ fn dsclass_result(setup: &Setup, argv: &[String]) -> Result<String, (u8, String)
         .iter()
         .filter(|error| error.starts_with("provider."))
         .collect();
+    let event_err_summary = sanitize_error(&event_errors.join("; "));
     let why: String = if !cost.is_finite() || cost > maximum || cost < 0.0 {
         format!("cost: {}", pytext::py_float(cost))
     } else if session == "-" {
-        "no session".to_string()
+        if !event_err_summary.is_empty() {
+            event_err_summary
+        } else {
+            "no session".to_string()
+        }
     } else if info.get("id").and_then(Value::as_str) != Some(session.as_str()) {
-        "export is not this session".to_string()
+        if !event_err_summary.is_empty() {
+            event_err_summary
+        } else {
+            "export is not this session".to_string()
+        }
     } else if messages.is_empty() {
-        "no assistant message".to_string()
+        if !event_err_summary.is_empty() {
+            event_err_summary
+        } else {
+            "no assistant message".to_string()
+        }
     } else if observed_list.len() != 1 || observed_list[0] != expected {
         format!("model {}", observed_list.join(","))
     } else if !provider_errors.is_empty() {
@@ -1060,6 +1141,8 @@ fn dsclass_result(setup: &Setup, argv: &[String]) -> Result<String, (u8, String)
                 .collect::<Vec<_>>()
                 .join(",")
         )
+    } else if !event_err_summary.is_empty() {
+        event_err_summary
     } else {
         String::new()
     };
@@ -3329,8 +3412,10 @@ fn active_plan_criteria(evid: &Path) -> Option<String> {
     None
 }
 
-fn atomic_write_no_symlink(out: &Path, bytes: &[u8]) -> Result<(), String> {
+fn atomic_write_no_symlink_mode(out: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), String> {
     use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let parent = match out.parent() {
@@ -3365,11 +3450,13 @@ fn atomic_write_no_symlink(out: &Path, bytes: &[u8]) -> Result<(), String> {
             SEQ.fetch_add(1, Ordering::Relaxed)
         );
         let temp = parent.join(name);
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-        {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(bits) = mode {
+            opts.mode(bits);
+        }
+        match opts.open(&temp) {
             Ok(file) => break (temp, file),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(format!("cannot create {}: {error}", temp.display())),
@@ -3391,6 +3478,10 @@ fn atomic_write_no_symlink(out: &Path, bytes: &[u8]) -> Result<(), String> {
             out.display()
         )
     })
+}
+
+fn atomic_write_no_symlink(out: &Path, bytes: &[u8]) -> Result<(), String> {
+    atomic_write_no_symlink_mode(out, bytes, None)
 }
 
 fn audit_notes_command(argv: &[String]) -> u8 {
@@ -3638,6 +3729,338 @@ fn audit_notes_command(argv: &[String]) -> u8 {
 }
 
 // ---------------------------------------------------------------------------
+// Cooldown & PID file helpers
+// ---------------------------------------------------------------------------
+
+fn cooldown_command(argv: &[String]) -> u8 {
+    let sub = argv.first().map(String::as_str).unwrap_or("");
+    let rest = argv.get(1..).unwrap_or_default();
+    match sub {
+        "check" => {
+            let Some(key) = rest.first() else {
+                eprintln!("implement cooldown check: KEY [--ignore-cooldowns]");
+                return 2;
+            };
+            let mut ignore = false;
+            for flag in &rest[1..] {
+                if flag == "--ignore-cooldowns" {
+                    ignore = true;
+                } else {
+                    eprintln!("implement cooldown check: unknown argument {flag}");
+                    return 2;
+                }
+            }
+            match crate::cooldown::check(key, ignore) {
+                Ok(None) => 0,
+                Ok(Some(entry)) => {
+                    println!("{}\t{}", entry.reset_at, entry.reason);
+                    1
+                }
+                Err(problem) => {
+                    eprintln!("implement cooldown check: {problem}");
+                    2
+                }
+            }
+        }
+        "set" => {
+            let Some([key, reason]) = rest.get(..2) else {
+                eprintln!(
+                    "implement cooldown set: KEY REASON [--hint TEXT] [--seconds N] [--if-quota]"
+                );
+                return 2;
+            };
+            let mut hint: Option<String> = None;
+            let mut seconds: Option<i64> = None;
+            let mut if_quota = false;
+            let mut i = 2usize;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--if-quota" => {
+                        if_quota = true;
+                        i += 1;
+                    }
+                    "--hint" => {
+                        let Some(val) = rest.get(i + 1) else {
+                            eprintln!("implement cooldown set: --hint needs a value");
+                            return 2;
+                        };
+                        hint = Some(val.clone());
+                        i += 2;
+                    }
+                    "--seconds" => {
+                        let Some(val) = rest.get(i + 1) else {
+                            eprintln!("implement cooldown set: --seconds needs a value");
+                            return 2;
+                        };
+                        let Ok(parsed) = val.parse::<i64>() else {
+                            eprintln!("implement cooldown set: bad --seconds {val}");
+                            return 2;
+                        };
+                        seconds = Some(parsed);
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("implement cooldown set: unknown argument {other}");
+                        return 2;
+                    }
+                }
+            }
+            if if_quota && !crate::cooldown::is_quota_reason(reason) {
+                return 0;
+            }
+            match crate::cooldown::set(key, reason, hint.as_deref(), seconds) {
+                Ok(entry) => {
+                    println!("{}", entry.reset_at);
+                    0
+                }
+                Err(problem) => {
+                    eprintln!("implement cooldown set: {problem}");
+                    2
+                }
+            }
+        }
+        "clear" => match rest {
+            [] => match crate::cooldown::clear(None) {
+                Ok(()) => 0,
+                Err(problem) => {
+                    eprintln!("implement cooldown clear: {problem}");
+                    2
+                }
+            },
+            [flag] if flag == "--all" => match crate::cooldown::clear(None) {
+                Ok(()) => 0,
+                Err(problem) => {
+                    eprintln!("implement cooldown clear: {problem}");
+                    2
+                }
+            },
+            [key] => match crate::cooldown::clear(Some(key)) {
+                Ok(()) => 0,
+                Err(problem) => {
+                    eprintln!("implement cooldown clear: {problem}");
+                    2
+                }
+            },
+            _ => {
+                eprintln!("implement cooldown clear: [KEY|--all]");
+                2
+            }
+        },
+        _ => {
+            eprintln!("implement cooldown: expected check|set|clear");
+            2
+        }
+    }
+}
+
+fn check_pid_running_implement(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let output = Command::new("ps")
+        .args(["-o", "pid=,command=", "-p", &pid.to_string()])
+        .output();
+    let Ok(output) = output else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let line = String::from_utf8_lossy(&output.stdout);
+    let trimmed = line.trim();
+    !trimmed.is_empty() && trimmed.contains("implement.sh")
+}
+
+fn pidfile_command(argv: &[String]) -> u8 {
+    let sub = argv.first().map(String::as_str).unwrap_or("");
+    let rest = argv.get(1..).unwrap_or_default();
+    match sub {
+        "write" => {
+            let [evid, pid_s, pgid_s, step, round_s, worktree, log] = rest else {
+                eprintln!("implement pidfile write: EVID PID PGID STEP ROUND WORKTREE LOG");
+                return 2;
+            };
+            let evid_path = Path::new(evid);
+            if !evid_path.is_dir() {
+                eprintln!("implement pidfile write: EVID is not a directory");
+                return 2;
+            }
+            let Ok(pid) = pid_s.parse::<u32>() else {
+                eprintln!("implement pidfile write: invalid PID");
+                return 2;
+            };
+            let Ok(pgid) = pgid_s.parse::<u32>() else {
+                eprintln!("implement pidfile write: invalid PGID");
+                return 2;
+            };
+            let Ok(round) = round_s.parse::<i64>() else {
+                eprintln!("implement pidfile write: invalid ROUND");
+                return 2;
+            };
+            if pid == 0 || pgid == 0 {
+                eprintln!("implement pidfile write: PID and PGID must be positive");
+                return 2;
+            }
+            let mut obj = Map::new();
+            obj.insert("pid".into(), Value::from(pid));
+            obj.insert("pgid".into(), Value::from(pgid));
+            obj.insert("step".into(), Value::String(step.clone()));
+            obj.insert("round".into(), Value::from(round));
+            obj.insert("worktree".into(), Value::String(worktree.clone()));
+            obj.insert("log".into(), Value::String(log.clone()));
+            obj.insert("started_at".into(), Value::String(pytext::now()));
+            let rendered = format!(
+                "{}\n",
+                pyjson::dumps(
+                    &Value::Object(obj),
+                    &DumpOpts {
+                        indent: Some(2),
+                        sort_keys: true,
+                        ..DumpOpts::default()
+                    }
+                )
+            );
+            let target = evid_path.join("impl.pid");
+            if let Err(problem) =
+                atomic_write_no_symlink_mode(&target, rendered.as_bytes(), Some(0o600))
+            {
+                eprintln!("implement pidfile write: {problem}");
+                return 2;
+            }
+            0
+        }
+        "status" => {
+            let [evid] = rest else {
+                eprintln!("implement pidfile status: EVID");
+                return 2;
+            };
+            let target = Path::new(evid).join("impl.pid");
+            let meta = match fs::symlink_metadata(&target) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    println!("idle");
+                    return 3;
+                }
+                Err(error) => {
+                    eprintln!("implement pidfile status: {error}");
+                    return 2;
+                }
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > 65536 {
+                eprintln!("implement pidfile status: impl.pid is not a valid regular file");
+                return 2;
+            }
+            let Ok(text) = fs::read_to_string(&target) else {
+                println!("stale\t-\t-");
+                return 1;
+            };
+            let Some(Value::Object(obj)) = pytext::loads(&text) else {
+                println!("stale\t-\t-");
+                return 1;
+            };
+            let pid = obj.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let pgid = obj.get("pgid").and_then(Value::as_u64).unwrap_or(0);
+            let step = obj.get("step").and_then(Value::as_str).unwrap_or("-");
+            let round = obj.get("round").and_then(Value::as_i64).unwrap_or(0);
+            let log = obj.get("log").and_then(Value::as_str).unwrap_or("-");
+            let started = obj.get("started_at").and_then(Value::as_str).unwrap_or("-");
+            if pid > 0 && check_pid_running_implement(pid) {
+                println!("running\t{pid}\t{pgid}\t{step}\t{round}\t{log}\t{started}");
+                0
+            } else {
+                println!("stale\t{pid}\t{log}");
+                1
+            }
+        }
+        "clear" => {
+            let Some(evid) = rest.first() else {
+                eprintln!("implement pidfile clear: EVID [--if-pid PID]");
+                return 2;
+            };
+            let mut if_pid: Option<u32> = None;
+            if rest.len() == 3 && rest[1] == "--if-pid" {
+                match rest[2].parse::<u32>() {
+                    Ok(value) => if_pid = Some(value),
+                    Err(_) => {
+                        eprintln!("implement pidfile clear: invalid --if-pid");
+                        return 2;
+                    }
+                }
+            } else if rest.len() != 1 {
+                eprintln!("implement pidfile clear: EVID [--if-pid PID]");
+                return 2;
+            }
+            let target = Path::new(evid).join("impl.pid");
+            let meta = match fs::symlink_metadata(&target) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return 0,
+                Err(error) => {
+                    eprintln!("implement pidfile clear: {error}");
+                    return 2;
+                }
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                eprintln!("implement pidfile clear: impl.pid is not a regular file");
+                return 2;
+            }
+            if let Some(expected) = if_pid
+                && let Ok(text) = fs::read_to_string(&target)
+                && let Some(Value::Object(obj)) = pytext::loads(&text)
+                && obj.get("pid").and_then(Value::as_u64) != Some(u64::from(expected))
+            {
+                return 0;
+            }
+            match fs::remove_file(&target) {
+                Ok(()) => 0,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(error) => {
+                    eprintln!("implement pidfile clear: {error}");
+                    2
+                }
+            }
+        }
+        "outcome" => {
+            let [evid] = rest else {
+                eprintln!("implement pidfile outcome: EVID");
+                return 2;
+            };
+            let rows = match dict_rows(&Path::new(evid).join("impl.log")) {
+                Ok(rows) => rows,
+                Err(problem) => {
+                    eprintln!("implement pidfile outcome: {problem}");
+                    return 1;
+                }
+            };
+            let last = rows
+                .iter()
+                .rev()
+                .find(|row| row.get("status").and_then(Value::as_str) != Some("start"));
+            let Some(row) = last else {
+                println!("status=none");
+                return 1;
+            };
+            let st = row
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("failed");
+            let rt = row.get("route").and_then(Value::as_str).unwrap_or("");
+            let why = one(row.get("reason").and_then(Value::as_str).unwrap_or(""));
+            println!("status={st} route={rt} reason={why}");
+            match st {
+                "done" | "discarded" => 0,
+                "escalate" => 5,
+                "unavailable" => 3,
+                _ => 1,
+            }
+        }
+        _ => {
+            eprintln!("implement pidfile: expected write|status|clear|outcome");
+            2
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
 
@@ -3740,6 +4163,8 @@ pub fn cli(skill_dir: &Path, args: &[String]) -> u8 {
         "final" => final_command(&setup, rest),
         "sanity" => sanity_command(rest),
         "audit-notes" => audit_notes_command(rest),
+        "cooldown" => cooldown_command(rest),
+        "pidfile" => pidfile_command(rest),
         other => {
             eprintln!("implement_lib.py: unknown command {other}");
             1
@@ -5415,6 +5840,34 @@ mod tests {
         let line = dsclass_result(&setup, &args).unwrap();
         assert_eq!(line, "unavailable\tcost: 0.05\t10\t5\t0.05");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dsclass_event_error_extraction_and_sanitization() {
+        let ev1: Value = serde_json::from_str(
+            r#"{"type":"error","error":{"type":"provider.auth","message":"bad\tkey\nnow"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            extract_event_error(&ev1).as_deref(),
+            Some("provider.auth: bad key now")
+        );
+        let ev2: Value = serde_json::from_str(
+            r#"{"type":"error","error":{"name":"provider.go-limit","data":{"message":"rate limited"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            extract_event_error(&ev2).as_deref(),
+            Some("provider.go-limit: rate limited")
+        );
+        let long = format!(
+            "{{\"type\":\"error\",\"error\":{{\"type\":\"provider.go-limit\",\"message\":\"{}\"}}}}",
+            "z".repeat(400)
+        );
+        let ev3: Value = serde_json::from_str(&long).unwrap();
+        let got = extract_event_error(&ev3).unwrap();
+        assert!(got.starts_with("provider.go-limit: "));
+        assert!(got.chars().count() <= 240);
     }
 
     #[test]

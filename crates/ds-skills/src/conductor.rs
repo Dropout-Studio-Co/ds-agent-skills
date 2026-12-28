@@ -266,7 +266,7 @@ fn verify_run(argv: &[String]) -> Result<u8, Fail> {
 
 fn gate_prep_usage() {
     println!(
-        "usage: ds-skills gate-prep --skill-dir <SKILL> --evid <EVID> <gate> <tier> [--high-effort <tags>] [--ui] [--base <ref>] [--diff <file>] [--delta|--delta-from <sha>] [--parent-instance <id>] [--slot N] [--caps-file <json>]"
+        "usage: ds-skills gate-prep --skill-dir <SKILL> --evid <EVID> <gate> <tier> [--high-effort <tags>] [--ui] [--base <ref>] [--diff <file>] [--outside-repo] [--ignore-cooldowns] [--delta|--delta-from <sha>] [--parent-instance <id>] [--slot N] [--caps-file <json>]"
     );
 }
 
@@ -289,7 +289,7 @@ fn gate_prep_run(argv: &[String]) -> Result<u8, Fail> {
         Option<String>,
     ) = (None, None, None, None);
     let (mut parent, mut slot, mut caps) = (None, None, None);
-    let (mut ui, mut delta) = (false, false);
+    let (mut ui, mut delta, mut outside_repo, mut ignore_cooldowns) = (false, false, false, false);
     let mut i = 0usize;
     while i < argv.len() {
         let arg = argv[i].clone();
@@ -310,9 +310,14 @@ fn gate_prep_run(argv: &[String]) -> Result<u8, Fail> {
         }
         let (name, inline) = split_flag(&arg);
         match name.as_str() {
-            "--ui" | "--delta" => {
+            "--ui" | "--delta" | "--outside-repo" | "--ignore-cooldowns" => {
                 guard!(inline.is_none(), 2, format!("value {name}"));
-                let slot = if name == "--ui" { &mut ui } else { &mut delta };
+                let slot = match name.as_str() {
+                    "--ui" => &mut ui,
+                    "--delta" => &mut delta,
+                    "--outside-repo" => &mut outside_repo,
+                    _ => &mut ignore_cooldowns,
+                };
                 guard!(!*slot, 2, format!("dup {name}"));
                 *slot = true;
             }
@@ -371,6 +376,11 @@ fn gate_prep_run(argv: &[String]) -> Result<u8, Fail> {
     let pe = matches!(gate_raw.as_str(), "plan" | "epoch");
     let pe_ok = !pe || (diff.is_none() && base.is_none());
     guard!(pe_ok, 2, "bad plan/epoch flag");
+    guard!(
+        !outside_repo || (!pe && diff.is_some()),
+        2,
+        "--outside-repo requires --diff on review/security"
+    );
     let slot_number = match &slot {
         Some(raw) => match raw.parse::<usize>() {
             Ok(value) => Some(value),
@@ -379,6 +389,14 @@ fn gate_prep_run(argv: &[String]) -> Result<u8, Fail> {
         None => None,
     };
     let in_git = git_ok(Path::new("."), &["rev-parse", "--git-dir"]);
+    guard!(
+        !in_git
+            || !matches!(gate_raw.as_str(), "review" | "security")
+            || diff.is_none()
+            || outside_repo,
+        2,
+        "--diff inside a git worktree is disallowed for review/security; omit --diff or pass --outside-repo"
+    );
     if in_git && (matches!(gate_raw.as_str(), "plan" | "epoch") || diff.is_none()) {
         let Some(output) = git_out(
             Path::new("."),
@@ -421,6 +439,9 @@ fn gate_prep_run(argv: &[String]) -> Result<u8, Fail> {
     if let Some(value) = &diff {
         build_args.extend(["--diff".into(), value.clone()]);
         preflight.arg("--diff").arg(value);
+    }
+    if outside_repo {
+        preflight.arg("--outside-repo");
     }
     if delta {
         build_args.push("--delta".into());
@@ -472,6 +493,9 @@ fn gate_prep_run(argv: &[String]) -> Result<u8, Fail> {
     }
     if ui {
         dispatch_args.push("--ui".into());
+    }
+    if ignore_cooldowns {
+        dispatch_args.push("--ignore-cooldowns".into());
     }
     if let Some(value) = &parent {
         dispatch_args.extend(["--parent-instance".into(), value.clone()]);

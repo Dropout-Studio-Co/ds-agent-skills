@@ -692,7 +692,9 @@ fn dispatch_args_position_caps_live_parent_and_slots() {
     let d = |ex: &str| disp(&t, &t.p, es, cs, ex);
     let o = d("");
     ck(&o, 0);
-    let mut exp = json!({"target":{"providerInstanceId":"p-a","model":model,"options":{}},"route":route,"driver_kind":dk,"effort":effort,"effort_triggers":[],"fallback":false});
+    let schema_text = fs::read_to_string(skill().join("plan-schema.json")).unwrap();
+    let schema: Value = serde_json::from_str(&schema_text).unwrap();
+    let mut exp = json!({"target":{"providerInstanceId":"p-a","model":model,"options":{}},"route":route,"driver_kind":dk,"effort":effort,"effort_triggers":[],"fallback":false,"outputSchema":schema});
     exp["target"]["options"][&opt] = json!(effort);
     assert_eq!(jout(&o), exp);
     let calls = t.j("calls");

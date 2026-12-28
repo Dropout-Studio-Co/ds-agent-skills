@@ -584,6 +584,144 @@ fn parse_polish_nits(path: &Path, key: &str) -> Result<String, String> {
     Ok(base)
 }
 
+const DOCS_ONLY_ALLOWLIST: [&str; 3] = [
+    "docs/updates.md",
+    "docs/architecture/rendering-route-inventory.json",
+    "docs/architecture/rendering-strategy.md",
+];
+
+fn is_docs_only_mode(mode: &str) -> bool {
+    matches!(mode, "100644" | "000000")
+}
+
+fn is_docs_only_path(path: &str) -> bool {
+    DOCS_ONLY_ALLOWLIST.contains(&path)
+        && !implement::is_lockfile(path)
+        && !implement::is_package_manifest(path)
+        && !implement::is_agent_config(path)
+        && !path.to_ascii_lowercase().starts_with(".github/")
+}
+
+fn entry_modes_regular(entry: Option<&TreeDiffEntry>) -> bool {
+    entry.is_none_or(|item| is_docs_only_mode(&item.old_mode) && is_docs_only_mode(&item.new_mode))
+}
+
+/// Verify the post-`G` first-parent spine ending at `key` consists strictly of
+/// 2-parent merges of `origin/<base>`, with every merge-resolution delta staying
+/// inside [`DOCS_ONLY_ALLOWLIST`] and regular file modes.
+fn verify_docs_only_merge_history(
+    g: &str,
+    key: &str,
+    base_tip: &str,
+    base_name: &str,
+) -> Result<(), String> {
+    let output = Command::new("git")
+        .args(["rev-list", "--parents", key, "--not", g, base_tip])
+        .output()
+        .map_err(|error| format!("cannot run git rev-list: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git rev-list {key} --not {g} {base_tip} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|_| "git rev-list returned non-UTF-8 output".to_string())?;
+    let mut commits: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for line in stdout.lines() {
+        let mut tokens = line.split_whitespace();
+        let Some(commit) = tokens.next() else {
+            return Err("git rev-list returned an empty line".to_string());
+        };
+        if !is_hex_commit(commit) {
+            return Err(format!(
+                "git rev-list returned an invalid commit {commit:?}"
+            ));
+        }
+        let mut parents = Vec::new();
+        for parent in tokens {
+            if !is_hex_commit(parent) {
+                return Err(format!(
+                    "git rev-list returned an invalid parent {parent:?}"
+                ));
+            }
+            parents.push(parent.to_string());
+        }
+        if commits.insert(commit.to_string(), parents).is_some() {
+            return Err(format!("git rev-list returned duplicate commit {commit}"));
+        }
+    }
+    if commits.is_empty() {
+        return Err(format!("no commits between {g} and {key}"));
+    }
+    if !commits.contains_key(key) {
+        return Err(format!("git rev-list did not include {key}"));
+    }
+    let mut cur = key.to_string();
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    while cur != g {
+        if !visited.insert(cur.clone()) {
+            return Err(format!("docs-only-merge history has a cycle at {cur}"));
+        }
+        let Some(parents) = commits.get(&cur) else {
+            return Err(format!(
+                "commit {cur} is not on the docs-only-merge spine from {g} to {key}"
+            ));
+        };
+        match parents.as_slice() {
+            [p1, p2] => {
+                if p1 != g && !commits.contains_key(p1) {
+                    return Err(format!(
+                        "merge {cur} first parent {p1} is not on the spine from {g} to {key}"
+                    ));
+                }
+                if !git_is_ancestor(p2, base_tip)? {
+                    return Err(format!(
+                        "merge {cur} second parent {p2} is not an ancestor of origin/{base_name}"
+                    ));
+                }
+                let merge_base = git_unique_merge_base(p1, p2)?;
+                let merge_diff = git_diff_tree_raw(p1, &cur)?;
+                let incoming_diff = git_diff_tree_raw(&merge_base, p2)?;
+                for path in merge_diff.keys().chain(incoming_diff.keys()) {
+                    let left = merge_diff.get(path);
+                    let right = incoming_diff.get(path);
+                    if left != right {
+                        if !is_docs_only_path(path) {
+                            return Err(format!(
+                                "merge {cur} delta touches non-allowlisted path {path}"
+                            ));
+                        }
+                        if !entry_modes_regular(left) || !entry_modes_regular(right) {
+                            return Err(format!(
+                                "merge {cur} delta has non-regular file mode on {path}"
+                            ));
+                        }
+                    }
+                }
+                cur = p1.clone();
+            }
+            other => {
+                return Err(format!(
+                    "commit {cur} is not a 2-parent merge (has {} parents)",
+                    other.len()
+                ));
+            }
+        }
+    }
+    if visited.len() != commits.len() {
+        return Err(format!(
+            "docs-only-merge history from {g} to {key} contains side-branch commits"
+        ));
+    }
+    Ok(())
+}
+
+struct DocsOnlyCarry {
+    base_head: String,
+    gates: BTreeMap<String, (i64, Value)>,
+}
+
 struct PolishCarry {
     base_head: String,
     gates: BTreeMap<String, (i64, Value)>,
@@ -717,10 +855,20 @@ struct Evidence {
     /// A routing lookup that CPython would have raised on: the audit cannot be
     /// trusted, so nothing is printed and the command exits 1.
     fatal: std::cell::RefCell<Option<String>>,
+    /// When true (preflight), emit `CARRY` lines without mutating `gates.log`.
+    no_log_carry: bool,
 }
 
 impl Evidence {
-    fn new(setup: &Setup, evid: &str, key: &str, tier: &str, base: &str, mode: &str) -> Self {
+    fn new(
+        setup: &Setup,
+        evid: &str,
+        key: &str,
+        tier: &str,
+        base: &str,
+        mode: &str,
+        no_log_carry: bool,
+    ) -> Self {
         let cfg = setup.cfg.clone().unwrap_or(Value::Object(Map::new()));
         Self {
             cfg,
@@ -737,6 +885,7 @@ impl Evidence {
             plan_row: None,
             task_rank: rank(tier).map(i64::from).unwrap_or(-1),
             fatal: std::cell::RefCell::new(None),
+            no_log_carry,
         }
     }
 
@@ -1219,6 +1368,152 @@ impl Evidence {
         })
     }
 
+    /// Validate a `docs-only-merge` carry from the newest passing ancestor `G` to `key`.
+    fn docs_only_merge_carry(
+        &self,
+        key: &str,
+        gates: &[&str],
+        implementation: &[Value],
+    ) -> Result<Option<DocsOnlyCarry>, String> {
+        if !is_hex_commit(key) || !is_valid_base_name(&self.base) {
+            return Ok(None);
+        }
+        let base_tip =
+            git_resolve_commit(&format!("refs/remotes/origin/{}^{{commit}}", self.base))?;
+        if git_is_ancestor(key, &base_tip)? {
+            return Ok(None);
+        }
+        let done_rows: Vec<&Value> = implementation
+            .iter()
+            .filter(|row| row.get("status").and_then(Value::as_str) == Some("done"))
+            .collect();
+        if done_rows.iter().any(|row| self.ep(row).is_none()) {
+            return Ok(None);
+        }
+        // Collect unique candidate commit keys in newest-first order.
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut candidates: Vec<String> = Vec::new();
+        for (index, row) in self.rows.iter().rev() {
+            if !self.live(*index)
+                || row.get("status").and_then(Value::as_str) != Some("ok")
+                || row.get("verdict").and_then(Value::as_str) != Some("pass")
+            {
+                continue;
+            }
+            let Some(gate) = row.get("gate").and_then(Value::as_str) else {
+                continue;
+            };
+            if !gates.contains(&gate) {
+                continue;
+            }
+            let Some(other) = row.get("key").and_then(Value::as_str) else {
+                continue;
+            };
+            if other == key || !is_hex_commit(other) || !seen.insert(other.to_string()) {
+                continue;
+            }
+            candidates.push(other.to_string());
+        }
+        for g in candidates {
+            if !git_is_ancestor(&g, key)? {
+                continue;
+            }
+            let mut passing: BTreeMap<String, (i64, Value)> = BTreeMap::new();
+            let mut gate_ts_min = i64::MAX;
+            let mut all_ok = true;
+            for &gate in gates {
+                let mut found: Option<(usize, Value)> = None;
+                for (index, row) in &self.rows {
+                    if row.get("gate").and_then(Value::as_str) == Some(gate)
+                        && row.get("key").and_then(Value::as_str) == Some(g.as_str())
+                        && matches!(
+                            row.get("status").and_then(Value::as_str),
+                            Some("ok" | "fail")
+                        )
+                        && self.live(*index)
+                    {
+                        found = Some((*index, row.clone()));
+                    }
+                }
+                let Some((idx, row)) = found else {
+                    all_ok = false;
+                    break;
+                };
+                if self.rows.iter().any(|(index, other)| {
+                    *index > idx
+                        && self.live(*index)
+                        && other.get("gate").and_then(Value::as_str) == Some(gate)
+                        && matches!(
+                            other.get("status").and_then(Value::as_str),
+                            Some("ok" | "fail")
+                        )
+                }) {
+                    all_ok = false;
+                    break;
+                }
+                if row.get("status").and_then(Value::as_str) != Some("ok")
+                    || row.get("verdict").and_then(Value::as_str) != Some("pass")
+                    || self.jsonok(&row, gate, &g).is_none()
+                    || self
+                        .prov(&row, gate, None, self.is_reactive(idx, gate))
+                        .is_some()
+                    || rank_or(row.get("tier")) < self.task_rank
+                    || !self.bound(&row, &g)
+                {
+                    all_ok = false;
+                    break;
+                }
+                let Some(ts) = self.ep(&row) else {
+                    all_ok = false;
+                    break;
+                };
+                gate_ts_min = gate_ts_min.min(ts);
+                passing.insert(gate.to_string(), (ts, row));
+            }
+            if !all_ok {
+                continue;
+            }
+            if done_rows
+                .iter()
+                .any(|row| self.ep(row).is_none_or(|ts| ts > gate_ts_min))
+            {
+                continue;
+            }
+            let g_merge = git_unique_merge_base(&base_tip, &g)?;
+            let h_merge = git_unique_merge_base(&base_tip, key)?;
+            if !git_is_ancestor(&g_merge, &h_merge)? {
+                continue;
+            }
+            if verify_docs_only_merge_history(&g, key, &base_tip, &self.base).is_err() {
+                continue;
+            }
+            let gated_entries = git_diff_tree_raw(&g_merge, &g)?;
+            let head_entries = git_diff_tree_raw(&h_merge, key)?;
+            let mut effective_delta: BTreeSet<String> = BTreeSet::new();
+            for path in gated_entries.keys().chain(head_entries.keys()) {
+                if gated_entries.get(path) != head_entries.get(path) {
+                    effective_delta.insert(path.clone());
+                }
+            }
+            if effective_delta.is_empty() {
+                continue;
+            }
+            let delta_ok = effective_delta.iter().all(|path| {
+                is_docs_only_path(path)
+                    && entry_modes_regular(gated_entries.get(path))
+                    && entry_modes_regular(head_entries.get(path))
+            });
+            if !delta_ok {
+                continue;
+            }
+            return Ok(Some(DocsOnlyCarry {
+                base_head: g,
+                gates: passing,
+            }));
+        }
+        Ok(None)
+    }
+
     /// `prov(d, g, tr, reactive)`: `Some(reason)` when the row's provenance does
     /// not satisfy the gate contract.
     ///
@@ -1631,6 +1926,14 @@ impl Evidence {
         } else {
             (None, None)
         };
+        let docs_only =
+            if !polish_exists && !prior_gdiff_fail && self.mode == "repo" && !base.is_empty() {
+                self.docs_only_merge_carry(&key, gates, &implementation)
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
         for gate in gates {
             let matching: Vec<(usize, Value)> = self
                 .rows
@@ -1752,15 +2055,17 @@ impl Evidence {
                         "CARRY {gate} {} -> {key}",
                         field_text(source.get("key"))
                     ));
-                    if let Err(problem) = log_carry(
-                        &self.evid,
-                        gate,
-                        &tier,
-                        &key,
-                        &tid,
-                        &field_text(source.get("key")),
-                        "",
-                    ) {
+                    if !self.no_log_carry
+                        && let Err(problem) = log_carry(
+                            &self.evid,
+                            gate,
+                            &tier,
+                            &key,
+                            &tid,
+                            &field_text(source.get("key")),
+                            "",
+                        )
+                    {
                         // CPython raises out of the audit here, so nothing is
                         // printed and the command exits 1.
                         self.record_fatal(problem);
@@ -1784,7 +2089,8 @@ impl Evidence {
                                 && existing.get("reason").and_then(Value::as_str)
                                     == Some(reason_text.as_str())
                         });
-                        if !already
+                        if !self.no_log_carry
+                            && !already
                             && let Err(problem) = log_carry(
                                 &self.evid,
                                 gate,
@@ -1799,6 +2105,39 @@ impl Evidence {
                         }
                         res.insert(gate.to_string(), (Some(stamp), row));
                         polish_carried.insert(gate.to_string());
+                    } else if no_candidates
+                        && !prior_gdiff_fail
+                        && let Some(carry) = &docs_only
+                        && let Some((stamp, row)) = carry.gates.get(*gate).cloned()
+                    {
+                        out.push(format!(
+                            "CARRY {gate} {} -> {key} (docs-only-merge)",
+                            carry.base_head
+                        ));
+                        let reason_text =
+                            format!("carried from {} (docs-only-merge)", carry.base_head);
+                        let already = self.rows.iter().any(|(_, existing)| {
+                            existing.get("gate").and_then(Value::as_str) == Some(*gate)
+                                && existing.get("key").and_then(Value::as_str) == Some(key.as_str())
+                                && existing.get("status").and_then(Value::as_str) == Some("carry")
+                                && existing.get("reason").and_then(Value::as_str)
+                                    == Some(reason_text.as_str())
+                        });
+                        if !self.no_log_carry
+                            && !already
+                            && let Err(problem) = log_carry(
+                                &self.evid,
+                                gate,
+                                &tier,
+                                &key,
+                                &tid,
+                                &carry.base_head,
+                                " (docs-only-merge)",
+                            )
+                        {
+                            self.record_fatal(problem);
+                        }
+                        res.insert(gate.to_string(), (Some(stamp), row));
                     } else {
                         let text = if no_candidates && let Some(problem) = &polish_problem {
                             problem.clone()
@@ -2187,14 +2526,23 @@ fn log_carry(
 
 fn evidence_command(setup: &Setup, argv: &[String]) -> u8 {
     let Some([evid, key, tier, base, mode]) = argv.get(..5) else {
-        eprintln!("premerge_lib.py: evidence needs EVID KEY TIER BASE MODE");
+        eprintln!("premerge_lib.py: evidence needs EVID KEY TIER BASE MODE [--no-log-carry]");
         return 2;
     };
+    let mut no_log_carry = false;
+    for flag in &argv[5..] {
+        if flag == "--no-log-carry" {
+            no_log_carry = true;
+        } else {
+            eprintln!("premerge_lib.py: unknown flag {flag}");
+            return 2;
+        }
+    }
     if setup.cfg.is_none() {
         println!("FAIL invalid routing.json: {}", setup.problem);
         return 0;
     }
-    let audit = Evidence::new(setup, evid, key, tier, base, mode);
+    let audit = Evidence::new(setup, evid, key, tier, base, mode, no_log_carry);
     let (lines, fatal) = audit.run();
     if let Some(problem) = fatal {
         // CPython raises out of the audit here, so nothing is printed.
@@ -2360,6 +2708,7 @@ mod tests {
             plan_row: None,
             task_rank: 1,
             fatal: std::cell::RefCell::new(None),
+            no_log_carry: false,
         }
     }
 
@@ -2662,5 +3011,32 @@ mod tests {
         assert_eq!(parse_nit_location(":12"), None);
         assert_eq!(parse_nit_location("/abs/a.rs:1"), None);
         assert_eq!(parse_nit_location("../a.rs:1"), None);
+    }
+
+    #[test]
+    fn docs_only_allowlist_and_mode_checks_fail_closed() {
+        for allowed in [
+            "docs/updates.md",
+            "docs/architecture/rendering-route-inventory.json",
+            "docs/architecture/rendering-strategy.md",
+        ] {
+            assert!(is_docs_only_path(allowed), "{allowed}");
+        }
+        for rejected in [
+            "docs/other.md",
+            "src/app.ts",
+            "package.json",
+            "bun.lock",
+            "AGENTS.md",
+            ".github/workflows/ci.yml",
+            "docs/updates.md/../src/app.ts",
+        ] {
+            assert!(!is_docs_only_path(rejected), "{rejected}");
+        }
+        assert!(is_docs_only_mode("100644"));
+        assert!(is_docs_only_mode("000000"));
+        assert!(!is_docs_only_mode("100755"));
+        assert!(!is_docs_only_mode("120000"));
+        assert!(!is_docs_only_mode("160000"));
     }
 }
