@@ -104,7 +104,7 @@ RED → GREEN → REFACTOR for behavior changes + regression test per bug fix. M
 EVID=~/.local/state/dev-evidence/<task> "$SKILL/scripts/implement.sh" <low|medium|high> --bootstrap '<setup cmd>|none' [--step NAME] [--notes FILE]
 ```
 
-Brief from last logged plan (or Low `brief-low.json`); logs to `EVID/impl.log`. Supports `--detach`/`--status`/`--attach`, `EVID/impl.pid` duplicate refusal, `quota-cooldowns.json` skipping and `dsclass` real error surfacing (`reference.md`). On **Exit 6**, touch nothing, run `git worktree remove --force <wt>`, never reuse path, continue in fresh worktree. After a kill, `implement.sh --discard --bootstrap <cmd|none>` (log bootstrap in `PROGRESS.md`). No OS sandbox (`variant: high`, `cost == 0`), scoped by `opencode/opencode.json`; one resume on delimiter leak/early stop; fallback only on `unavailable`; conductor covers `not_checked` before gating.
+Brief from last logged plan (or Low `brief-low.json`); logs to `EVID/impl.log`. Supports `--audit`, `--detach`/`--status`/`--attach`, `EVID/impl.pid` duplicate refusal, `quota-cooldowns.json` skipping and `dsclass` real error surfacing (`reference.md`). On **Exit 6**, touch nothing, run `git worktree remove --force <wt>`, never reuse path, continue in fresh worktree. After a kill, `implement.sh --discard --bootstrap <cmd|none>` (log bootstrap in `PROGRESS.md`). No OS sandbox (`variant: high`, `cost == 0`), scoped by `opencode/opencode.json`; one resume on delimiter leak/early stop; fallback only on `unavailable`; conductor covers `not_checked` before gating.
 
 ## 7. Gated review gates (MUST pass before merge)
 
@@ -120,7 +120,7 @@ SKILL=~/.agents/skills/ds-dev-protocol
 EVID=~/.local/state/dev-evidence/<task> "$SKILL/scripts/gate.sh" <plan|review|security|epoch> <low|medium|high> (--record EVID/raw-<gate>-<key>.json|--from-child) --child-thread <id> --parent-thread <id> [--high-effort <tags>] [--ui] [--diff FILE] [--base REF]
 ```
 
-`--record` verifies child thread, provenance and tree integrity; `--from-child` reads the completed child from T3; `--diff` inside a git worktree refuses `review`/`security` unless `--outside-repo` is passed (`reference.md`). Exit 0 pass/`plan`; 1 `fail`; 2 usage/precondition/provenance; 3 blocked; 4 round cap. Rounds: 3 per plan, 6 per gate/epoch.
+`--record` verifies child thread, provenance and tree integrity; `--from-child` reads the completed child from T3; `gate-prep` prepares packets and `dispatch-args`; `--diff` inside a git worktree refuses `review`/`security` unless `--outside-repo` is passed (`reference.md`). Exit 0 pass/`plan`; 1 `fail`; 2 usage/precondition/provenance; 3 blocked; 4 round cap. Rounds: 3 per plan, 6 per gate/epoch.
 
 **Safety refusal:** a safety-marked child logs `blocked`, reason `safety refusal`, exit 3 at every gate including non-UI `plan`; never retried, never `pass` (`reference.md`).
 

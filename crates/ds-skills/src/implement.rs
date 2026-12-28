@@ -1457,10 +1457,14 @@ fn targets(
 
 /// `subprocess.run`'s `returncode`: the exit code, or `-N` for signal `N`.
 fn return_code(status: &std::process::ExitStatus) -> i64 {
+    #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;
     match status.code() {
         Some(code) => i64::from(code),
+        #[cfg(unix)]
         None => -i64::from(status.signal().unwrap_or_default()),
+        #[cfg(not(unix))]
+        None => 0,
     }
 }
 
@@ -3413,6 +3417,8 @@ fn active_plan_criteria(evid: &Path) -> Option<String> {
 }
 
 fn atomic_write_no_symlink_mode(out: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), String> {
+    #[cfg(not(unix))]
+    let _ = mode;
     use std::io::Write;
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;

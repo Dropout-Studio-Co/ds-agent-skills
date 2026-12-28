@@ -718,9 +718,11 @@ mod tests {
         fs::write(&target, "{\"schema_version\":1,\"entries\":{}}\n").unwrap();
         let ledger = dir.join("quota-cooldowns.json");
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&target, &ledger).unwrap();
-        assert!(load_entries(&ledger, now_epoch()).is_err());
-        fs::remove_file(&ledger).unwrap();
+        {
+            std::os::unix::fs::symlink(&target, &ledger).unwrap();
+            assert!(load_entries(&ledger, now_epoch()).is_err());
+            fs::remove_file(&ledger).unwrap();
+        }
 
         // Stale PID lock is reclaimed automatically.
         let lock = dir.join("quota-cooldowns.lock");

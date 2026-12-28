@@ -114,7 +114,7 @@ RUN=$(mktemp -d "${TMPDIR:-/tmp}/implement.XXXXXX"); RUN=$(cd "$RUN" && pwd -P);
 if [ -n "${DS_SKILLS_BIN:-}" ]; then PINBIN=$DS_SKILLS_BIN; elif PINBIN=$(command -v ds-skills 2>/dev/null); then :; else PINBIN=${HOME:-/nonexistent}/.cargo/bin/ds-skills; fi
 if [ -x /usr/bin/shasum ]; then HASHBIN=/usr/bin/shasum; elif [ -x /usr/bin/sha256sum ]; then HASHBIN=/usr/bin/sha256sum; elif [ -x /bin/sha256sum ]; then HASHBIN=/bin/sha256sum; elif HASHBIN=$(command -v shasum 2>/dev/null); then :; elif HASHBIN=$(command -v sha256sum 2>/dev/null); then :; else die "cannot pin the ds-skills binary: no sha256 tool"; fi
 line=$(hash_line "$PINBIN" 2>/dev/null); PINSHA=${line%%[[:space:]]*}; [ -n "$PINSHA" ] || die "cannot pin the ds-skills binary: $PINBIN"
-trap 'rm -rf "$RUN"; [ "$TAINT" = 1 ] || { rm -rf "$WT/.impl"; py pidfile clear "$EVID" --if-pid "$$" >/dev/null 2>&1; }' EXIT
+trap 'rc=$?; rm -rf "$RUN"; [ "$TAINT" = 1 ] || { rm -rf "$WT/.impl"; [ ! -f "$EVID/impl.pid" ] || py pidfile clear "$EVID" --if-pid "$$" >/dev/null 2>&1; }; exit $rc' EXIT
 if [ "${IMPL_DETACHED:-0}" = 1 ]; then trap '' HUP; trap 'trap - INT TERM; reap || tainted; printf "implement.sh: interrupted; run implement.sh --discard next\n" >&2; exit 130' INT TERM
 else trap 'trap - INT TERM HUP; reap || tainted; printf "implement.sh: interrupted; run implement.sh --discard next\n" >&2; exit 130' INT TERM HUP; fi
 brief=$EVID/impl-$tag-brief.md; err=$EVID/impl-$tag.err; : > "$err"; py brief "$SKILL/implementer-brief.md" "$pf" "$WT" "$notes" "$brief" || die "cannot build the brief"
@@ -138,7 +138,7 @@ outcome() { local st why fo rc; fo=$(cd / && py final "$EVID" "$WT" "$pf" "$tag"
   [ "$rc" != 6 ] || exit 6; st=failed; IFS=$'\t' read -r st why <<< "$fo"; [ "$rc" = 0 ] || { st=failed; why="final failed (exit $rc)"; }
   printf 'implement %s round %s route=%s status=%s reason=%s\n' "$step" "$round" "$1" "$st" "$why"
   case $st in
-    done) rm -rf "$WT/.impl"; git clean -ffdXq
+    done) py pidfile clear "$EVID" --if-pid "$$" >/dev/null || exit $?; rm -rf "$WT/.impl"; git clean -ffdXq
       printf 'implement.sh: done. Conductor: read the full diff (git status; git diff HEAD) before running anything from it, then re-run the bootstrap.\n'; exit 0 ;;
     escalate) patch_out "$1"; discard; printf 'implement.sh: escalated; read %s\n' "$EVID/escalation-$tag.md"; exit 5 ;;
     *) patch_out "$1"; discard; exit 1 ;; esac; }

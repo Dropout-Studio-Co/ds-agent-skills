@@ -1430,3 +1430,210 @@ fn ac7_dispatch_args_emits_output_schema_and_fails_closed() {
     );
     assert_eq!(o_sym.0, 2, "{}", both(&o_sym));
 }
+
+// ---------------------------------------------------------------------------
+// AC10: Windows #[cfg(unix)] guards & implement.sh pidfile clear ordering
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ac10_implement_done_with_gitignored_ds_skills_bin_exits_zero() {
+    let t = Temp::new("ac10-pidclear");
+    let (repo, _origin) = init_repo_with_origin(&t, "repo");
+    wr(&repo.join(".gitignore"), "local-bin/\n");
+    git(&repo, &["add", ".gitignore"]);
+    git(&repo, &["commit", "-q", "-m", "ignore local-bin"]);
+    let wt = t.path("wt");
+    git(&repo, &["worktree", "add", "-q", "--detach", wt.s()]);
+
+    let wt_bin_dir = wt.join("local-bin");
+    fs::create_dir_all(&wt_bin_dir).unwrap();
+    let wt_bin = wt_bin_dir.join("ds-skills");
+    fs::copy(bin(), &wt_bin).unwrap();
+    #[cfg(unix)]
+    chmod_exec(&wt_bin);
+
+    let evid = t.path("evid");
+    fs::create_dir_all(&evid).unwrap();
+    let facts = evid.join("facts.md");
+    wr(&facts, "facts\n");
+    let facts_sha = sha_file(&facts);
+    let (pr, pm, _po, pdk, pe) = routing_gate("plan", "medium");
+    let plan_name = format!("plan-{facts_sha}.json");
+    let plan_doc = json!({
+        "structured_output": {
+            "gate": "plan",
+            "tier": "medium",
+            "acceptance_criteria": ["ac"],
+            "design": "d",
+            "files": ["src/app.txt"],
+            "tests": ["t"],
+            "risks": [],
+            "rollback": "r"
+        }
+    });
+    wr(
+        &evid.join(&plan_name),
+        &serde_json::to_string(&plan_doc).unwrap(),
+    );
+    let plan_sha = sha_file(&evid.join(&plan_name));
+    let plan_row = json!({
+        "ts": epoch_iso(-60),
+        "engine": "t3-delegate",
+        "provenance_mode": "t3-verified",
+        "gate": "plan",
+        "tier": "medium",
+        "round": 1,
+        "key": facts_sha,
+        "facts_sha256": facts_sha,
+        "route": pr,
+        "model": pm,
+        "effort": pe,
+        "session_id": "plan-s1",
+        "parent_thread_id": "parent-1",
+        "account": "neon-a",
+        "driver_kind": pdk,
+        "verdict": "pass",
+        "status": "ok",
+        "file": plan_name,
+        "file_sha256": plan_sha
+    });
+    wr(
+        &evid.join("gates.log"),
+        &format!("{}\n", serde_json::to_string(&plan_row).unwrap()),
+    );
+
+    let (_, _, _, _, _, ipin) = routing_impl(0);
+    let fake_oc = t.path("bin/opencode");
+    wr(
+        &fake_oc,
+        &format!(
+            r#"#!/bin/bash
+if [ "$1 $2" = "session export" ]; then
+  id=${{!#}}
+  pin="{ipin}"
+  p=${{pin%%/*}}; r=${{pin#*/}}; m=${{r%%#*}}; v=${{r#*#}}
+  printf '{{"info":{{"id":"%s","cost":0,"tokens":{{"input":5,"output":2}}}},"messages":[{{"type":"assistant","model":{{"providerID":"%s","id":"%s","variant":"%s"}},"error":null}}]}}\n' "$id" "$p" "$m" "$v"
+  exit 0
+fi
+agent=""
+while [ $# -gt 0 ]; do [ "$1" = --agent ] && agent=$2; shift; done
+if [ "$agent" = implementer-probe ]; then
+  printf '{{"type":"step_finish","sessionID":"ses_p","part":{{"cost":0}}}}\n'
+  exit 0
+fi
+printf 'changed\n' > src/app.txt
+printf '{{"status":"done","tests_run":["t"],"not_checked":[]}}\n' > .impl/result.json
+printf '{{"type":"step_finish","sessionID":"ses_m","part":{{"cost":0}}}}\n'
+"#
+        ),
+    );
+    #[cfg(unix)]
+    chmod_exec(&fake_oc);
+
+    let mut env = t.base_env();
+    env.push(("EVID".into(), evid.s().to_string()));
+    env.push(("DS_SKILLS_BIN".into(), wt_bin.s().to_string()));
+    env.push((
+        "PATH".into(),
+        format!(
+            "{}:{}",
+            t.path("bin").s(),
+            env::var("PATH").unwrap_or_default()
+        ),
+    ));
+    let im = skill().join("scripts/implement.sh");
+    let out = run(
+        "bash",
+        &[im.s(), "medium", "--bootstrap", "none"],
+        &wt,
+        &env,
+    );
+    assert_eq!(out.0, 0, "expected exit 0, got {}: {}", out.0, both(&out));
+    assert!(!wt_bin.exists(), "git clean -ffdXq should remove wt_bin");
+    assert!(
+        !evid.join("impl.pid").exists(),
+        "impl.pid should be cleared before git clean"
+    );
+}
+
+#[test]
+fn ac10_unix_imports_and_calls_are_cfg_unix_guarded() {
+    let assert_guarded = |rel: &str, needle: &str| {
+        let src = fs::read_to_string(root().join(rel)).unwrap();
+        let lines: Vec<&str> = src.lines().collect();
+        let hits: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, line)| line.contains(needle).then_some(i))
+            .collect();
+        assert!(!hits.is_empty(), "{rel}: missing {needle:?}");
+        for idx in hits {
+            let start = idx.saturating_sub(4);
+            let ctx = lines[start..idx].join("\n");
+            assert!(
+                ctx.contains("#[cfg(unix)]"),
+                "{rel}:{}: {needle:?} is not guarded by #[cfg(unix)]:\n{ctx}\n{}",
+                idx + 1,
+                lines[idx]
+            );
+        }
+    };
+
+    assert_guarded(
+        "crates/ds-skills/src/routing.rs",
+        "use std::os::unix::fs::OpenOptionsExt;",
+    );
+    assert_guarded("crates/ds-skills/src/routing.rs", ".mode(0o600)");
+
+    assert_guarded(
+        "crates/ds-skills/src/implement.rs",
+        "use std::os::unix::process::ExitStatusExt;",
+    );
+    assert_guarded("crates/ds-skills/src/implement.rs", "status.signal()");
+    assert_guarded(
+        "crates/ds-skills/src/implement.rs",
+        "use std::os::unix::fs::OpenOptionsExt;",
+    );
+    assert_guarded("crates/ds-skills/src/implement.rs", "opts.mode(bits);");
+    let impl_src = fs::read_to_string(root().join("crates/ds-skills/src/implement.rs")).unwrap();
+    let aw_pos = impl_src
+        .find("fn atomic_write_no_symlink_mode(")
+        .expect("atomic_write_no_symlink_mode");
+    let aw_end = impl_src[aw_pos..]
+        .find("\nfn ")
+        .unwrap_or(impl_src.len() - aw_pos);
+    let aw_body = &impl_src[aw_pos..aw_pos + aw_end];
+    assert!(
+        aw_body.contains("let _ = mode;") || aw_body.contains("unused_variables"),
+        "atomic_write_no_symlink_mode should keep non-unix builds warning-free"
+    );
+
+    assert_guarded(
+        "crates/ds-skills/src/cooldown.rs",
+        "use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};",
+    );
+    assert_guarded("crates/ds-skills/src/cooldown.rs", "builder.mode(0o700);");
+    assert_guarded(
+        "crates/ds-skills/src/cooldown.rs",
+        "Permissions::from_mode(0o700)",
+    );
+    assert_guarded("crates/ds-skills/src/cooldown.rs", "open.mode(0o600);");
+    let cd_src = fs::read_to_string(root().join("crates/ds-skills/src/cooldown.rs")).unwrap();
+    let sym_pos = cd_src
+        .find("fn refuses_symlink_ledger_and_reclaims_stale_pid_lock(")
+        .expect("symlink test");
+    let sym_body = &cd_src[sym_pos..];
+    let guard_pos = sym_body.find("#[cfg(unix)]").expect("cfg(unix) in test");
+    let after_guard = &sym_body[guard_pos..];
+    let rm_pos = after_guard
+        .find("fs::remove_file(&ledger)")
+        .expect("remove_file in test");
+    let block = &after_guard[..rm_pos + 60];
+    assert!(
+        block.starts_with("#[cfg(unix)]\n        {")
+            && block.contains("std::os::unix::fs::symlink")
+            && block.contains("assert!(load_entries(&ledger, now_epoch()).is_err());")
+            && block.contains("fs::remove_file(&ledger).unwrap();"),
+        "symlink setup, error assertion, and cleanup must all be inside #[cfg(unix)] block:\n{block}"
+    );
+}

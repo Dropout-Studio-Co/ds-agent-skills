@@ -22,6 +22,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1628,12 +1629,11 @@ pub fn write(path: &Path, text: &str) -> Result<(), String> {
     ));
     let fail = |error: &std::io::Error| format!("cannot write {name}: {}", os_error(error, &tmp));
     let bytes = pyjson::encode_utf8(text)?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(|error| fail(&error))?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(&tmp).map_err(|error| fail(&error))?;
     let written = file.write_all(bytes.as_bytes());
     drop(file);
     if let Err(error) = written {
