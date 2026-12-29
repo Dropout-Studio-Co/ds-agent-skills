@@ -1,6 +1,6 @@
 # Integration and Verification
 
-Reference for `ds-orchestrator`: dual-state version-pinned documentation verification, runtime and worktree hygiene, circuit breakers, serial rebase-then-verify integration, clean-context verification, the strict settle gate and context isolation. Return to [`../SKILL.md`](../SKILL.md) for the parent lifecycle and to [`t3-primitives-and-templates.md`](t3-primitives-and-templates.md) for the T3 Code primitives and templates.
+Reference for `ds-orchestrator`: dual-state version-pinned documentation verification, runtime and worktree hygiene, circuit breakers, serial rebase-then-verify integration, clean-context verification, the strict settle gate and context isolation. Return to [`../SKILL.md`](../SKILL.md) for the parent lifecycle, [`t3-primitives-and-templates.md`](t3-primitives-and-templates.md) for the T3 Code primitives and templates, and [`compounding-intelligence.md`](compounding-intelligence.md) for the mandatory compounding intelligence loop.
 
 ## 1. Dual-State Version-Pinned Documentation Verification
 
@@ -27,7 +27,7 @@ Always inspect `package.json`, other manifests and lockfiles first to establish 
 - **Port/DB isolation:** isolate ports and databases per thread: assign a unique dev port and an isolated database or branch namespace per worktree. Never share a mutable local database or port across concurrent children. Release ports and stop temporary services before finishing.
 - **Worktree cleanup:** after integration or abort, remove stale registrations with `git worktree prune` and clean temporary files. Never delete unmerged worktree content; preserve evidence first.
 - **Bounded runtime:** leave no background processes, watchers or servers running. Clean temporary files with a trap, quote every expansion and preserve exit codes.
-- **Cross-device git/worktree sync (when `--all-devices` is active):** ensure the frozen base commit is pushed to `origin` before launching remote writers so every device starts from the same `origin/<default>` commit (`startFromOrigin: true`). Match repositories across devices by `repositoryIdentity.canonicalKey` and require remote writers to push their assigned branch (`stay-on-branch`) to `origin` before handback; never assume shared local filesystems across machines. If a remote device is offline, expired, missing the repo, or lacks an enabled provider, fall back cleanly to the remaining eligible devices without losing state.
+- **Cross-device git/worktree sync (when multi-device mode is active):** ensure the frozen base commit is pushed to `origin` before launching remote writers so every device starts from the same `origin/<default>` commit (`startFromOrigin: true`). Match repositories across devices by `repositoryIdentity.canonicalKey` and require remote writers to push their assigned branch (`stay-on-branch`) to `origin` before handback; never assume shared local filesystems across machines. If a remote device is offline, expired, missing the repo, or lacks an enabled provider, fall back cleanly to the remaining eligible devices without losing state.
 - **Evidence files:** store large logs and diffs as external evidence files with bounded tails instead of pasting them into parent context.
 
 ## 3. Circuit Breaker Thresholds
@@ -89,15 +89,16 @@ On any trip: write exact raw output to an external evidence file, interrupt the 
 
 ### Zero-exception 100% settle gate
 
-Auto-settle child threads via `t3_thread_organize` (`action: settle`, always passing the child's `threadId`) only when 100% of items (required, optional and human) across the current thread and all linked parent/child threads are complete and verified:
+Auto-settle child threads via `t3_thread_organize` (`action: settle`, always passing the child's `threadId`, plus `environmentId` for remote children) only when 100% of items (required, optional and human) across the current thread and all linked parent/child threads are complete and verified:
 
 1. **0 active items across all linked threads:** every enrolled workstream is integrated and verified, every child is finished or explicitly closed, clean-context verification is green, and no optional item is silently dropped; any deferred item is explicitly logged in the parent deferral log with reason, owner, next step and evidence path.
 2. **Verification green:** serial rebase-then-verify and clean-context verification passed for the integrated work, with raw command proof.
 3. **Adopted threads resolved:** every adopted thread had verified identity and its completion claim was audited; any remediation finished.
 4. **Deferral log complete:** every deferred item is recorded in the explicit deferral log with reason, owner, next step and evidence path.
 5. **Runtime clean:** no running child or delegate, no background processes, and worktrees either cleaned or documented with `git worktree prune` applied where safe.
+6. **Compounding intelligence loop completed:** the mandatory automatic end-of-run synthesis ([`compounding-intelligence.md`](compounding-intelligence.md)) has audited the parent `ORCHESTRATOR` thread and every enrolled/launched child thread, applied and verified every justified upgrade across the L1–L4 fix hierarchy (escalating recurring L3/L4 failures to L1/L2, compacting modified skills, and syncing canonical repos/mirrors/durable knowledge base), or recorded verified proof of `0 durable signals`.
 
-Only then call `t3_thread_organize` with `action: settle` on the eligible child thread (always passing the child's `threadId`). **Parent `ORCHESTRATOR` exception:** never auto-settle the main parent `ORCHESTRATOR` thread—never call `t3_thread_organize` with `action: settle` omitting `threadId` or targeting the parent `threadId`; keep the parent `ORCHESTRATOR` thread open so the user can manually review completed work across all child threads and the parent thread before settling it themselves. If any precondition fails, do not settle; complete all remaining AI-doable items in Audit-and-Finish mode, report the exact blockers and keep the workstream active or explicitly deferred.
+Only then call `t3_thread_organize` with `action: settle` on the eligible child thread (always passing the child's `threadId`, plus `environmentId` for remote children). **Parent `ORCHESTRATOR` exception:** never auto-settle the main parent `ORCHESTRATOR` thread—never call `t3_thread_organize` with `action: settle` omitting `threadId` or targeting the parent `threadId`; keep the parent `ORCHESTRATOR` thread open so the user can manually review completed work across all child threads and the parent thread before settling it themselves. If any precondition fails, do not settle; complete all remaining AI-doable items in Audit-and-Finish mode, report the exact blockers and keep the workstream active or explicitly deferred.
 
 ### Reporting pairing
 

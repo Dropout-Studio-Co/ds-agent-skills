@@ -1593,7 +1593,7 @@ fn orchestrator_skill_contract() {
         "SKILL.md body must stay under 500 lines"
     );
 
-    // The skill is text-only: exactly three Markdown files, no symlink,
+    // The skill is text-only: exactly four Markdown files, no symlink,
     // script, manifest or binary anywhere below the skill root.
     let mut files: Vec<PathBuf> = Vec::new();
     let mut relative: Vec<String> = Vec::new();
@@ -1635,10 +1635,11 @@ fn orchestrator_skill_contract() {
         relative,
         vec![
             "SKILL.md",
+            "references/compounding-intelligence.md",
             "references/integration-and-verification.md",
             "references/t3-primitives-and-templates.md",
         ],
-        "the skill ships SKILL.md plus exactly the two reference files"
+        "the skill ships SKILL.md plus exactly the three reference files"
     );
 
     let skill_root = realpath(&root);
@@ -1661,6 +1662,7 @@ fn orchestrator_skill_contract() {
     for reference in [
         "references/t3-primitives-and-templates.md",
         "references/integration-and-verification.md",
+        "references/compounding-intelligence.md",
     ] {
         assert!(
             body.contains(reference),
@@ -1687,8 +1689,49 @@ fn orchestrator_skill_contract() {
 
     let primitives = read(&root.join("references/t3-primitives-and-templates.md"));
     let integration = read(&root.join("references/integration-and-verification.md"));
-    let haystack = format!("{text}\n{primitives}\n{integration}");
+    let compounding = read(&root.join("references/compounding-intelligence.md"));
+    let haystack = format!("{text}\n{primitives}\n{integration}\n{compounding}");
     let lower = haystack.to_lowercase();
+    let skill_lower = text.to_lowercase();
+    let integration_lower = integration.to_lowercase();
+    let primitives_lower = primitives.to_lowercase();
+    let compounding_lower = compounding.to_lowercase();
+
+    assert!(
+        skill_lower.contains("## 11. automatic compounding intelligence loop"),
+        "SKILL.md must define §11 Automatic Compounding Intelligence Loop"
+    );
+    assert!(
+        integration_lower.contains("6. **compounding intelligence loop completed:**"),
+        "integration-and-verification.md must enforce settle-gate precondition 6"
+    );
+    assert!(
+        primitives_lower.contains("learning signals:")
+            && primitives_lower.contains("learning & upgrades:"),
+        "t3-primitives-and-templates.md must wire Learning signals and LEARNING & UPGRADES"
+    );
+    for required in [
+        "compounding intelligence loop",
+        "mid-run hot-patch",
+        "end-of-run synthesis",
+        "full parent + all child",
+        "structure & tests over prose",
+        "l1 — project tests & testing system",
+        "l2 — deterministic gate / automation",
+        "l3 — canonical skill, template, or instruction",
+        "l4 — durable knowledge base",
+        "recurrence escalation",
+        "active pruning & compaction",
+        "dynamic machine-wide topology discovery",
+        "strict scope isolation",
+        "multi-device & remote sync hygiene",
+        "0 durable signals",
+    ] {
+        assert!(
+            compounding_lower.contains(required),
+            "compounding-intelligence.md must define invariant: {required}"
+        );
+    }
 
     // Parent-orchestrator initialization, deterministic lifecycle and the 10 rules.
     for rule in [
@@ -1832,7 +1875,6 @@ fn orchestrator_skill_contract() {
     }
 
     // Dual-state docs verification, hygiene, breakers, integration and settle gate.
-    let integration_lower = integration.to_lowercase();
     for required in [
         "manifest/lockfile",
         "pinned",
@@ -1879,6 +1921,7 @@ fn orchestrator_skill_contract() {
         "dropout studio",
         "beyourahi",
         "horcrux",
+        "mind-palace",
         "arkham",
         "enscented",
         "nordcycle",
@@ -2145,7 +2188,6 @@ fn orchestrator_skill_contract() {
             && integration_lower.contains("always passing the child's `threadid`"),
         "integration-and-verification.md must exempt the parent ORCHESTRATOR thread from auto-settlement while keeping child-thread auto-settlement"
     );
-    let primitives_lower = primitives.to_lowercase();
     assert!(
         primitives_lower.contains("never auto-settle the main parent `orchestrator` thread")
             && primitives_lower.contains("targets child threads only"),
@@ -2251,9 +2293,12 @@ fn orchestrator_skill_contract() {
         "README.md must not contradict ds-orchestrator requiring T3 Code"
     );
 
-    // Live multi-device opt-in contract (--all-devices / natural phrasing).
+    // Live adaptive multi-device contract (default on for multi-PR sprints; local-only for single-PR/UI).
     for required in [
+        "Adaptive multi-device mode",
         "--all-devices",
+        "--local-only",
+        "Local affinity for single-PR & UI/browser/Lighthouse tasks",
         "t3_environment_links",
         "t3_environment_link",
         "t3_thread_handoff",
@@ -2282,6 +2327,7 @@ fn orchestrator_skill_contract() {
     assert!(layout.contains("skills/ds-orchestrator/"));
     assert!(layout.contains("t3-primitives-and-templates.md"));
     assert!(layout.contains("integration-and-verification.md"));
+    assert!(layout.contains("compounding-intelligence.md"));
 }
 
 #[test]
