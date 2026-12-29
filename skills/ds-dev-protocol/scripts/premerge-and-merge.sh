@@ -28,8 +28,8 @@ elif [ "${1:-}" = --preflight ]; then mode=preflight; shift
     base=$(git symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null || printf 'origin/main')
     base=${base#origin/}
   fi
-  printf '%s' "$base" | grep -Eq '^[A-Za-z0-9._/-]+$' || die "invalid --base: $base"
-  case $base in *..*|*//|*/*.*lock|*.lock|/*|*/) die "invalid --base: $base" ;; esac
+  case $base in ''|-*|*$'\n'*|*$'\r'*|/*|*/|*..*|*//*|*.lock*|.*|*/.*|*.|*./*) die "invalid --base: $base" ;; esac
+  printf '%s\n' "$base" | grep -Eq '^[A-Za-z0-9._/-]+$' || die "invalid --base: $base"
 else case ${1:-} in ''|*[!0-9]*) usage >&2; exit 2 ;; esac; pr=$1; noci=0
   if [ "${2:-}" = --no-ci ] && [ $# -eq 2 ]; then noci=1; elif [ $# -ne 1 ]; then usage >&2; exit 2; fi
   git rev-parse --git-dir >/dev/null 2>&1 || die "not a git worktree"; key=$(git rev-parse HEAD); fi

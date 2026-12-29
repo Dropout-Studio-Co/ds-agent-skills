@@ -675,6 +675,11 @@ fn verify_docs_only_merge_history(
                         "merge {cur} first parent {p1} is not on the spine from {g} to {key}"
                     ));
                 }
+                if git_is_ancestor(p2, p1)? {
+                    return Err(format!(
+                        "merge {cur} second parent {p2} is already an ancestor of {p1}"
+                    ));
+                }
                 if !git_is_ancestor(p2, base_tip)? {
                     return Err(format!(
                         "merge {cur} second parent {p2} is not an ancestor of origin/{base_name}"
@@ -1481,7 +1486,7 @@ impl Evidence {
             }
             let g_merge = git_unique_merge_base(&base_tip, &g)?;
             let h_merge = git_unique_merge_base(&base_tip, key)?;
-            if !git_is_ancestor(&g_merge, &h_merge)? {
+            if g_merge == h_merge || !git_is_ancestor(&g_merge, &h_merge)? {
                 continue;
             }
             if verify_docs_only_merge_history(&g, key, &base_tip, &self.base).is_err() {

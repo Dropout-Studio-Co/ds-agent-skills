@@ -2,7 +2,7 @@
 set -uo pipefail; unset SKILL; ROOT=$(cd "$(dirname "$0")/.." && pwd -P); GATE=$ROOT/scripts/gate.sh
 . "$(dirname "$0")/ds-skills-env.sh"; rt() { ds_skills routing --skill-dir "$ROOT" "$@"; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/ui-smoke.XXXXXX"); T=$(cd "$T" && pwd -P); FAILED=0; command -v jq >/dev/null || { printf 'ui-routing-smoke.sh: jq not on PATH\n' >&2; exit 1; }
-export T HOME="$T/home" PATH="$T/bin:$PATH"; mkdir -p "$HOME" "$T/bin"; trap 'rm -rf "$T"' EXIT
+export T HOME="$T/home" XDG_STATE_HOME="$T/state" PATH="$T/bin:$PATH"; mkdir -p "$HOME" "$XDG_STATE_HOME" "$T/bin"; trap 'rm -rf "$T"' EXIT
 ok() { printf 'ok   ui: %s\n' "$1"; }; bad() { printf 'FAIL ui: %s\n' "$1"; FAILED=1; [ -z "${CI:-}" ] || [ ! -f "$T/out" ] || sed 's/^/  | /' "$T/out" | tail -n 20; }
 chk() { local d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
 IFS=$'\t' read -r P1PROV P1ROUTE P1MODEL P1OPT P1DK <<< "$(rt ui-gate-tsv plan | sed -n 1p)"
@@ -45,7 +45,7 @@ git -C "$R" remote add origin "$T/origin.git"; git -C "$R" push -q origin main; 
 printf 'feat\n' > "$R/g.txt"; git -C "$R" add g.txt; git -C "$R" commit -qm feat
 H=$(git -C "$R" rev-parse HEAD); B=$(git -C "$R" merge-base origin/main "$H"); N=1
 setc() { export MODEL=$1 INST=$2 OPTION=$3 EFF=$4; }
-fresh() { : > "$T/t3.calls"; export REC=""; unset ERR EXECUTED RUN_INST RUN_MODEL STATUS PARENT FAKE_CAPS; }
+fresh() { rm -f "$XDG_STATE_HOME/ds-skills/quota-cooldowns.json"; : > "$T/t3.calls"; export REC=""; unset ERR EXECUTED RUN_INST RUN_MODEL STATUS PARENT FAKE_CAPS; }
 mk_ev() { E=$T/$1; rm -rf "$E"; mkdir -p "$E"; fresh; }
 pkt() { local g=$1 key=$2 base=${3:-}; { printf 'Gate: %s\nkey: %s\nhead: %s\nTier: low\nTier: medium\nTier: high\nScope: ui\n' "$g" "$key" "$H"
   [ -z "$base" ] || printf 'base: %s\n' "$base"; if [ "$g" = plan ]; then cat "$E/facts.md"; else git -C "$R" diff --no-color "$base" HEAD; fi; } > "$E/packet-$g.md"; }

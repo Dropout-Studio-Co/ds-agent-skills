@@ -22,6 +22,7 @@ SKILL=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P); . "$SKILL/scripts/ds-
 hash_line() { case ${HASHBIN##*/} in shasum) "$HASHBIN" -a 256 "$1" ;; *) "$HASHBIN" "$1" ;; esac; }
 py() { if [ -n "${PINSHA:-}" ]; then local line sha; line=$(hash_line "$PINBIN" 2>/dev/null); sha=${line%%[[:space:]]*}; if [ "$sha" != "$PINSHA" ]; then TAINT=1; printf 'implement.sh: ds-skills binary changed during run: %s\n' "$PINBIN" >&2; exit 6; fi; DS_SKILLS_BIN=$PINBIN ds_skills implement --skill-dir "$SKILL" "$@"; else ds_skills implement --skill-dir "$SKILL" "$@"; fi; }
 main() {
+[ "${IMPL_DETACHED:-0}" != 1 ] || trap '' HUP
 if [ "${1:-}" = --help ]; then usage; exit 0; fi
 [ -n "${EVID:-}" ] || die "EVID is unset"; [ -d "$EVID" ] || die "EVID is not a directory: $EVID"
 EVID=$(cd "$EVID" && pwd -P)
@@ -56,8 +57,11 @@ GD=$(cd "$GD" && pwd -P); GC=$(cd "$GC" && pwd -P); [ "$GD" != "$GC" ] || die "n
 H=$(cd "$HOME" && pwd -P); EVROOT=$H/.local/state/dev-evidence
 inside() { case $1 in "$2"|"$2"/*) return 0 ;; esac; return 1; }
 if inside "$H" "$WT" || inside "$WT" "$EVROOT" || inside "$EVROOT" "$WT"; then die "refusing worktree $WT: it is HOME or its ancestor, or overlaps the evidence root"; fi
-pst=$(py pidfile status "$EVID"); prc=$?; [ "$prc" != 2 ] || die "invalid impl.pid: $pst"; [ "$prc" != 0 ] || die "another implement.sh run is active on $EVID ($pst)"
-RT=""; RM=""; RE=""; TAINT=0; BASE=""; PINBIN=""; PINSHA=""; HASHBIN=""; PGID=""; SENTINEL=""
+mypgid=$(ps -o pgid= -p $$ 2>/dev/null | tr -d '[:space:]'); case $mypgid in ''|*[!0-9]*|0) mypgid=$$ ;; esac
+TAINT=0; clr_pid() { local crc=0; [ ! -f "$EVID/impl.pid" ] || py pidfile clear "$EVID" --if-pid "$$" >/dev/null || crc=$?; [ "$crc" != 6 ] || TAINT=1; return $crc; }
+if [ "$detach" = 1 ]; then pst=$(py pidfile status "$EVID"); prc=$?; [ "$prc" != 2 ] || die "invalid impl.pid: $pst"; [ "$prc" != 0 ] || die "another implement.sh run is active on $EVID ($pst)"
+else py pidfile write "$EVID" "$$" "$mypgid" "$step" 0 "$WT" "${IMPL_DETACHED_LOG:--}" || die "another implement.sh run is active or cannot write $EVID/impl.pid"; trap 'rc=$?; clr_pid >/dev/null 2>&1; exit $rc' EXIT; fi
+RT=""; RM=""; RE=""; BASE=""; PINBIN=""; PINSHA=""; HASHBIN=""; PGID=""; SENTINEL=""
 reap() { REAPED=$(cd / && py reap "$WT" "$$" ${PGID:+--pgid} ${PGID:+"$PGID"} ${SENTINEL:+--sentinel} ${SENTINEL:+"$SENTINEL"}); }
 tainted() { TAINT=1; local why=${1:-worktree processes survived: $REAPED}; [ -n "${1:-}$REAPED" ] || why="the process reaper could not confirm the worktree is clear (see the reason above)"; if [ -n "$RT" ]; then py row "$EVID" "$step" "${round:-0}" "${ps:-}" "$tier" "$RT" "$RM" "$RE" failed "$why" "${SID:--}" 0 0 0
   else py row "$EVID" "$step" 0 "" "" "" "" "" discarded "$why" "" 0 0 0; fi
@@ -94,7 +98,7 @@ IFS=$'\t' read -r pf ps round counted <<< "$pinfo"
 case ${round}${counted} in ''|*[!0-9]*) die "impl.log plan lookup printed no round numbers; refusing to guess the round"; esac
 [ -n "$pf" ] && [ -n "$ps" ] || die "impl.log plan lookup printed no plan file; refusing to guess the brief"
 if [ "$counted" -ge 3 ]; then printf 'implement.sh: 3 rounds for step %s on this plan; re-plan through gate.sh plan\n' "$step" >&2; exit 4; fi
-if [ "$detach" = 1 ]; then dlog=$EVID/impl-detached.log; : > "$dlog"
+if [ "$detach" = 1 ]; then dlog=$EVID/impl-detached.log; [ ! -L "$dlog" ] || die "detached log is a symlink: $dlog"; (umask 077; : > "$dlog") || die "cannot create $dlog"
   if command -v setsid >/dev/null 2>&1; then env IMPL_DETACHED=1 IMPL_DETACHED_LOG="$dlog" setsid bash "$SELF" "${child_args[@]}" </dev/null >>"$dlog" 2>&1 &
   elif command -v perl >/dev/null 2>&1; then env IMPL_DETACHED=1 IMPL_DETACHED_LOG="$dlog" perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' -- bash "$SELF" "${child_args[@]}" </dev/null >>"$dlog" 2>&1 &
   else env IMPL_DETACHED=1 IMPL_DETACHED_LOG="$dlog" nohup bash "$SELF" "${child_args[@]}" </dev/null >>"$dlog" 2>&1 & fi
@@ -108,13 +112,12 @@ if [ "$mode" = audit ]; then audit_notes=$EVID/audit-notes-$step.md; audit_args=
   [ -z "$audit_base" ] || audit_args+=(--base "$audit_base"); [ -z "$extra_notes" ] || audit_args+=(--notes "$extra_notes")
   py "${audit_args[@]}" || die "cannot build audit notes"; notes=$audit_notes; fi
 py row "$EVID" "$step" "$round" "$ps" "$tier" "" "" "" start "" "" 0 0 0 || die "cannot append the start row to $EVID/impl.log"
-mypgid=$(ps -o pgid= -p $$ 2>/dev/null | tr -d '[:space:]'); case $mypgid in ''|*[!0-9]*|0) mypgid=$$ ;; esac
 py pidfile write "$EVID" "$$" "$mypgid" "$step" "$round" "$WT" "${IMPL_DETACHED_LOG:--}" || die "cannot write $EVID/impl.pid"
 RUN=$(mktemp -d "${TMPDIR:-/tmp}/implement.XXXXXX"); RUN=$(cd "$RUN" && pwd -P); mkdir -p "$RUN/x"; SENTINEL=$RUN/reap-sentinel; : > "$SENTINEL"
 if [ -n "${DS_SKILLS_BIN:-}" ]; then PINBIN=$DS_SKILLS_BIN; elif PINBIN=$(command -v ds-skills 2>/dev/null); then :; else PINBIN=${HOME:-/nonexistent}/.cargo/bin/ds-skills; fi
 if [ -x /usr/bin/shasum ]; then HASHBIN=/usr/bin/shasum; elif [ -x /usr/bin/sha256sum ]; then HASHBIN=/usr/bin/sha256sum; elif [ -x /bin/sha256sum ]; then HASHBIN=/bin/sha256sum; elif HASHBIN=$(command -v shasum 2>/dev/null); then :; elif HASHBIN=$(command -v sha256sum 2>/dev/null); then :; else die "cannot pin the ds-skills binary: no sha256 tool"; fi
 line=$(hash_line "$PINBIN" 2>/dev/null); PINSHA=${line%%[[:space:]]*}; [ -n "$PINSHA" ] || die "cannot pin the ds-skills binary: $PINBIN"
-trap 'rc=$?; rm -rf "$RUN"; [ "$TAINT" = 1 ] || { rm -rf "$WT/.impl"; [ ! -f "$EVID/impl.pid" ] || py pidfile clear "$EVID" --if-pid "$$" >/dev/null 2>&1; }; exit $rc' EXIT
+trap 'rc=$?; rm -rf "$RUN"; [ "$TAINT" = 1 ] || { rm -rf "$WT/.impl"; clr_pid >/dev/null 2>&1; }; exit $rc' EXIT
 if [ "${IMPL_DETACHED:-0}" = 1 ]; then trap '' HUP; trap 'trap - INT TERM; reap || tainted; printf "implement.sh: interrupted; run implement.sh --discard next\n" >&2; exit 130' INT TERM
 else trap 'trap - INT TERM HUP; reap || tainted; printf "implement.sh: interrupted; run implement.sh --discard next\n" >&2; exit 130' INT TERM HUP; fi
 brief=$EVID/impl-$tag-brief.md; err=$EVID/impl-$tag.err; : > "$err"; py brief "$SKILL/implementer-brief.md" "$pf" "$WT" "$notes" "$brief" || die "cannot build the brief"
@@ -127,36 +130,36 @@ ds() { local name=$1 agent=$2 msg=$3 evf=$EVID/impl-$tag-${EP}$1.events rc; shif
   (cd "$WT" && oc opencode run --standalone --archived --agent "$agent" --model "$PINNED" --format json \
     --title "$(basename "$EVID")-$step-r$round-$name" "$@" "$msg" < /dev/null > "$evf" 2>> "$err") 9<"$SENTINEL" & PGID=$!; wait $!; rc=$?; reap || tainted; PGID=""
   if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then KIND=timeout; WHY="timeout after ${TMO}s"; return; fi
-  SID=$(py sid "$evf"); SID=${SID:--}; local ex=$EVID/impl-$tag-${EP}$name-export.json; : > "$ex"
+  SID=$(py sid "$evf"); src=$?; [ "$src" != 6 ] || { TAINT=1; exit 6; }; SID=${SID:--}; local ex=$EVID/impl-$tag-${EP}$name-export.json; : > "$ex"
   [ "$SID" = - ] || { (cd "$RUN/x" && oc opencode session export --standalone "$SID") 9<"$SENTINEL" > "$ex" 2>> "$err" & PGID=$!; wait $!; reap || tainted; PGID=""; }
   local cls; cls=$(py dsclass "$ex" "$evf" "$SID" "$RT"); rc=$?
-  if [ "$rc" != 0 ]; then [ "$rc" != 6 ] || exit 6; KIND=unavailable; WHY="dsclass failed (exit $rc)"; return; fi
+  if [ "$rc" != 0 ]; then [ "$rc" != 6 ] || { TAINT=1; exit 6; }; KIND=unavailable; WHY="dsclass failed (exit $rc)"; return; fi
   KIND=unavailable; IFS=$'\t' read -r KIND WHY TIN TOUT COST <<< "$cls"
   case $KIND in ok) ;; unavailable|timeout) return ;; *) KIND=unavailable; WHY="dsclass printed no kind"; return ;; esac
   case ${TIN:-} in ''|*[!0-9]*) KIND=unavailable; WHY="dsclass printed no input tokens"; TIN=0; TOUT=0; COST=0 ;; esac; }
 outcome() { local st why fo rc; fo=$(cd / && py final "$EVID" "$WT" "$pf" "$tag" "$step" "$round" "$ps" "$tier" "$1" "$2" "$3" "$SID" "$TIN" "$TOUT" "$COST" "$4" "$BASE"); rc=$?
-  [ "$rc" != 6 ] || exit 6; st=failed; IFS=$'\t' read -r st why <<< "$fo"; [ "$rc" = 0 ] || { st=failed; why="final failed (exit $rc)"; }
+  [ "$rc" != 6 ] || { TAINT=1; exit 6; }; st=failed; IFS=$'\t' read -r st why <<< "$fo"; [ "$rc" = 0 ] || { st=failed; why="final failed (exit $rc)"; }
   printf 'implement %s round %s route=%s status=%s reason=%s\n' "$step" "$round" "$1" "$st" "$why"
   case $st in
-    done) py pidfile clear "$EVID" --if-pid "$$" >/dev/null || exit $?; rm -rf "$WT/.impl"; git clean -ffdXq
+    done) clr_pid || exit $?; rm -rf "$WT/.impl"; git clean -ffdXq
       printf 'implement.sh: done. Conductor: read the full diff (git status; git diff HEAD) before running anything from it, then re-run the bootstrap.\n'; exit 0 ;;
-    escalate) patch_out "$1"; discard; printf 'implement.sh: escalated; read %s\n' "$EVID/escalation-$tag.md"; exit 5 ;;
-    *) patch_out "$1"; discard; exit 1 ;; esac; }
+    escalate) patch_out "$1"; clr_pid || exit $?; discard; printf 'implement.sh: escalated; read %s\n' "$EVID/escalation-$tag.md"; exit 5 ;;
+    *) patch_out "$1"; clr_pid || exit $?; discard; exit 1 ;; esac; }
 unavail() { py row "$EVID" "$step" "$round" "$ps" "$tier" "$1" "$2" "$3" unavailable "$WHY" "$SID" "$TIN" "$TOUT" "$COST" || die "cannot append unavailable row to $EVID/impl.log"
   printf 'implement %s round %s route=%s unavailable: %s\n' "$step" "$round" "$1" "$WHY" >&2; }
 record_cd() { local cdres crc=0; cdres=$(py cooldown set "impl:$RT" "$WHY" --if-quota) || crc=$?
-  [ "$crc" != 6 ] || exit 6; [ "$crc" = 0 ] || cdres=""; [ -n "$cdres" ] && TRIED="${TRIED:+$TRIED, }$PINNED (reset $cdres)" || TRIED="${TRIED:+$TRIED, }$PINNED"; }
-cost_halt() { unavail "$RT" "$DSM" "$RE"; [ "${1:-}" = patch ] && { patch_out "$RT"; discard; }; printf 'implement.sh: route %s hit its cost cap of %s USD or left its spend unverified (%s); no fallback after a cost cap\n' "$RT" "$MAXCOST" "$WHY" >&2; exit 3; }
+  [ "$crc" != 6 ] || { TAINT=1; exit 6; }; [ "$crc" = 0 ] || cdres=""; [ -n "$cdres" ] && TRIED="${TRIED:+$TRIED, }$PINNED (reset $cdres)" || TRIED="${TRIED:+$TRIED, }$PINNED"; }
+cost_halt() { unavail "$RT" "$DSM" "$RE"; [ "${1:-}" = patch ] && { patch_out "$RT"; clr_pid || exit $?; discard; }; printf 'implement.sh: route %s hit its cost cap of %s USD or left its spend unverified (%s); no fallback after a cost cap\n' "$RT" "$MAXCOST" "$WHY" >&2; exit 3; }
 resdone() { [ -f "$WT/.impl/result.json" ] && [ ! -L "$WT/.impl/result.json" ]; }
 samehead() { [ "$(git -C "$WT" rev-parse HEAD)" = "$BASE" ]; }
-leaked() { local out rc; out=$(py leak "$EVID/impl-$tag-${EP}$1.events"); rc=$?; [ "$rc" != 6 ] || exit 6; [ "$rc" = 0 ] && [ "$out" = - ] && return 1; return 0; }
+leaked() { local out rc; out=$(py leak "$EVID/impl-$tag-${EP}$1.events"); rc=$?; [ "$rc" != 6 ] || { TAINT=1; exit 6; }; [ "$rc" = 0 ] && [ "$out" = - ] && return 1; return 0; }
 TRIED=""
 for idx in "${!ROUTES[@]}"; do
   IFS=$'\t' read -r RT _ DSM _ RE PINNED _ MAXCOST <<< "${ROUTES[$idx]}"
   RM=$DSM; OCCFG=${OCCFGS[$idx]}; T0=$SECONDS; TMO=$DEADLINE
   if [ "$idx" = 0 ]; then EP=""; else EP="$RT-"; fi
   if [ "$ignore_cd" = 0 ]; then cdrc=0; cdout=$(py cooldown check "impl:$RT") || cdrc=$?
-    [ "$cdrc" != 6 ] || exit 6
+    [ "$cdrc" != 6 ] || { TAINT=1; exit 6; }
     if [ "$cdrc" = 1 ]; then IFS=$'\t' read -r cd_reset cd_why <<< "$cdout"
       WHY="cooldown until ${cd_reset:-unknown}: ${cd_why:-quota}"; SID=-; TIN=0; TOUT=0; COST=0
       unavail "$RT" "$DSM" "$RE"; TRIED="${TRIED:+$TRIED, }$PINNED (reset ${cd_reset:-unknown})"; continue; fi
@@ -188,4 +191,5 @@ for idx in "${!ROUTES[@]}"; do
 done
 printf 'implement.sh: all implementer routes are unavailable (%s); log blocked external in PROGRESS.md, finish unaffected work, stop\n' "$TRIED" >&2; exit 3
 }
-main "$@"; exit $?
+main "$@"
+exit $?

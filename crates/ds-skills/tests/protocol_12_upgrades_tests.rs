@@ -301,11 +301,7 @@ fn iso(off: i64) -> String {
         .unwrap()
         .as_secs() as i64
         + off;
-    let o = Command::new("date")
-        .args(["-u", "-r", &s.to_string(), "+%Y-%m-%dT%H:%M:%SZ"])
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&o.stdout).trim().into()
+    ds_skills::cooldown::format_timestamp(s)
 }
 fn wt_setup(t: &Temp, r: &Path, slp: &str) -> (PathBuf, PathBuf) {
     let wt = t.p("wt");
@@ -351,18 +347,31 @@ fn ac1_docs_only_merge_carry_passes_and_is_idempotent() {
 
 #[test]
 fn ac1_docs_only_merge_carry_fails_closed_on_code_symlink_exec_non_merge_and_post_g_impl() {
-    for c in ["code", "symlink", "exec", "non_merge", "post_g_impl"] {
+    let cases: &[&str] = &[
+        "code",
+        #[cfg(unix)]
+        "symlink",
+        "exec",
+        "non_merge",
+        "noop_merge",
+        "post_g_impl",
+    ];
+    for &c in cases {
         let (t, r, ev, _) = ac1_fx(&format!("ac1-{c}"));
         let h = if c == "non_merge" {
             wr(&r.join(UPD), "ul\n");
             commit(&r, "l")
+        } else if c == "noop_merge" {
+            let _ = gcmd(&r, &["merge", "--no-ff", "--no-commit", "origin/main~1"]);
+            wr(&r.join(UPD), "syn\n");
+            commit(&r, "noop")
         } else {
             merge_docs(&r);
             match c {
                 "code" => wr(&r.join("src/evil.txt"), "x\n"),
+                #[cfg(unix)]
                 "symlink" => {
                     fs::remove_file(r.join(UPD)).unwrap();
-                    #[cfg(unix)]
                     symlink("../src/app.txt", r.join(UPD)).unwrap();
                 }
                 "exec" => mx(&r.join(UPD)),
@@ -413,11 +422,13 @@ fn ac2_dispatch_args_skips_active_cooldowns_and_honors_ignore_flag() {
     let mut ig = t.env();
     ig.push(("DS_SKILLS_IGNORE_COOLDOWNS".into(), "1".into()));
     ok(dp(&[], &ig));
-    wr(&t.p("evil.json"), "{\"schema_version\":1,\"entries\":{}}\n");
-    fs::remove_file(&led).unwrap();
     #[cfg(unix)]
-    symlink(t.p("evil.json"), &led).unwrap();
-    ec(cd(&["cooldown", "check", &ka]), 2);
+    {
+        wr(&t.p("evil.json"), "{\"schema_version\":1,\"entries\":{}}\n");
+        fs::remove_file(&led).unwrap();
+        symlink(t.p("evil.json"), &led).unwrap();
+        ec(cd(&["cooldown", "check", &ka]), 2);
+    }
 }
 
 #[test]
@@ -511,6 +522,9 @@ fn ac5_premerge_preflight_is_read_only_and_checks_release_trailer() {
     ec(pmr(&["--preflight"]), 1);
     assert!(!gh.exists());
     ec(pmr(&["--preflight", "123"]), 2);
+    for b in ["-bad", "a//b", "a.lock/b", "main\nother"] {
+        ec(pmr(&["--preflight", "--base", b]), 2);
+    }
 }
 
 #[test]
@@ -540,6 +554,26 @@ fn ac6_implement_pidfile_detach_status_attach_and_duplicate_refusal() {
     assert!(ev.join("impl-detached.log").is_file() && !pf.exists());
     assert!(rd(&ev.join("impl.log")).contains("\"status\": \"done\""));
     std::thread::sleep(Duration::from_millis(50));
+}
+
+#[test]
+fn fix_r1_pidfile_outcome_and_clear_fail_closed() {
+    let t = Temp::new("r1pf");
+    let ev = evd(&t);
+    let (dir, env) = (sk(), t.env());
+    let im = |a: &[&str]| dsk("implement", &dir, a, &t.0, &env);
+    let log = ev.join("impl.log");
+    let done = json!({"status":"done","route":"r","reason":""});
+    let start = json!({"status":"start","route":"","reason":""});
+    let taint = json!({"status":"discarded","route":"r","reason":"worktree processes survived: 1"});
+    wr(&log, &format!("{done}\n{start}\n"));
+    ec(im(&["pidfile", "outcome", ev.s()]), 1);
+    wr(&log, &format!("{taint}\n"));
+    ec(im(&["pidfile", "outcome", ev.s()]), 6);
+    let pf = ev.join("impl.pid");
+    wr(&pf, "{bad");
+    ec(im(&["pidfile", "clear", ev.s(), "--if-pid", "1"]), 2);
+    assert!(pf.exists());
 }
 
 #[test]

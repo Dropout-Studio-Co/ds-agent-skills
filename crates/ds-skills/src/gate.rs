@@ -1405,18 +1405,20 @@ fn usage_limit_tried(
 }
 
 /// The live instances of every tier before `hit_idx` that have not logged
-/// `usage_limit` for this `(gate, key)` since the last `ok` row.
-fn untried_earlier_tiers(
+/// `usage_limit` for this `(gate, key)` since the last `ok` row and are not
+/// currently in active cooldown.
+fn untried_earlier_tiers_with_cooldown(
     contracts: &[routing::Contract],
     hit_idx: usize,
     live_for: impl Fn(&str) -> Vec<String>,
     tried: &[(Option<String>, Option<String>)],
+    is_cooled: impl Fn(&routing::Contract, &str) -> bool,
 ) -> Vec<String> {
     let mut untried: Vec<String> = Vec::new();
     for earlier in contracts.iter().take(hit_idx) {
         for account in live_for(&earlier.route) {
             let pair = (Some(earlier.model.clone()), Some(account.clone()));
-            if !tried.iter().any(|known| known == &pair) {
+            if !tried.iter().any(|known| known == &pair) && !is_cooled(earlier, &account) {
                 let label = format!("{} {account}", earlier.model);
                 if !untried.contains(&label) {
                     untried.push(label);
@@ -1425,6 +1427,18 @@ fn untried_earlier_tiers(
         }
     }
     untried
+}
+
+/// The live instances of every tier before `hit_idx` that have not logged
+/// `usage_limit` for this `(gate, key)` since the last `ok` row.
+#[cfg(test)]
+fn untried_earlier_tiers(
+    contracts: &[routing::Contract],
+    hit_idx: usize,
+    live_for: impl Fn(&str) -> Vec<String>,
+    tried: &[(Option<String>, Option<String>)],
+) -> Vec<String> {
+    untried_earlier_tiers_with_cooldown(contracts, hit_idx, live_for, tried, |_, _| false)
 }
 
 /// Every effort an active route of `gate` may verify for `tier` (in contract
@@ -2237,9 +2251,14 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
             .iter()
             .any(|pattern| meta_lower.contains(pattern) || notice_lower.contains(pattern))
     {
-        if !driver_kind.is_empty() && !model.is_empty() && !instance_text.is_empty() {
+        if !driver_kind.is_empty()
+            && !model.is_empty()
+            && !instance_text.is_empty()
+            && live.iter().any(|account| account == instance_text)
+            && model_text == model
+        {
             crate::cooldown::set_best_effort(
-                &format!("gate:{driver_kind}:{model}:{instance_text}"),
+                &crate::cooldown::gate_key(&driver_kind, &model, instance_text),
                 "usage_limit",
                 Some(&format!("{} {}", info.meta, info.notice)),
             );
@@ -2253,9 +2272,15 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
         for contract in &contracts {
             for account in live_for(&contract.route) {
                 let pair = (Some(contract.model.clone()), Some(account.clone()));
-                if !tried.contains(&pair) {
-                    rest.push((contract.model.clone(), account));
+                if tried.contains(&pair) {
+                    continue;
                 }
+                let cd_key =
+                    crate::cooldown::gate_key(&contract.driver_kind, &contract.model, &account);
+                if matches!(crate::cooldown::check(&cd_key, false), Ok(Some(_))) {
+                    continue;
+                }
+                rest.push((contract.model.clone(), account));
             }
         }
         let Some(next) = rest.first() else {
@@ -2450,7 +2475,17 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
     };
     if hit_idx > 0 {
         let tried = usage_limit_tried(rows, state.last_ok, &gate, &log.args.key);
-        let untried = untried_earlier_tiers(&contracts, hit_idx, live_for, &tried);
+        let untried = untried_earlier_tiers_with_cooldown(
+            &contracts,
+            hit_idx,
+            live_for,
+            &tried,
+            |contract, account| {
+                let cd_key =
+                    crate::cooldown::gate_key(&contract.driver_kind, &contract.model, account);
+                matches!(crate::cooldown::check(&cd_key, false), Ok(Some(_)))
+            },
+        );
         if !untried.is_empty() {
             stop!(
                 2,
@@ -3777,10 +3812,8 @@ fn dispatch_args_cli(skill_dir: &Path, argv: &[String]) -> u8 {
                 continue;
             }
             if !ignore_cd {
-                let cd_key = format!(
-                    "gate:{}:{}:{}",
-                    contract.driver_kind, contract.model, instance
-                );
+                let cd_key =
+                    crate::cooldown::gate_key(&contract.driver_kind, &contract.model, &instance);
                 match crate::cooldown::check(&cd_key, false) {
                     Ok(Some(entry)) => {
                         cooled.push(format!("{cd_key} reset_at={}", entry.reset_at));
@@ -5292,6 +5325,22 @@ mod tests {
         let none = |_route: &str| -> Vec<String> { Vec::new() };
         assert!(untried_earlier_tiers(&contracts, 1, none, &tried).is_empty());
         assert!(untried_earlier_tiers(&contracts, 0, live, &tried).is_empty());
+
+        // Active cooldowns on earlier-tier instances count as exhausted.
+        let empty: Vec<(Option<String>, Option<String>)> = Vec::new();
+        let cooled = untried_earlier_tiers_with_cooldown(
+            &contracts,
+            1,
+            live,
+            &empty,
+            |contract, account| {
+                contract.model == "neon-model" && matches!(account, "neon-a" | "neon-b")
+            },
+        );
+        assert_eq!(cooled, strings(&["neon-model neon-c"]));
+        let all_cooled =
+            untried_earlier_tiers_with_cooldown(&contracts, 1, live, &empty, |_, _| true);
+        assert!(all_cooled.is_empty());
     }
 
     #[test]

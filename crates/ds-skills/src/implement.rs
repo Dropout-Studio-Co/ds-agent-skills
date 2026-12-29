@@ -3859,12 +3859,27 @@ fn cooldown_command(argv: &[String]) -> u8 {
     }
 }
 
+fn ps_line_is_live_implement(line: &str) -> bool {
+    let trimmed = line.trim();
+    let Some((_pid, rest)) = trimmed.split_once(char::is_whitespace) else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let Some((stat, cmd)) = rest.split_once(char::is_whitespace) else {
+        return false;
+    };
+    if stat.starts_with('Z') || stat.starts_with('z') {
+        return false;
+    }
+    cmd.contains("implement.sh")
+}
+
 fn check_pid_running_implement(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
     let output = Command::new("ps")
-        .args(["-o", "pid=,command=", "-p", &pid.to_string()])
+        .args(["-ww", "-o", "pid=,stat=,command=", "-p", &pid.to_string()])
         .output();
     let Ok(output) = output else {
         return false;
@@ -3873,8 +3888,20 @@ fn check_pid_running_implement(pid: u32) -> bool {
         return false;
     }
     let line = String::from_utf8_lossy(&output.stdout);
-    let trimmed = line.trim();
-    !trimmed.is_empty() && trimmed.contains("implement.sh")
+    ps_line_is_live_implement(&line)
+}
+
+fn is_tainted_outcome_reason(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    [
+        "worktree processes survived",
+        "process reaper could not confirm",
+        "restore to base failed",
+        "reset failed",
+        "ds-skills binary changed",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 fn pidfile_command(argv: &[String]) -> u8 {
@@ -3907,6 +3934,48 @@ fn pidfile_command(argv: &[String]) -> u8 {
                 eprintln!("implement pidfile write: PID and PGID must be positive");
                 return 2;
             }
+            let _guard = match crate::cooldown::acquire_dir_lock(
+                &evid_path.join("impl.pid.lock"),
+                "pidfile",
+            ) {
+                Ok(guard) => guard,
+                Err(problem) => {
+                    eprintln!("implement pidfile write: {problem}");
+                    return 2;
+                }
+            };
+            let target = evid_path.join("impl.pid");
+            match fs::symlink_metadata(&target) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink()
+                        || !meta.file_type().is_file()
+                        || meta.len() > 65536
+                    {
+                        eprintln!("implement pidfile write: impl.pid is not a valid regular file");
+                        return 2;
+                    }
+                    if let Ok(text) = fs::read_to_string(&target)
+                        && let Some(Value::Object(existing)) = pytext::loads(&text)
+                        && let Some(existing_pid) = existing
+                            .get("pid")
+                            .and_then(Value::as_u64)
+                            .and_then(|value| u32::try_from(value).ok())
+                        && existing_pid > 0
+                        && existing_pid != pid
+                        && check_pid_running_implement(existing_pid)
+                    {
+                        eprintln!(
+                            "implement pidfile write: another implement.sh run is active (pid={existing_pid})"
+                        );
+                        return 2;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    eprintln!("implement pidfile write: {error}");
+                    return 2;
+                }
+            }
             let mut obj = Map::new();
             obj.insert("pid".into(), Value::from(pid));
             obj.insert("pgid".into(), Value::from(pgid));
@@ -3926,7 +3995,6 @@ fn pidfile_command(argv: &[String]) -> u8 {
                     }
                 )
             );
-            let target = evid_path.join("impl.pid");
             if let Err(problem) =
                 atomic_write_no_symlink_mode(&target, rendered.as_bytes(), Some(0o600))
             {
@@ -3964,7 +4032,11 @@ fn pidfile_command(argv: &[String]) -> u8 {
                 println!("stale\t-\t-");
                 return 1;
             };
-            let pid = obj.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let pid = obj
+                .get("pid")
+                .and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+                .unwrap_or(0);
             let pgid = obj.get("pgid").and_then(Value::as_u64).unwrap_or(0);
             let step = obj.get("step").and_then(Value::as_str).unwrap_or("-");
             let round = obj.get("round").and_then(Value::as_i64).unwrap_or(0);
@@ -3996,7 +4068,18 @@ fn pidfile_command(argv: &[String]) -> u8 {
                 eprintln!("implement pidfile clear: EVID [--if-pid PID]");
                 return 2;
             }
-            let target = Path::new(evid).join("impl.pid");
+            let evid_path = Path::new(evid);
+            let _guard = match crate::cooldown::acquire_dir_lock(
+                &evid_path.join("impl.pid.lock"),
+                "pidfile",
+            ) {
+                Ok(guard) => guard,
+                Err(problem) => {
+                    eprintln!("implement pidfile clear: {problem}");
+                    return 2;
+                }
+            };
+            let target = evid_path.join("impl.pid");
             let meta = match fs::symlink_metadata(&target) {
                 Ok(meta) => meta,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return 0,
@@ -4009,12 +4092,18 @@ fn pidfile_command(argv: &[String]) -> u8 {
                 eprintln!("implement pidfile clear: impl.pid is not a regular file");
                 return 2;
             }
-            if let Some(expected) = if_pid
-                && let Ok(text) = fs::read_to_string(&target)
-                && let Some(Value::Object(obj)) = pytext::loads(&text)
-                && obj.get("pid").and_then(Value::as_u64) != Some(u64::from(expected))
-            {
-                return 0;
+            if let Some(expected) = if_pid {
+                let Ok(text) = fs::read_to_string(&target) else {
+                    eprintln!("implement pidfile clear: cannot read impl.pid to verify owner");
+                    return 2;
+                };
+                let Some(Value::Object(obj)) = pytext::loads(&text) else {
+                    eprintln!("implement pidfile clear: invalid impl.pid JSON; refusing to clear");
+                    return 2;
+                };
+                if obj.get("pid").and_then(Value::as_u64) != Some(u64::from(expected)) {
+                    return 0;
+                }
             }
             match fs::remove_file(&target) {
                 Ok(()) => 0,
@@ -4037,11 +4126,7 @@ fn pidfile_command(argv: &[String]) -> u8 {
                     return 1;
                 }
             };
-            let last = rows
-                .iter()
-                .rev()
-                .find(|row| row.get("status").and_then(Value::as_str) != Some("start"));
-            let Some(row) = last else {
+            let Some(row) = rows.last() else {
                 println!("status=none");
                 return 1;
             };
@@ -4051,7 +4136,21 @@ fn pidfile_command(argv: &[String]) -> u8 {
                 .unwrap_or("failed");
             let rt = row.get("route").and_then(Value::as_str).unwrap_or("");
             let why = one(row.get("reason").and_then(Value::as_str).unwrap_or(""));
+            if st == "start" {
+                println!(
+                    "status=start route={rt} reason={}",
+                    if why.is_empty() {
+                        "incomplete run"
+                    } else {
+                        why.as_str()
+                    }
+                );
+                return 1;
+            }
             println!("status={st} route={rt} reason={why}");
+            if matches!(st, "failed" | "discarded") && is_tainted_outcome_reason(&why) {
+                return 6;
+            }
             match st {
                 "done" | "discarded" => 0,
                 "escalate" => 5,
@@ -6228,5 +6327,31 @@ mod tests {
             1,
             "a discarded row clears prior fallback justification"
         );
+    }
+
+    #[test]
+    fn ps_line_handles_long_linux_cmdline_and_rejects_zombies() {
+        let long = format!(
+            "12345 S bash /{}/skills/ds-dev-protocol/scripts/implement.sh medium --bootstrap none",
+            "x".repeat(120)
+        );
+        assert!(ps_line_is_live_implement(&long));
+        assert!(!ps_line_is_live_implement(
+            "12345 Z bash /path/to/implement.sh medium"
+        ));
+        assert!(!ps_line_is_live_implement(
+            "12345 Z+ (implement.sh) <defunct>"
+        ));
+        assert!(!ps_line_is_live_implement("12345 S bash /path/to/other.sh"));
+        assert!(is_tainted_outcome_reason("worktree processes survived: 99"));
+        assert!(is_tainted_outcome_reason(
+            "the process reaper could not confirm the worktree is clear"
+        ));
+        assert!(is_tainted_outcome_reason("restore to BASE failed"));
+        assert!(is_tainted_outcome_reason("reset failed"));
+        assert!(is_tainted_outcome_reason(
+            "ds-skills binary changed during run"
+        ));
+        assert!(!is_tainted_outcome_reason("tests failed"));
     }
 }

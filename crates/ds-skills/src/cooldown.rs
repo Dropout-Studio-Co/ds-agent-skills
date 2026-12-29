@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -141,6 +141,11 @@ fn has_standalone_429(text: &str) -> bool {
     })
 }
 
+/// Build the canonical cooldown key for a gate instance.
+pub fn gate_key(driver_kind: &str, model: &str, instance: &str) -> String {
+    format!("gate:{driver_kind}:{model}:{instance}")
+}
+
 /// Validate a cooldown key (`impl:<route>` or `gate:<driver_kind>:<model>:<instance>`).
 pub fn validate_key(key: &str) -> Result<(), String> {
     if key.is_empty() {
@@ -236,10 +241,22 @@ fn check_no_symlink_dir(dir: &Path) -> Result<(), String> {
     }
 }
 
+fn enforce_dir_0700(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|error| {
+            format!("cannot set 0700 permissions on {}: {error}", dir.display())
+        })?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
 fn ensure_dir_0700(dir: &Path) -> Result<(), String> {
     check_no_symlink_dir(dir)?;
     if dir.exists() {
-        return Ok(());
+        return enforce_dir_0700(dir);
     }
     if let Some(parent) = dir.parent()
         && !parent.as_os_str().is_empty()
@@ -253,15 +270,10 @@ fn ensure_dir_0700(dir: &Path) -> Result<(), String> {
         builder.mode(0o700);
     }
     match builder.create(dir) {
-        Ok(()) => {
-            #[cfg(unix)]
-            {
-                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-            }
-            Ok(())
-        }
+        Ok(()) => enforce_dir_0700(dir),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            check_no_symlink_dir(dir)
+            check_no_symlink_dir(dir)?;
+            enforce_dir_0700(dir)
         }
         Err(error) => Err(format!("cannot create {}: {error}", dir.display())),
     }
@@ -286,14 +298,21 @@ fn check_no_symlink_file(path: &Path) -> Result<Option<fs::Metadata>, String> {
     }
 }
 
-struct LockGuard {
+/// Guard for a `mkdir`-based directory lock owned by a unique token.
+pub struct LockGuard {
     dir: PathBuf,
+    owner: String,
 }
 
 impl Drop for LockGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(self.dir.join("pid"));
-        let _ = fs::remove_dir(&self.dir);
+        let pid_path = self.dir.join("pid");
+        if let Ok(text) = fs::read_to_string(&pid_path)
+            && text.trim() == self.owner
+        {
+            let _ = fs::remove_file(&pid_path);
+            let _ = fs::remove_dir(&self.dir);
+        }
     }
 }
 
@@ -310,7 +329,8 @@ fn pid_is_alive(pid: u32) -> bool {
 fn lock_is_stale(lock_dir: &Path) -> bool {
     let pid_path = lock_dir.join("pid");
     if let Ok(text) = fs::read_to_string(&pid_path)
-        && let Ok(pid) = text.trim().parse::<u32>()
+        && let Some(pid_part) = text.trim().split(':').next()
+        && let Ok(pid) = pid_part.parse::<u32>()
         && !pid_is_alive(pid)
     {
         return true;
@@ -325,44 +345,95 @@ fn lock_is_stale(lock_dir: &Path) -> bool {
     false
 }
 
-fn acquire_lock(ledger: &Path) -> Result<LockGuard, String> {
-    let parent = ledger
+fn write_lock_owner(lock_dir: &Path, owner: &str) -> Result<(), String> {
+    let pid_path = lock_dir.join("pid");
+    let mut open = OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        open.mode(0o600);
+    }
+    let mut file = open
+        .open(&pid_path)
+        .map_err(|error| format!("cannot write lock owner {}: {error}", pid_path.display()))?;
+    file.write_all(format!("{owner}\n").as_bytes())
+        .and_then(|()| file.flush())
+        .map_err(|error| format!("cannot write lock owner {}: {error}", pid_path.display()))
+}
+
+/// Acquire an atomic `mkdir` lock with `0700` mode, unique owner token, and
+/// race-safe rename-based stale lock reclamation.
+pub fn acquire_dir_lock(lock_dir: &Path, label: &str) -> Result<LockGuard, String> {
+    let parent = lock_dir
         .parent()
-        .ok_or_else(|| format!("cooldown ledger {} has no parent", ledger.display()))?;
-    ensure_dir_0700(parent)?;
-    let lock_dir = parent.join("quota-cooldowns.lock");
+        .ok_or_else(|| format!("{label} lock {} has no parent", lock_dir.display()))?;
+    let lock_name = lock_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("lock");
     let attempts = LOCK_WAIT_MS / LOCK_POLL_MS;
     for _ in 0..=attempts {
-        match fs::symlink_metadata(&lock_dir) {
+        match fs::symlink_metadata(lock_dir) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(format!("cooldown lock {} is a symlink", lock_dir.display()));
+                return Err(format!("{label} lock {} is a symlink", lock_dir.display()));
             }
             _ => {}
         }
-        match fs::create_dir(&lock_dir) {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            builder.mode(0o700);
+        }
+        match builder.create(lock_dir) {
             Ok(()) => {
-                let _ = fs::write(lock_dir.join("pid"), format!("{}\n", std::process::id()));
-                return Ok(LockGuard { dir: lock_dir });
+                let owner = format!(
+                    "{}:{}",
+                    std::process::id(),
+                    TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+                );
+                if let Err(problem) = write_lock_owner(lock_dir, &owner) {
+                    let _ = fs::remove_dir_all(lock_dir);
+                    return Err(problem);
+                }
+                return Ok(LockGuard {
+                    dir: lock_dir.to_path_buf(),
+                    owner,
+                });
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if lock_is_stale(&lock_dir) {
-                    let _ = fs::remove_dir_all(&lock_dir);
+                if lock_is_stale(lock_dir) {
+                    let reclaimed = parent.join(format!(
+                        "{lock_name}.reclaim.{}.{}",
+                        std::process::id(),
+                        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+                    ));
+                    if fs::rename(lock_dir, &reclaimed).is_ok() {
+                        let _ = fs::remove_dir_all(&reclaimed);
+                    }
                     continue;
                 }
                 std::thread::sleep(Duration::from_millis(LOCK_POLL_MS));
             }
             Err(error) => {
                 return Err(format!(
-                    "cannot acquire cooldown lock {}: {error}",
+                    "cannot acquire {label} lock {}: {error}",
                     lock_dir.display()
                 ));
             }
         }
     }
     Err(format!(
-        "timed out waiting for cooldown lock {}",
+        "timed out waiting for {label} lock {}",
         lock_dir.display()
     ))
+}
+
+fn acquire_lock(ledger: &Path) -> Result<LockGuard, String> {
+    let parent = ledger
+        .parent()
+        .ok_or_else(|| format!("cooldown ledger {} has no parent", ledger.display()))?;
+    ensure_dir_0700(parent)?;
+    acquire_dir_lock(&parent.join("quota-cooldowns.lock"), "cooldown")
 }
 
 fn load_entries(path: &Path, now: i64) -> Result<BTreeMap<String, CooldownEntry>, String> {
@@ -380,13 +451,26 @@ fn load_entries(path: &Path, now: i64) -> Result<BTreeMap<String, CooldownEntry>
         );
         return Ok(BTreeMap::new());
     }
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
         Err(error) => {
             eprintln!("cooldown: cannot read {}: {error}", path.display());
             return Ok(BTreeMap::new());
         }
     };
+    let mut bytes = Vec::new();
+    if let Err(error) = file.take(MAX_LEDGER_BYTES + 1).read_to_end(&mut bytes) {
+        eprintln!("cooldown: cannot read {}: {error}", path.display());
+        return Ok(BTreeMap::new());
+    }
+    if bytes.len() as u64 > MAX_LEDGER_BYTES {
+        eprintln!(
+            "cooldown: {} exceeds {} bytes; ignoring corrupt/oversized ledger",
+            path.display(),
+            MAX_LEDGER_BYTES
+        );
+        return Ok(BTreeMap::new());
+    }
     let Ok(text) = std::str::from_utf8(&bytes) else {
         eprintln!(
             "cooldown: {} is not valid UTF-8; treating as empty",
@@ -739,5 +823,41 @@ mod tests {
         .expect("stale lock reclaimed");
         assert!(!entry.reset_at.is_empty());
         assert!(!lock.exists());
+    }
+
+    #[test]
+    fn lock_guard_drop_preserves_reclaimed_lock_and_tightens_dir_mode() {
+        let t = Temp::new("lockown");
+        let dir = t.path.join("ds-skills");
+        fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        ensure_dir_0700(&dir).unwrap();
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let lock = dir.join("quota-cooldowns.lock");
+        {
+            let guard = acquire_dir_lock(&lock, "cooldown").unwrap();
+            assert!(guard.owner.starts_with(&format!("{}:", std::process::id())));
+            #[cfg(unix)]
+            assert_eq!(
+                fs::metadata(&lock).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            // Simulate another writer replacing the lock owner token.
+            fs::write(lock.join("pid"), "12345:other\n").unwrap();
+        }
+        // Dropping the old guard must NOT delete another owner's lock.
+        assert!(lock.is_dir());
+        assert_eq!(
+            fs::read_to_string(lock.join("pid")).unwrap(),
+            "12345:other\n"
+        );
+        fs::remove_dir_all(&lock).unwrap();
     }
 }
