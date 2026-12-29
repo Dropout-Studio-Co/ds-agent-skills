@@ -590,12 +590,32 @@ const DOCS_ONLY_ALLOWLIST: [&str; 3] = [
     "docs/architecture/rendering-strategy.md",
 ];
 
+const DOCS_ONLY_UPDATES_FRAGMENTS_PREFIX: &str = "docs/updates/fragments/";
+
 fn is_docs_only_mode(mode: &str) -> bool {
     matches!(mode, "100644" | "000000")
 }
 
+/// Allow only direct, non-hidden `.md` files under `docs/updates/fragments/`,
+/// rejecting nested paths, path traversal, blank stems and control characters.
+fn is_updates_fragment_path(path: &str) -> bool {
+    let Some(filename) = path.strip_prefix(DOCS_ONLY_UPDATES_FRAGMENTS_PREFIX) else {
+        return false;
+    };
+    let Some(stem) = filename.strip_suffix(".md") else {
+        return false;
+    };
+    !stem.is_empty()
+        && !stem.trim().is_empty()
+        && !filename.starts_with('.')
+        && !filename.contains('/')
+        && !filename.contains('\\')
+        && !filename.contains("..")
+        && !filename.bytes().any(|byte| byte <= 0x1f || byte == 0x7f)
+}
+
 fn is_docs_only_path(path: &str) -> bool {
-    DOCS_ONLY_ALLOWLIST.contains(&path)
+    (DOCS_ONLY_ALLOWLIST.contains(&path) || is_updates_fragment_path(path))
         && !implement::is_lockfile(path)
         && !implement::is_package_manifest(path)
         && !implement::is_agent_config(path)
@@ -608,7 +628,7 @@ fn entry_modes_regular(entry: Option<&TreeDiffEntry>) -> bool {
 
 /// Verify the post-`G` first-parent spine ending at `key` consists strictly of
 /// 2-parent merges of `origin/<base>`, with every merge-resolution delta staying
-/// inside [`DOCS_ONLY_ALLOWLIST`] and regular file modes.
+/// inside [`is_docs_only_path`] and regular file modes.
 fn verify_docs_only_merge_history(
     g: &str,
     key: &str,
@@ -3022,6 +3042,9 @@ mod tests {
     fn docs_only_allowlist_and_mode_checks_fail_closed() {
         for allowed in [
             "docs/updates.md",
+            "docs/updates/fragments/2026-12-30-feat-allowlist.md",
+            "docs/updates/fragments/pr-144.md",
+            "docs/updates/fragments/v1.2-notes.md",
             "docs/architecture/rendering-route-inventory.json",
             "docs/architecture/rendering-strategy.md",
         ] {
@@ -3035,6 +3058,25 @@ mod tests {
             "AGENTS.md",
             ".github/workflows/ci.yml",
             "docs/updates.md/../src/app.ts",
+            "docs/updates/fragments/",
+            "docs/updates/fragments/.md",
+            "docs/updates/fragments/   .md",
+            "docs/updates/fragments/.hidden.md",
+            "docs/updates/fragments/..md",
+            "docs/updates/fragments/a..b.md",
+            "docs/updates/fragments/slug.txt",
+            "docs/updates/fragments/slug.MD",
+            "docs/updates/fragments/slug.md.bak",
+            "docs/updates/fragments/slug.md/",
+            "docs/updates/fragments/nested/slug.md",
+            "docs/updates/fragments/../updates.md",
+            "docs/updates/fragments/a/../b.md",
+            "docs/updates/fragments/..\\updates.md",
+            "docs/updates/fragments/AGENTS.md",
+            "docs/updates/fragments/CLAUDE.md",
+            "docs/updates/fragments/bad\nname.md",
+            "./docs/updates/fragments/slug.md",
+            "/docs/updates/fragments/slug.md",
         ] {
             assert!(!is_docs_only_path(rejected), "{rejected}");
         }

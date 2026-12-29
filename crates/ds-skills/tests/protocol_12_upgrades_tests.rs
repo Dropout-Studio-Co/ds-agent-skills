@@ -348,6 +348,38 @@ fn ac1_docs_only_merge_carry_passes_and_is_idempotent() {
 }
 
 #[test]
+fn ac1_docs_only_merge_carry_allows_updates_fragments_and_rejects_nested_or_non_md() {
+    let (t, r, ev, g) = ac1_fx("ac1-frag-ok");
+    merge_docs(&r);
+    wr(
+        &r.join("docs/updates/fragments/2026-12-30-feat-x.md"),
+        "- feat x\n",
+    );
+    let h = commit(&r, "merge-frag");
+    let want = format!("CARRY review {g} -> {h} (docs-only-merge)");
+    let out = pm_ev(&ev, &h, &["--no-log-carry"], &r, &t);
+    assert!(
+        out.contains(&want) && !out.lines().any(|l| l.starts_with("FAIL ")),
+        "{out}"
+    );
+
+    for (tag, bad_path) in [
+        ("frag-nested", "docs/updates/fragments/sub/bad.md"),
+        ("frag-non-md", "docs/updates/fragments/bad.txt"),
+    ] {
+        let (t, r, ev, _) = ac1_fx(tag);
+        merge_docs(&r);
+        wr(&r.join(bad_path), "bad\n");
+        let h = commit(&r, "merge-bad-frag");
+        let out = pm_ev(&ev, &h, &["--no-log-carry"], &r, &t);
+        assert!(
+            out.lines().any(|l| l.starts_with("FAIL ")) && !out.contains("(docs-only-merge)"),
+            "{tag}: {out}"
+        );
+    }
+}
+
+#[test]
 fn ac1_docs_only_merge_carry_fails_closed_on_code_symlink_exec_non_merge_and_post_g_impl() {
     let cases: &[&str] = &[
         "code",
