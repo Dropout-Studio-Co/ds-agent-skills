@@ -1405,18 +1405,20 @@ fn usage_limit_tried(
 }
 
 /// The live instances of every tier before `hit_idx` that have not logged
-/// `usage_limit` for this `(gate, key)` since the last `ok` row.
-fn untried_earlier_tiers(
+/// `usage_limit` for this `(gate, key)` since the last `ok` row and are not
+/// currently in active cooldown.
+fn untried_earlier_tiers_with_cooldown(
     contracts: &[routing::Contract],
     hit_idx: usize,
     live_for: impl Fn(&str) -> Vec<String>,
     tried: &[(Option<String>, Option<String>)],
+    is_cooled: impl Fn(&routing::Contract, &str) -> bool,
 ) -> Vec<String> {
     let mut untried: Vec<String> = Vec::new();
     for earlier in contracts.iter().take(hit_idx) {
         for account in live_for(&earlier.route) {
             let pair = (Some(earlier.model.clone()), Some(account.clone()));
-            if !tried.iter().any(|known| known == &pair) {
+            if !tried.iter().any(|known| known == &pair) && !is_cooled(earlier, &account) {
                 let label = format!("{} {account}", earlier.model);
                 if !untried.contains(&label) {
                     untried.push(label);
@@ -1425,6 +1427,18 @@ fn untried_earlier_tiers(
         }
     }
     untried
+}
+
+/// The live instances of every tier before `hit_idx` that have not logged
+/// `usage_limit` for this `(gate, key)` since the last `ok` row.
+#[cfg(test)]
+fn untried_earlier_tiers(
+    contracts: &[routing::Contract],
+    hit_idx: usize,
+    live_for: impl Fn(&str) -> Vec<String>,
+    tried: &[(Option<String>, Option<String>)],
+) -> Vec<String> {
+    untried_earlier_tiers_with_cooldown(contracts, hit_idx, live_for, tried, |_, _| false)
 }
 
 /// Every effort an active route of `gate` may verify for `tier` (in contract
@@ -2237,6 +2251,18 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
             .iter()
             .any(|pattern| meta_lower.contains(pattern) || notice_lower.contains(pattern))
     {
+        if !driver_kind.is_empty()
+            && !model.is_empty()
+            && !instance_text.is_empty()
+            && live.iter().any(|account| account == instance_text)
+            && model_text == model
+        {
+            crate::cooldown::set_best_effort(
+                &crate::cooldown::gate_key(&driver_kind, &model, instance_text),
+                "usage_limit",
+                Some(&format!("{} {}", info.meta, info.notice)),
+            );
+        }
         let mut tried = usage_limit_tried(rows, state.last_ok, &gate, &log.args.key);
         tried.push((
             Some(info.model.as_str().unwrap_or("").to_string()),
@@ -2246,9 +2272,15 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
         for contract in &contracts {
             for account in live_for(&contract.route) {
                 let pair = (Some(contract.model.clone()), Some(account.clone()));
-                if !tried.contains(&pair) {
-                    rest.push((contract.model.clone(), account));
+                if tried.contains(&pair) {
+                    continue;
                 }
+                let cd_key =
+                    crate::cooldown::gate_key(&contract.driver_kind, &contract.model, &account);
+                if matches!(crate::cooldown::check(&cd_key, false), Ok(Some(_))) {
+                    continue;
+                }
+                rest.push((contract.model.clone(), account));
             }
         }
         let Some(next) = rest.first() else {
@@ -2443,7 +2475,17 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
     };
     if hit_idx > 0 {
         let tried = usage_limit_tried(rows, state.last_ok, &gate, &log.args.key);
-        let untried = untried_earlier_tiers(&contracts, hit_idx, live_for, &tried);
+        let untried = untried_earlier_tiers_with_cooldown(
+            &contracts,
+            hit_idx,
+            live_for,
+            &tried,
+            |contract, account| {
+                let cd_key =
+                    crate::cooldown::gate_key(&contract.driver_kind, &contract.model, account);
+                matches!(crate::cooldown::check(&cd_key, false), Ok(Some(_)))
+            },
+        );
         if !untried.is_empty() {
             stop!(
                 2,
@@ -2526,38 +2568,15 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
             _ => payload,
         }
     };
-    let schema_name = if gate == "plan" {
-        "plan-schema.json"
-    } else {
-        "review-schema.json"
-    };
-    let schema_path = skill_dir.join(schema_name);
-    let schema = match fs::read(&schema_path) {
-        Ok(bytes) => {
-            let text = String::from_utf8_lossy(&bytes);
-            match pytext::loads_message(&text) {
-                Ok(schema) => schema,
-                Err(problem) => stop!(
-                    2,
-                    with_obs(vec![(
-                        "reason",
-                        format!("gate schema unavailable: {problem}"),
-                    )])
-                ),
-            }
-        }
-        Err(error) => {
-            stop!(
-                2,
-                with_obs(vec![(
-                    "reason",
-                    format!(
-                        "gate schema unavailable: {}",
-                        pytext::os_error(&error, &schema_path)
-                    ),
-                )])
-            );
-        }
+    let schema = match load_gate_schema(skill_dir, &gate) {
+        Ok(schema) => schema,
+        Err(problem) => stop!(
+            2,
+            with_obs(vec![(
+                "reason",
+                format!("gate schema unavailable: {problem}")
+            )])
+        ),
     };
     let problem = validate(&schema, &payload, "$");
     if !problem.is_empty() {
@@ -3528,6 +3547,34 @@ fn verify_check_packet_effort(
     )
 }
 
+fn load_gate_schema(skill_dir: &Path, gate: &str) -> Result<Value, String> {
+    let schema_name = if gate == "plan" {
+        "plan-schema.json"
+    } else {
+        "review-schema.json"
+    };
+    let schema_path = skill_dir.join(schema_name);
+    let meta = fs::symlink_metadata(&schema_path)
+        .map_err(|error| pytext::os_error(&error, &schema_path))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!("{} is not a regular file", schema_path.display()));
+    }
+    if meta.len() > 256 * 1024 {
+        return Err(format!(
+            "{} is larger than 262144 bytes",
+            schema_path.display()
+        ));
+    }
+    let bytes = fs::read(&schema_path).map_err(|error| pytext::os_error(&error, &schema_path))?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| format!("{} is not valid UTF-8", schema_path.display()))?;
+    let schema = pytext::loads_message(text)?;
+    if !schema.is_object() {
+        return Err(format!("{} must be a JSON object", schema_path.display()));
+    }
+    Ok(schema)
+}
+
 fn dispatch_args_cli(skill_dir: &Path, argv: &[String]) -> u8 {
     macro_rules! die {
         ($($arg:tt)*) => {{
@@ -3541,6 +3588,7 @@ fn dispatch_args_cli(skill_dir: &Path, argv: &[String]) -> u8 {
     let mut key = String::new();
     let mut high_effort = String::new();
     let mut ui = false;
+    let mut ignore_cooldowns = false;
     let mut parent_instance = String::new();
     let mut slot: Option<usize> = None;
     let mut caps_file = String::new();
@@ -3592,6 +3640,12 @@ fn dispatch_args_cli(skill_dir: &Path, argv: &[String]) -> u8 {
                     die!("--ui does not take a value");
                 }
                 ui = true;
+            }
+            "--ignore-cooldowns" => {
+                if inline.is_some() {
+                    die!("--ignore-cooldowns does not take a value");
+                }
+                ignore_cooldowns = true;
             }
             "--parent-instance" => {
                 parent_instance = match value(&mut index) {
@@ -3725,7 +3779,13 @@ fn dispatch_args_cli(skill_dir: &Path, argv: &[String]) -> u8 {
         Ok(contracts) => contracts,
         Err(problem) => die!("{problem}"),
     };
+    let schema = match load_gate_schema(skill_dir, &gate) {
+        Ok(schema) => schema,
+        Err(problem) => die!("gate schema unavailable: {problem}"),
+    };
     let tried = usage_limit_tried(&state.rows, state.last_ok, &gate, &key);
+    let ignore_cd = crate::cooldown::is_ignored(ignore_cooldowns);
+    let mut cooled: Vec<String> = Vec::new();
     let use_count = |model: &str, instance: &str| -> usize {
         state
             .rows
@@ -3743,16 +3803,28 @@ fn dispatch_args_cli(skill_dir: &Path, argv: &[String]) -> u8 {
         if live.is_empty() {
             continue;
         }
-        let mut available: Vec<(usize, String)> = live
-            .into_iter()
-            .enumerate()
-            .filter(|(_, instance)| {
-                !tried.iter().any(|(model, account)| {
-                    model.as_deref() == Some(contract.model.as_str())
-                        && account.as_deref() == Some(instance.as_str())
-                })
-            })
-            .collect();
+        let mut available: Vec<(usize, String)> = Vec::new();
+        for (original, instance) in live.into_iter().enumerate() {
+            if tried.iter().any(|(model, account)| {
+                model.as_deref() == Some(contract.model.as_str())
+                    && account.as_deref() == Some(instance.as_str())
+            }) {
+                continue;
+            }
+            if !ignore_cd {
+                let cd_key =
+                    crate::cooldown::gate_key(&contract.driver_kind, &contract.model, &instance);
+                match crate::cooldown::check(&cd_key, false) {
+                    Ok(Some(entry)) => {
+                        cooled.push(format!("{cd_key} reset_at={}", entry.reset_at));
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(problem) => die!("{problem}"),
+                }
+            }
+            available.push((original, instance));
+        }
         if available.is_empty() {
             continue;
         }
@@ -3769,7 +3841,14 @@ fn dispatch_args_cli(skill_dir: &Path, argv: &[String]) -> u8 {
         break;
     }
     let Some((idx, contract, instance)) = selected else {
-        eprintln!("gate dispatch-args: every live instance is exhausted for {gate}");
+        if cooled.is_empty() {
+            eprintln!("gate dispatch-args: every live instance is exhausted for {gate}");
+        } else {
+            eprintln!(
+                "gate dispatch-args: every live instance is exhausted for {gate} ({})",
+                cooled.join(", ")
+            );
+        }
         return 3;
     };
     let effort = match routing::effort_for(
@@ -3807,6 +3886,7 @@ fn dispatch_args_cli(skill_dir: &Path, argv: &[String]) -> u8 {
         ),
     );
     out.insert("fallback".into(), Value::Bool(idx > 0));
+    out.insert("outputSchema".into(), schema);
     println!(
         "{}",
         pyjson::dumps(&Value::Object(out), &DumpOpts::default())
@@ -5245,6 +5325,22 @@ mod tests {
         let none = |_route: &str| -> Vec<String> { Vec::new() };
         assert!(untried_earlier_tiers(&contracts, 1, none, &tried).is_empty());
         assert!(untried_earlier_tiers(&contracts, 0, live, &tried).is_empty());
+
+        // Active cooldowns on earlier-tier instances count as exhausted.
+        let empty: Vec<(Option<String>, Option<String>)> = Vec::new();
+        let cooled = untried_earlier_tiers_with_cooldown(
+            &contracts,
+            1,
+            live,
+            &empty,
+            |contract, account| {
+                contract.model == "neon-model" && matches!(account, "neon-a" | "neon-b")
+            },
+        );
+        assert_eq!(cooled, strings(&["neon-model neon-c"]));
+        let all_cooled =
+            untried_earlier_tiers_with_cooldown(&contracts, 1, live, &empty, |_, _| true);
+        assert!(all_cooled.is_empty());
     }
 
     #[test]

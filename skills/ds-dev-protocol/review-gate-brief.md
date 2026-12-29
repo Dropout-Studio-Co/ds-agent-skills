@@ -17,7 +17,8 @@ UI and modularity, where the change touches them:
 - intrinsic responsive reflow, safe areas and zoom;
 - semantic markup, keyboard operability, ARIA, contrast and reduced-motion accessibility;
 - design-system token and primitive reuse;
-- modular file and component decomposition.
+- modular file and component decomposition;
+- ban inverted elevation (`surface-2` controls on lighter `surface-3` cards) and require inspecting or requesting a visual reference before coding bespoke chrome.
 
 For review and security: also check the claimed tier and effort against the diff. If the diff touches auth, sessions, permissions, tenancy, payments, billing, webhooks, money, inventory, migrations, stored data, secrets, CI/CD, deploy, infrastructure or legal text, the tier must be High; any behavior change rules out Low. An under-classified tier is an important finding. Verify the packet's `Effort:` header (`Effort: medium`, `Effort: high`, or `Effort: high (<tags>)`), when present, against the diff; when the task required a high-effort trigger such as `diff-large`, `contract-or-guard`, `ui-overhaul`, `attack-surface` or a reactive round but the run is `medium`, flag the missed required high-effort trigger as an important finding.
 

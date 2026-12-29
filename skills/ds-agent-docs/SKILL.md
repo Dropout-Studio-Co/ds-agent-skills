@@ -51,6 +51,9 @@ Inspect `delivery`, `context_load`, `import`, `references`, `structure`, `hygien
 - `docs_health` summarises human doc counts by role, total doc size, `nested_readmes`,
   `orphaned_docs` (unlinked editable guides), and `stale_candidates` (editable docs whose
   directory or repo accumulated significant code commits since the doc was last updated).
+- **Inventory drift checks:** during repo audits, cross-check route inventories
+  (`rendering-route-inventory.json`) and data-export table inventories
+  (`data-export-inventory.ts`) against live routes and tables when present.
 
 The audit, the step 2 `ds-agent-docs collect` and both step 2 `git log` commands are read-only and
 independent. Launch all four in parallel shell calls and read every result before classifying.

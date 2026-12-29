@@ -108,6 +108,7 @@ loaded/fallback metrics → optical sizing → measured loading/shift/payload �
 - Handle platform viewport geometry, system bars, safe areas, soft keyboards/IME, and overscan margins using the target
   platform's native primitives in [`references/platforms.md`](references/platforms.md), and match native input semantics (types,
   keyboards, autocomplete) to field meaning.
+- **Sticky mobile bottom CTA exclusion:** never mount persistent mobile bottom CTA bars on routes that already expose inline hero CTAs (`/`), or card CTAs (`/pricing`).
 
 ## Interaction, preferences, and motion
 

@@ -30,6 +30,7 @@
 pub const CONTRACT: u32 = 8;
 
 pub mod conductor;
+pub mod cooldown;
 pub mod depup;
 pub mod evals;
 pub mod gate;
