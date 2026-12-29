@@ -9,9 +9,8 @@ use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
 
@@ -23,7 +22,6 @@ const MAX_LEDGER_BYTES: u64 = 256 * 1024;
 const MIN_COOLDOWN_SECS: i64 = 60;
 const MAX_COOLDOWN_SECS: i64 = 86_400;
 const DEFAULT_COOLDOWN_SECS: i64 = 900;
-const LOCK_STALE_SECS: u64 = 30;
 const LOCK_WAIT_MS: u64 = 2_000;
 const LOCK_POLL_MS: u64 = 20;
 
@@ -298,134 +296,137 @@ fn check_no_symlink_file(path: &Path) -> Result<Option<fs::Metadata>, String> {
     }
 }
 
-/// Guard for a `mkdir`-based directory lock owned by a unique token.
+/// Guard for an OS kernel advisory file lock (`File::try_lock`).
+///
+/// Dropping the inner file handle releases the lock atomically without unlinking
+/// the lock file, avoiding stale-lock unlink/reclaim TOCTOU races.
 pub struct LockGuard {
-    dir: PathBuf,
-    owner: String,
+    _file: fs::File,
 }
 
-impl Drop for LockGuard {
-    fn drop(&mut self) {
-        let pid_path = self.dir.join("pid");
-        if let Ok(text) = fs::read_to_string(&pid_path)
-            && text.trim() == self.owner
-        {
-            let _ = fs::remove_file(&pid_path);
-            let _ = fs::remove_dir(&self.dir);
+fn remove_legacy_lock_dir(lock_path: &Path) -> Result<(), String> {
+    let parent = lock_path
+        .parent()
+        .ok_or_else(|| format!("lock {} has no parent", lock_path.display()))?;
+    let name = lock_path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("lock");
+    let aside = parent.join(format!(
+        ".{name}.legacy.{}.{}",
+        std::process::id(),
+        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    match fs::rename(lock_path, &aside) {
+        Ok(()) => {
+            let _ = fs::remove_dir_all(&aside);
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "cannot replace legacy lock directory {}: {error}",
+            lock_path.display()
+        )),
+    }
+}
+
+fn open_lock_file(lock_path: &Path, label: &str) -> Result<fs::File, String> {
+    match fs::symlink_metadata(lock_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!("{label} lock {} is a symlink", lock_path.display()));
+        }
+        Ok(meta) if meta.file_type().is_dir() => {
+            remove_legacy_lock_dir(lock_path)?;
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(format!(
+                "{label} lock {} is not a regular file",
+                lock_path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect {label} lock {}: {error}",
+                lock_path.display()
+            ));
         }
     }
-}
-
-fn pid_is_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .output()
-        .is_ok_and(|output| output.status.success())
-}
-
-fn lock_is_stale(lock_dir: &Path) -> bool {
-    let pid_path = lock_dir.join("pid");
-    if let Ok(text) = fs::read_to_string(&pid_path)
-        && let Some(pid_part) = text.trim().split(':').next()
-        && let Ok(pid) = pid_part.parse::<u32>()
-        && !pid_is_alive(pid)
-    {
-        return true;
-    }
-    if let Ok(meta) = fs::symlink_metadata(lock_dir)
-        && let Ok(modified) = meta.modified()
-        && let Ok(age) = SystemTime::now().duration_since(modified)
-        && age >= Duration::from_secs(LOCK_STALE_SECS)
-    {
-        return true;
-    }
-    false
-}
-
-fn write_lock_owner(lock_dir: &Path, owner: &str) -> Result<(), String> {
-    let pid_path = lock_dir.join("pid");
     let mut open = OpenOptions::new();
-    open.write(true).create_new(true);
+    open.read(true).write(true).create(true);
     #[cfg(unix)]
     {
         open.mode(0o600);
     }
-    let mut file = open
-        .open(&pid_path)
-        .map_err(|error| format!("cannot write lock owner {}: {error}", pid_path.display()))?;
-    file.write_all(format!("{owner}\n").as_bytes())
-        .and_then(|()| file.flush())
-        .map_err(|error| format!("cannot write lock owner {}: {error}", pid_path.display()))
+    let file = open
+        .open(lock_path)
+        .map_err(|error| format!("cannot open {label} lock {}: {error}", lock_path.display()))?;
+    let path_meta = fs::symlink_metadata(lock_path).map_err(|error| {
+        format!(
+            "cannot inspect {label} lock {}: {error}",
+            lock_path.display()
+        )
+    })?;
+    if path_meta.file_type().is_symlink() || !path_meta.file_type().is_file() {
+        return Err(format!(
+            "{label} lock {} is not a regular file",
+            lock_path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let file_meta = file.metadata().map_err(|error| {
+            format!(
+                "cannot inspect {label} lock handle {}: {error}",
+                lock_path.display()
+            )
+        })?;
+        if file_meta.dev() != path_meta.dev() || file_meta.ino() != path_meta.ino() {
+            return Err(format!(
+                "{label} lock {} changed during open",
+                lock_path.display()
+            ));
+        }
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    Ok(file)
 }
 
-/// Acquire an atomic `mkdir` lock with `0700` mode, unique owner token, and
-/// race-safe rename-based stale lock reclamation.
-pub fn acquire_dir_lock(lock_dir: &Path, label: &str) -> Result<LockGuard, String> {
-    let parent = lock_dir
-        .parent()
-        .ok_or_else(|| format!("{label} lock {} has no parent", lock_dir.display()))?;
-    let lock_name = lock_dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("lock");
-    let attempts = LOCK_WAIT_MS / LOCK_POLL_MS;
-    for _ in 0..=attempts {
-        match fs::symlink_metadata(lock_dir) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(format!("{label} lock {} is a symlink", lock_dir.display()));
-            }
-            _ => {}
-        }
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            builder.mode(0o700);
-        }
-        match builder.create(lock_dir) {
-            Ok(()) => {
-                let owner = format!(
-                    "{}:{}",
-                    std::process::id(),
-                    TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-                );
-                if let Err(problem) = write_lock_owner(lock_dir, &owner) {
-                    let _ = fs::remove_dir_all(lock_dir);
-                    return Err(problem);
-                }
-                return Ok(LockGuard {
-                    dir: lock_dir.to_path_buf(),
-                    owner,
-                });
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if lock_is_stale(lock_dir) {
-                    let reclaimed = parent.join(format!(
-                        "{lock_name}.reclaim.{}.{}",
-                        std::process::id(),
-                        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+/// Acquire an OS kernel advisory file lock (`File::try_lock`) with `0600` mode
+/// on Unix, symlink refusal, and legacy lock-directory migration.
+pub fn acquire_dir_lock(lock_path: &Path, label: &str) -> Result<LockGuard, String> {
+    acquire_file_lock_with_timeout(lock_path, label, Duration::from_millis(LOCK_WAIT_MS))
+}
+
+fn acquire_file_lock_with_timeout(
+    lock_path: &Path,
+    label: &str,
+    timeout: Duration,
+) -> Result<LockGuard, String> {
+    let deadline = Instant::now() + timeout;
+    let file = open_lock_file(lock_path, label)?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(LockGuard { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "timed out waiting for {label} lock {}",
+                        lock_path.display()
                     ));
-                    if fs::rename(lock_dir, &reclaimed).is_ok() {
-                        let _ = fs::remove_dir_all(&reclaimed);
-                    }
-                    continue;
                 }
                 std::thread::sleep(Duration::from_millis(LOCK_POLL_MS));
             }
-            Err(error) => {
+            Err(std::fs::TryLockError::Error(error)) => {
                 return Err(format!(
                     "cannot acquire {label} lock {}: {error}",
-                    lock_dir.display()
+                    lock_path.display()
                 ));
             }
         }
     }
-    Err(format!(
-        "timed out waiting for {label} lock {}",
-        lock_dir.display()
-    ))
 }
 
 fn acquire_lock(ledger: &Path) -> Result<LockGuard, String> {
@@ -808,8 +809,16 @@ mod tests {
             fs::remove_file(&ledger).unwrap();
         }
 
-        // Stale PID lock is reclaimed automatically.
         let lock = dir.join("quota-cooldowns.lock");
+        // Symlink lock file is refused.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, &lock).unwrap();
+            assert!(acquire_dir_lock(&lock, "cooldown").is_err());
+            fs::remove_file(&lock).unwrap();
+        }
+
+        // Legacy lock directory is replaced cleanly by a regular 0600 lock file.
         fs::create_dir_all(&lock).unwrap();
         fs::write(lock.join("pid"), "999999\n").unwrap();
         let entry = set_at(
@@ -820,13 +829,18 @@ mod tests {
             Some(300),
             now_epoch(),
         )
-        .expect("stale lock reclaimed");
+        .expect("legacy lock directory migrated");
         assert!(!entry.reset_at.is_empty());
-        assert!(!lock.exists());
+        assert!(lock.is_file());
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&lock).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]
-    fn lock_guard_drop_preserves_reclaimed_lock_and_tightens_dir_mode() {
+    fn advisory_file_lock_contends_and_tightens_dir_mode() {
         let t = Temp::new("lockown");
         let dir = t.path.join("ds-skills");
         fs::create_dir_all(&dir).unwrap();
@@ -841,23 +855,35 @@ mod tests {
             0o700
         );
         let lock = dir.join("quota-cooldowns.lock");
-        {
-            let guard = acquire_dir_lock(&lock, "cooldown").unwrap();
-            assert!(guard.owner.starts_with(&format!("{}:", std::process::id())));
-            #[cfg(unix)]
-            assert_eq!(
-                fs::metadata(&lock).unwrap().permissions().mode() & 0o777,
-                0o700
-            );
-            // Simulate another writer replacing the lock owner token.
-            fs::write(lock.join("pid"), "12345:other\n").unwrap();
-        }
-        // Dropping the old guard must NOT delete another owner's lock.
-        assert!(lock.is_dir());
+        let guard = acquire_dir_lock(&lock, "cooldown").unwrap();
+        #[cfg(unix)]
         assert_eq!(
-            fs::read_to_string(lock.join("pid")).unwrap(),
-            "12345:other\n"
+            fs::metadata(&lock).unwrap().permissions().mode() & 0o777,
+            0o600
         );
-        fs::remove_dir_all(&lock).unwrap();
+        // Second acquisition times out while the first guard holds the OS lock.
+        let err = acquire_file_lock_with_timeout(&lock, "cooldown", Duration::from_millis(60))
+            .err()
+            .expect("second lock must block");
+        assert!(err.contains("timed out"), "{err}");
+
+        // A waiting thread acquires only after the guard is dropped.
+        let lock_clone = lock.clone();
+        let acquired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let acquired_clone = std::sync::Arc::clone(&acquired);
+        let waiter = std::thread::spawn(move || {
+            let _second = acquire_dir_lock(&lock_clone, "cooldown").expect("waiter acquires");
+            acquired_clone.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            !acquired.load(Ordering::SeqCst),
+            "waiter must not acquire while guard is held"
+        );
+        drop(guard);
+        waiter.join().unwrap();
+        assert!(acquired.load(Ordering::SeqCst));
+        // Dropping the guard preserves the lock file (no unlink TOCTOU).
+        assert!(lock.is_file());
     }
 }

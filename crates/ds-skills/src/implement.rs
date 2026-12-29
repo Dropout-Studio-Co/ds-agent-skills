@@ -3904,14 +3904,52 @@ fn is_tainted_outcome_reason(reason: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+const MAX_PIDFILE_BYTES: u64 = 65536;
+
+fn read_pidfile_bounded(path: &Path) -> Result<String, &'static str> {
+    use std::io::Read;
+    let file = fs::File::open(path).map_err(|_| "cannot read impl.pid to verify owner")?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PIDFILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "cannot read impl.pid to verify owner")?;
+    if bytes.len() as u64 > MAX_PIDFILE_BYTES {
+        return Err("impl.pid exceeds 65536 bytes");
+    }
+    String::from_utf8(bytes).map_err(|_| "invalid impl.pid UTF-8")
+}
+
 fn pidfile_command(argv: &[String]) -> u8 {
     let sub = argv.first().map(String::as_str).unwrap_or("");
     let rest = argv.get(1..).unwrap_or_default();
     match sub {
         "write" => {
-            let [evid, pid_s, pgid_s, step, round_s, worktree, log] = rest else {
-                eprintln!("implement pidfile write: EVID PID PGID STEP ROUND WORKTREE LOG");
-                return 2;
+            let ([evid, pid_s, pgid_s, step, round_s, worktree, log], handoff_pid) = match rest {
+                [evid, pid_s, pgid_s, step, round_s, worktree, log] => {
+                    ([evid, pid_s, pgid_s, step, round_s, worktree, log], None)
+                }
+                [evid, pid_s, pgid_s, step, round_s, worktree, log, flag, hp]
+                    if flag == "--handoff-pid" =>
+                {
+                    let Ok(parsed) = hp.parse::<u32>() else {
+                        eprintln!("implement pidfile write: invalid --handoff-pid");
+                        return 2;
+                    };
+                    if parsed == 0 {
+                        eprintln!("implement pidfile write: --handoff-pid must be positive");
+                        return 2;
+                    }
+                    (
+                        [evid, pid_s, pgid_s, step, round_s, worktree, log],
+                        Some(parsed),
+                    )
+                }
+                _ => {
+                    eprintln!(
+                        "implement pidfile write: EVID PID PGID STEP ROUND WORKTREE LOG [--handoff-pid PID]"
+                    );
+                    return 2;
+                }
             };
             let evid_path = Path::new(evid);
             if !evid_path.is_dir() {
@@ -3949,17 +3987,25 @@ fn pidfile_command(argv: &[String]) -> u8 {
                 Ok(meta) => {
                     if meta.file_type().is_symlink()
                         || !meta.file_type().is_file()
-                        || meta.len() > 65536
+                        || meta.len() > MAX_PIDFILE_BYTES
                     {
                         eprintln!("implement pidfile write: impl.pid is not a valid regular file");
                         return 2;
                     }
-                    if let Ok(text) = fs::read_to_string(&target)
-                        && let Some(Value::Object(existing)) = pytext::loads(&text)
-                        && let Some(existing_pid) = existing
-                            .get("pid")
-                            .and_then(Value::as_u64)
-                            .and_then(|value| u32::try_from(value).ok())
+                    let existing_pid = read_pidfile_bounded(&target)
+                        .ok()
+                        .and_then(|text| pytext::loads(&text))
+                        .and_then(|value| value.as_object().cloned())
+                        .and_then(|existing| existing.get("pid").and_then(Value::as_u64))
+                        .and_then(|value| u32::try_from(value).ok());
+                    if let Some(expected_owner) = handoff_pid {
+                        if existing_pid != Some(expected_owner) && existing_pid != Some(pid) {
+                            eprintln!(
+                                "implement pidfile write: handoff owner mismatch (expected {expected_owner}, got {existing_pid:?})"
+                            );
+                            return 2;
+                        }
+                    } else if let Some(existing_pid) = existing_pid
                         && existing_pid > 0
                         && existing_pid != pid
                         && check_pid_running_implement(existing_pid)
@@ -3970,7 +4016,14 @@ fn pidfile_command(argv: &[String]) -> u8 {
                         return 2;
                     }
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if let Some(expected_owner) = handoff_pid {
+                        eprintln!(
+                            "implement pidfile write: handoff owner {expected_owner} is not holding impl.pid"
+                        );
+                        return 2;
+                    }
+                }
                 Err(error) => {
                     eprintln!("implement pidfile write: {error}");
                     return 2;
@@ -4093,9 +4146,16 @@ fn pidfile_command(argv: &[String]) -> u8 {
                 return 2;
             }
             if let Some(expected) = if_pid {
-                let Ok(text) = fs::read_to_string(&target) else {
-                    eprintln!("implement pidfile clear: cannot read impl.pid to verify owner");
+                if meta.len() > MAX_PIDFILE_BYTES {
+                    eprintln!("implement pidfile clear: impl.pid exceeds 65536 bytes");
                     return 2;
+                }
+                let text = match read_pidfile_bounded(&target) {
+                    Ok(text) => text,
+                    Err(problem) => {
+                        eprintln!("implement pidfile clear: {problem}");
+                        return 2;
+                    }
                 };
                 let Some(Value::Object(obj)) = pytext::loads(&text) else {
                     eprintln!("implement pidfile clear: invalid impl.pid JSON; refusing to clear");

@@ -574,6 +574,126 @@ fn fix_r1_pidfile_outcome_and_clear_fail_closed() {
     wr(&pf, "{bad");
     ec(im(&["pidfile", "clear", ev.s(), "--if-pid", "1"]), 2);
     assert!(pf.exists());
+    // Oversized impl.pid fails closed on clear --if-pid without deleting it.
+    wr(
+        &pf,
+        &format!("{{\"pid\":1,\"pad\":\"{}\"}}", "x".repeat(70_000)),
+    );
+    ec(im(&["pidfile", "clear", ev.s(), "--if-pid", "1"]), 2);
+    assert!(pf.exists());
+}
+
+#[test]
+fn fix_r2_pidfile_handoff_and_detach_log_mode_and_discard_holds_pid() {
+    let t = Temp::new("r2pf");
+    let ev = evd(&t);
+    let (dir, env) = (sk(), t.env());
+    let im = |a: &[&str]| dsk("implement", &dir, a, &t.0, &env);
+    let me = std::process::id().to_string();
+    // --handoff-pid fails when impl.pid is missing.
+    ec(
+        im(&[
+            "pidfile",
+            "write",
+            ev.s(),
+            &me,
+            &me,
+            "main",
+            "0",
+            t.0.s(),
+            "-",
+            "--handoff-pid",
+            "999999",
+        ]),
+        2,
+    );
+    // --handoff-pid fails on owner mismatch.
+    ok(im(&[
+        "pidfile",
+        "write",
+        ev.s(),
+        "111",
+        "111",
+        "main",
+        "0",
+        t.0.s(),
+        "-",
+    ]));
+    ec(
+        im(&[
+            "pidfile",
+            "write",
+            ev.s(),
+            &me,
+            &me,
+            "main",
+            "0",
+            t.0.s(),
+            "-",
+            "--handoff-pid",
+            "222",
+        ]),
+        2,
+    );
+    // --handoff-pid transfers ownership when expected owner matches.
+    ok(im(&[
+        "pidfile",
+        "write",
+        ev.s(),
+        &me,
+        &me,
+        "main",
+        "0",
+        t.0.s(),
+        "-",
+        "--handoff-pid",
+        "111",
+    ]));
+    assert_eq!(
+        jp(&rd(&ev.join("impl.pid")))["pid"],
+        json!(std::process::id())
+    );
+
+    // --detach tightens a pre-existing 0644 impl-detached.log to 0600, and
+    // failed outcome holds impl.pid through discard/bootstrap.
+    let (tr, r) = fx_repo("r2det");
+    let (wt, ev2) = wt_setup(&tr, &r, "sleep 1");
+    let dlog = ev2.join("impl-detached.log");
+    wr(&dlog, "old\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dlog, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let senv = tr.senv(&ev2, BIN, true);
+    let sc_im = sc("implement.sh");
+    ok(sh(
+        &sc_im,
+        &[MED, "--bootstrap", "none", "--detach"],
+        &wt,
+        &senv,
+    ));
+    #[cfg(unix)]
+    assert_eq!(mode(&dlog), 0o600);
+    ok(sh(&sc_im, &["--attach"], &wt, &senv));
+
+    // On a failed round (no result.json), bootstrap runs while impl.pid is still held.
+    let (tr2, r2) = fx_repo("r2hold");
+    let (wt2, ev3) = wt_setup(&tr2, &r2, "");
+    let pin = rimpl().3;
+    let body = format!(
+        "#!/bin/bash\n[ \"$1 $2\" = \"session export\" ] && {{ x=\"{pin}\"; p=${{x%%/*}}; r=${{x#*/}}; printf '{{\"info\":{{\"id\":\"%s\",\"cost\":0,\"tokens\":{{\"input\":5,\"output\":2}}}},\"messages\":[{{\"type\":\"assistant\",\"model\":{{\"providerID\":\"%s\",\"id\":\"%s\",\"variant\":\"%s\"}},\"error\":null}}]}}\\n' \"${{!#}}\" \"$p\" \"${{r%%#*}}\" \"${{r#*#}}\"; exit 0; }}\na=\"\"; while [ $# -gt 0 ]; do [ \"$1\" = --agent ] && a=$2; shift; done\n[ \"$a\" = implementer-probe ] && {{ echo '{{\"type\":\"step_finish\",\"sessionID\":\"sp\",\"part\":{{\"cost\":0}}}}'; exit 0; }}\necho '{{\"type\":\"step_finish\",\"sessionID\":\"sm\",\"part\":{{\"cost\":0}}}}'\n"
+    );
+    wex(&tr2.p("bin/opencode"), &body);
+    let e2 = tr2.senv(&ev3, BIN, true);
+    let mark = tr2.p("pid-during-boot");
+    let boot = format!("test -f '{}/impl.pid' && touch '{}'", ev3.s(), mark.s());
+    ec(sh(&sc_im, &[MED, "--bootstrap", &boot], &wt2, &e2), 1);
+    assert!(
+        mark.is_file(),
+        "impl.pid must remain held while discard/bootstrap runs"
+    );
+    assert!(!ev3.join("impl.pid").exists());
 }
 
 #[test]
