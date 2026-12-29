@@ -1462,7 +1462,7 @@ pub fn render_block(cfg: &Value) -> Result<String, String> {
             )
         },
         String::new(),
-        "- **Dynamic `driver_kind` failover:** call `orchestrator_capabilities`; use only live `providerInstanceId` serial IDs (no display names or emails). Ordered primary-first failover: on `usage_limit` `task_cancel` and re-dispatch a fresh `delegate_task` on the next live instance of that tier; never cross a `driver_kind` or model within a tier, never ask. A fallback tier applies only after every live earlier-tier instance logged `usage_limit` (or has none); a refusal never unlocks it. When every live pair is tried, log `blocked` (exit 3), record `STATUS: blocked external — <model> quota exhausted; waiting for reset` with `Routes tried:`, stop cleanly.".to_string(),
+        "- **Provider affinity & exhaustion failover:** use only live `orchestrator_capabilities` `providerInstanceId` serial IDs (no names/emails). Pin gates to the active `driver_kind` (no matching route: use the role's `routing.json` chain). Never switch on transient errors, safety refusals, or role transitions. On `usage_limit`, `task_cancel` and re-dispatch within the tier; only full live current-tier exhaustion unlocks the next tier, with no oscillation back. Exhausted: log `blocked` (exit 3), record `STATUS: blocked external — <model> quota exhausted; waiting for reset` + `Routes tried:`, stop.".to_string(),
         format!(
             "- **Start check (MUST):** session must be {} at `{}` in T3 Code; any other model or effort stops{}. {} never conducts: runs only its brief, no gate, premerge, git mutation or PR.",
             conductor.label, conductor.effort, start_fallback, non_conductor
@@ -1474,7 +1474,7 @@ pub fn render_block(cfg: &Value) -> Result<String, String> {
                 format!("UI plan: {ui_plan_text}; UI review: {ui_review_text}")
             };
             format!(
-                "- **Frontend & UI routing (`--ui`, plan and review only):** with `--ui` and `Scope: ui` the gate uses this {}-tier chain in priority order: {}. A tier needs a live `orchestrator_capabilities` instance of its `driver_kind` running its model; zero-instance routes are skipped; a fallback tier only after every live earlier-tier instance logged `usage_limit`. {}. If every tier is exhausted, log `blocked` (exit 3) and never use another model.",
+                "- **Frontend & UI routing (`--ui`, plan/review):** `Scope: ui` uses this {}-tier chain: {}. Zero-instance routes skip; later tiers need full earlier-tier `usage_limit`. {}. Exhausted: log `blocked` (exit 3), no other model.",
                 ui_plan.len(),
                 ui_names,
                 suite
@@ -2065,7 +2065,15 @@ mod tests {
         assert!(rendered.len() <= MAX_SKILL);
         let block = render_block(&cfg).unwrap();
         assert!(block.starts_with(START));
+        assert!(block.contains("Provider affinity & exhaustion failover"));
+        assert!(block.contains("no oscillation"));
+        assert!(block.contains("transient errors"));
         assert!(block.contains("2-tier chain"));
+        assert!(block.contains("Scope: ui"));
+        assert!(block.contains("UI review"));
+        assert!(block.contains("usage_limit"));
+        assert!(block.contains("blocked"));
+        assert!(block.contains("exit 3"));
         assert!(!block.contains("Non-UI gates keep the single route"));
         let prefix = format!("{START}\nFour roles, one model each, no substitution:");
         assert!(block.starts_with(&prefix));
