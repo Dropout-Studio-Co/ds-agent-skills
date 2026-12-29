@@ -401,7 +401,7 @@ fn mind_palace_skill_contract() {
         "SKILL.md body must stay under 500 lines"
     );
 
-    // The skill is text-only: exactly four Markdown files, no symlink,
+    // The skill is text-only: exactly three Markdown files, no symlink,
     // script, manifest or binary anywhere below the skill root.
     let mut files: Vec<PathBuf> = Vec::new();
     let mut relative: Vec<String> = Vec::new();
@@ -1875,7 +1875,6 @@ fn orchestrator_skill_contract() {
     }
 
     // Dual-state docs verification, hygiene, breakers, integration and settle gate.
-    let integration_lower = integration.to_lowercase();
     for required in [
         "manifest/lockfile",
         "pinned",
@@ -1922,6 +1921,7 @@ fn orchestrator_skill_contract() {
         "dropout studio",
         "beyourahi",
         "horcrux",
+        "mind-palace",
         "arkham",
         "enscented",
         "nordcycle",
@@ -2188,7 +2188,6 @@ fn orchestrator_skill_contract() {
             && integration_lower.contains("always passing the child's `threadid`"),
         "integration-and-verification.md must exempt the parent ORCHESTRATOR thread from auto-settlement while keeping child-thread auto-settlement"
     );
-    let primitives_lower = primitives.to_lowercase();
     assert!(
         primitives_lower.contains("never auto-settle the main parent `orchestrator` thread")
             && primitives_lower.contains("targets child threads only"),
