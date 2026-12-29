@@ -318,7 +318,7 @@ fn all_non_exception_skills_are_model_and_harness_agnostic() {
             let is_scanned = path
                 .extension()
                 .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| matches!(extension, "md" | "py" | "json"));
+                .is_some_and(|extension| matches!(extension, "md" | "py" | "json" | "sh"));
             if !is_scanned {
                 continue;
             }
@@ -1593,9 +1593,11 @@ fn orchestrator_skill_contract() {
         "SKILL.md body must stay under 500 lines"
     );
 
-    // The skill is text-only: exactly four Markdown files, no symlink,
-    // script, manifest or binary anywhere below the skill root.
+    // The skill is text-only: four Markdown files plus the POSIX/bash
+    // host-pressure gate script, no symlink, manifest or binary anywhere below
+    // the skill root.
     let mut files: Vec<PathBuf> = Vec::new();
+    let mut markdown_files: Vec<PathBuf> = Vec::new();
     let mut relative: Vec<String> = Vec::new();
     let mut stack = vec![root.clone()];
     while let Some(directory) = stack.pop() {
@@ -1617,8 +1619,8 @@ fn orchestrator_skill_contract() {
                 continue;
             }
             assert!(
-                meta.is_file() && name.ends_with(".md"),
-                "the skill must ship Markdown only: {}",
+                meta.is_file() && (name.ends_with(".md") || name.ends_with(".sh")),
+                "the skill must ship Markdown and shell scripts only: {}",
                 path.display()
             );
             relative.push(
@@ -1627,6 +1629,9 @@ fn orchestrator_skill_contract() {
                     .to_string_lossy()
                     .replace('\\', "/"),
             );
+            if name.ends_with(".md") {
+                markdown_files.push(path.clone());
+            }
             files.push(path);
         }
     }
@@ -1638,12 +1643,78 @@ fn orchestrator_skill_contract() {
             "references/compounding-intelligence.md",
             "references/integration-and-verification.md",
             "references/t3-primitives-and-templates.md",
+            "scripts/host-pressure.sh",
         ],
-        "the skill ships SKILL.md plus exactly the three reference files"
+        "the skill ships SKILL.md, the three reference files, and scripts/host-pressure.sh"
     );
 
+    let host_pressure_path = root.join("scripts/host-pressure.sh");
+    let host_pressure = read(&host_pressure_path);
+    assert!(
+        host_pressure.starts_with("#!/usr/bin/env bash\n") && !host_pressure.contains('\r'),
+        "scripts/host-pressure.sh must start with #!/usr/bin/env bash and use LF endings"
+    );
+    assert!(
+        host_pressure.lines().count() <= 180,
+        "scripts/host-pressure.sh must stay <= 180 lines, got {}",
+        host_pressure.lines().count()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&host_pressure_path)
+            .expect("host-pressure.sh metadata")
+            .permissions()
+            .mode();
+        assert!(
+            mode & 0o111 != 0,
+            "scripts/host-pressure.sh must be executable (mode {mode:o})"
+        );
+    }
+    for required in [
+        "vm.loadavg",
+        "memory_pressure",
+        "vm_stat",
+        "pmset",
+        "/proc/loadavg",
+        "/proc/meminfo",
+        "HOST_PRESSURE_MOCK_",
+        "--mock-json",
+        "--active-local",
+        "--prev-state",
+        "--state-file",
+        "freeze_local",
+        "offload_remote",
+        "balanced",
+        "hysteresis_hold_red",
+        "hysteresis_hold_yellow",
+    ] {
+        assert!(
+            host_pressure.contains(required),
+            "scripts/host-pressure.sh must implement {required}"
+        );
+    }
+    let host_pressure_lower = host_pressure.to_lowercase();
+    for forbidden in [
+        "macbook",
+        "windows pc",
+        "dropout-studio",
+        "beyourahi",
+        "horcrux",
+        "mind-palace",
+        "opus",
+        "sonnet",
+        "gemini",
+        "deepseek",
+    ] {
+        assert!(
+            !host_pressure_lower.contains(forbidden),
+            "scripts/host-pressure.sh must stay repo/device/model-agnostic (found {forbidden})"
+        );
+    }
+
     let skill_root = realpath(&root);
-    for path in &files {
+    for path in &markdown_files {
         let markdown = read(path);
         for target in link_targets(&markdown) {
             let resolved = realpath(&path.parent().expect("markdown parent").join(&target));
@@ -2314,6 +2385,23 @@ fn orchestrator_skill_contract() {
         );
     }
 
+    // Resource-aware overflow, hysteresis, offline throttling, and recurrence escalation.
+    for required in [
+        "scripts/host-pressure.sh",
+        "hysteresis",
+        "offload_remote",
+        "freeze_local",
+        "never kill or migrate mid-turn worktrees",
+        "<= 1",
+        "invalid-host-capacity",
+        "l2 structural fix",
+    ] {
+        assert!(
+            lower.contains(required),
+            "ds-orchestrator must define resource-aware load-balancing term: {required}"
+        );
+    }
+
     // AGENTS.md Layout registration.
     let agents_text = read(&repo.join("AGENTS.md"));
     let layout = agents_text
@@ -2325,9 +2413,275 @@ fn orchestrator_skill_contract() {
         .map(|(section, _)| section)
         .unwrap_or(layout);
     assert!(layout.contains("skills/ds-orchestrator/"));
+    assert!(layout.contains("host-pressure.sh"));
     assert!(layout.contains("t3-primitives-and-templates.md"));
     assert!(layout.contains("integration-and-verification.md"));
     assert!(layout.contains("compounding-intelligence.md"));
+}
+
+#[test]
+fn orchestrator_host_pressure_script_state_machine() {
+    use std::process::Command;
+
+    let bash = if cfg!(windows) {
+        let candidates = [
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+            r"C:\Program Files\Git\bin\bash.exe",
+            "bash",
+        ];
+        candidates
+            .iter()
+            .find(|c| Path::new(c).is_file())
+            .copied()
+            .unwrap_or("bash")
+            .to_string()
+    } else {
+        "bash".to_string()
+    };
+
+    let to_bash_path = |p: &Path| -> String {
+        let s = p.to_string_lossy();
+        let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        stripped.replace('\\', "/")
+    };
+
+    let script = to_bash_path(&skills_dir().join("ds-orchestrator/scripts/host-pressure.sh"));
+    let run_mock = |envs: &[(&str, &str)], args: &[&str]| -> Value {
+        let mut cmd = Command::new(&bash);
+        if cfg!(windows) {
+            if let Some(parent) = Path::new(&bash).parent() {
+                let current_path = std::env::var_os("PATH").unwrap_or_default();
+                let mut paths = vec![parent.to_path_buf()];
+                paths.extend(std::env::split_paths(&current_path));
+                if let Ok(joined) = std::env::join_paths(paths) {
+                    cmd.env("PATH", joined);
+                }
+            }
+        }
+        cmd.arg(&script).args(args);
+        cmd.env_remove("HOST_PRESSURE_MOCK_JSON");
+        for key in [
+            "HOST_PRESSURE_MOCK_LOAD_RATIO",
+            "HOST_PRESSURE_MOCK_LOAD_1M",
+            "HOST_PRESSURE_MOCK_NCPU",
+            "HOST_PRESSURE_MOCK_MEM_FREE_PCT",
+            "HOST_PRESSURE_MOCK_SWAP_USED_MB",
+            "HOST_PRESSURE_MOCK_THERMAL_LIMIT",
+            "HOST_PRESSURE_MOCK_HEAVY_PROCS",
+            "HOST_PRESSURE_MOCK_ACTIVE_LOCAL",
+            "HOST_PRESSURE_MOCK_RAM_GB",
+            "HOST_PRESSURE_MOCK_PREV_STATE",
+        ] {
+            cmd.env_remove(key);
+        }
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("run host-pressure.sh");
+        assert!(
+            out.status.success(),
+            "host-pressure.sh failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|e| panic!("invalid JSON {stdout:?}: {e}"))
+    };
+
+    let base = [
+        ("HOST_PRESSURE_MOCK_LOAD_RATIO", "0.30"),
+        ("HOST_PRESSURE_MOCK_MEM_FREE_PCT", "55"),
+        ("HOST_PRESSURE_MOCK_SWAP_USED_MB", "256"),
+        ("HOST_PRESSURE_MOCK_THERMAL_LIMIT", "100"),
+        ("HOST_PRESSURE_MOCK_HEAVY_PROCS", "1"),
+        ("HOST_PRESSURE_MOCK_RAM_GB", "16"),
+    ];
+
+    // GREEN
+    let green = run_mock(&base, &["--active-local", "1"]);
+    assert_eq!(green["state"], "GREEN");
+    assert_eq!(green["action"], "balanced");
+    assert_eq!(green["reasons"].as_array().expect("reasons").len(), 0);
+
+    // YELLOW entry (16 GB cap at active_local >= 2)
+    let yel_ram = run_mock(&base, &["--active-local", "2"]);
+    assert_eq!(yel_ram["state"], "YELLOW");
+    assert_eq!(yel_ram["action"], "offload_remote");
+
+    // YELLOW hysteresis hold (load_ratio 0.60 > 0.55 prevents drop to GREEN)
+    let mut hold_yel = base.to_vec();
+    hold_yel[0] = ("HOST_PRESSURE_MOCK_LOAD_RATIO", "0.60");
+    let hy = run_mock(
+        &hold_yel,
+        &["--prev-state", "YELLOW", "--active-local", "0"],
+    );
+    assert_eq!(hy["state"], "YELLOW");
+    assert_eq!(hy["action"], "offload_remote");
+    assert!(
+        hy["reasons"]
+            .as_array()
+            .expect("reasons")
+            .iter()
+            .any(|r| r == "hysteresis_hold_yellow")
+    );
+
+    // YELLOW -> GREEN recovery
+    let mut rec_green = base.to_vec();
+    rec_green[0] = ("HOST_PRESSURE_MOCK_LOAD_RATIO", "0.55");
+    rec_green[1] = ("HOST_PRESSURE_MOCK_MEM_FREE_PCT", "30");
+    rec_green[2] = ("HOST_PRESSURE_MOCK_SWAP_USED_MB", "1535");
+    rec_green[4] = ("HOST_PRESSURE_MOCK_HEAVY_PROCS", "2");
+    let rg = run_mock(
+        &rec_green,
+        &["--prev-state", "YELLOW", "--active-local", "0"],
+    );
+    assert_eq!(rg["state"], "GREEN");
+    assert_eq!(rg["action"], "balanced");
+
+    // RED entry (load_ratio >= 1.15)
+    let mut red_load = base.to_vec();
+    red_load[0] = ("HOST_PRESSURE_MOCK_LOAD_RATIO", "1.15");
+    let red = run_mock(&red_load, &["--active-local", "0"]);
+    assert_eq!(red["state"], "RED");
+    assert_eq!(red["action"], "freeze_local");
+
+    // RED hysteresis hold (load_ratio 0.95 > 0.90 stays RED)
+    let mut hold_red = base.to_vec();
+    hold_red[0] = ("HOST_PRESSURE_MOCK_LOAD_RATIO", "0.95");
+    let hr = run_mock(&hold_red, &["--prev-state", "RED", "--active-local", "0"]);
+    assert_eq!(hr["state"], "RED");
+    assert_eq!(hr["action"], "freeze_local");
+    assert!(
+        hr["reasons"]
+            .as_array()
+            .expect("reasons")
+            .iter()
+            .any(|r| r == "hysteresis_hold_red")
+    );
+
+    // RED -> YELLOW recovery (never jumps straight to GREEN)
+    let mut rec_yel = base.to_vec();
+    rec_yel[0] = ("HOST_PRESSURE_MOCK_LOAD_RATIO", "0.40");
+    rec_yel[1] = ("HOST_PRESSURE_MOCK_MEM_FREE_PCT", "50");
+    rec_yel[2] = ("HOST_PRESSURE_MOCK_SWAP_USED_MB", "512");
+    let ry = run_mock(&rec_yel, &["--prev-state", "RED", "--active-local", "0"]);
+    assert_eq!(ry["state"], "YELLOW");
+    assert_eq!(ry["action"], "offload_remote");
+
+    // --mock-json + --state-file persistence round-trip (including new parent dir) + cleanup guard
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let state_dir = TempDirGuard(
+        std::env::temp_dir().join(format!("ds-host-pressure-test-{}", std::process::id())),
+    );
+    let state_file = state_dir.0.join("nested").join("pressure.state");
+    let sf = to_bash_path(&state_file);
+    let s1 = run_mock(
+        &[],
+        &[
+            "--state-file",
+            &sf,
+            "--mock-json",
+            r#"{ "note": "load_ratio", "load_ratio": 1.25, "mem_free_pct": 50, "swap_used_mb": 0, "thermal_limit": 100, "heavy_procs": 0, "ram_gb": 16 }"#,
+        ],
+    );
+    assert_eq!(s1["state"], "RED");
+    let s2 = run_mock(
+        &[],
+        &[
+            "--state-file",
+            &sf,
+            "--mock-json",
+            r#"{ "load_ratio": 0.40, "mem_free_pct": 50, "swap_used_mb": 0, "thermal_limit": 100, "heavy_procs": 0, "ram_gb": 16 }"#,
+        ],
+    );
+    assert_eq!(s2["state"], "YELLOW");
+    let s3 = run_mock(
+        &[],
+        &[
+            "--state-file",
+            &sf,
+            "--mock-json",
+            r#"{ "load_ratio": 0.40, "mem_free_pct": 50, "swap_used_mb": 0, "thermal_limit": 100, "heavy_procs": 0, "ram_gb": 16 }"#,
+        ],
+    );
+    assert_eq!(s3["state"], "GREEN");
+
+    // Additional threshold & edge-case coverage:
+    // load_1m / ncpu math, mem/swap/thermal/heavy_procs/active_local/>16GB triggers,
+    // lowercase --prev-state, non-numeric ncpu resilience, unknown option exit 2, and live run.
+    let load_calc = run_mock(
+        &[
+            ("HOST_PRESSURE_MOCK_LOAD_1M", "6.0"),
+            ("HOST_PRESSURE_MOCK_NCPU", "8"),
+            ("HOST_PRESSURE_MOCK_MEM_FREE_PCT", "55"),
+            ("HOST_PRESSURE_MOCK_SWAP_USED_MB", "0"),
+            ("HOST_PRESSURE_MOCK_THERMAL_LIMIT", "100"),
+            ("HOST_PRESSURE_MOCK_HEAVY_PROCS", "0"),
+            ("HOST_PRESSURE_MOCK_RAM_GB", "32"),
+        ],
+        &["--active-local", "2"],
+    );
+    assert_eq!(load_calc["state"], "YELLOW");
+    assert_eq!(load_calc["load_ratio"], 0.75);
+
+    let mut ram32_yel = base.to_vec();
+    ram32_yel[5] = ("HOST_PRESSURE_MOCK_RAM_GB", "32");
+    assert_eq!(
+        run_mock(&ram32_yel, &["--active-local", "2"])["state"],
+        "GREEN"
+    );
+    assert_eq!(
+        run_mock(&ram32_yel, &["--active-local", "3"])["state"],
+        "YELLOW"
+    );
+    assert_eq!(
+        run_mock(&ram32_yel, &["--active-local", "4"])["state"],
+        "RED"
+    );
+
+    let mut mem_red = base.to_vec();
+    mem_red[1] = ("HOST_PRESSURE_MOCK_MEM_FREE_PCT", "14");
+    assert_eq!(run_mock(&mem_red, &[])["state"], "RED");
+
+    let mut swap_red = base.to_vec();
+    swap_red[2] = ("HOST_PRESSURE_MOCK_SWAP_USED_MB", "6144");
+    assert_eq!(run_mock(&swap_red, &[])["state"], "RED");
+
+    let mut therm_hold = base.to_vec();
+    therm_hold[3] = ("HOST_PRESSURE_MOCK_THERMAL_LIMIT", "78");
+    assert_eq!(
+        run_mock(&therm_hold, &["--prev-state", "red"])["state"],
+        "RED"
+    );
+
+    let mut heavy_yel = base.to_vec();
+    heavy_yel[4] = ("HOST_PRESSURE_MOCK_HEAVY_PROCS", "4");
+    assert_eq!(run_mock(&heavy_yel, &[])["state"], "YELLOW");
+
+    let mut bad_ncpu = base.to_vec();
+    bad_ncpu[0] = ("HOST_PRESSURE_MOCK_LOAD_1M", "1.0");
+    bad_ncpu.push(("HOST_PRESSURE_MOCK_NCPU", "abc"));
+    assert_eq!(run_mock(&bad_ncpu, &[])["state"], "GREEN");
+
+    // Unknown flag exits 2
+    let mut bad_cmd = Command::new(&bash);
+    bad_cmd.arg(&script).arg("--bogus-flag");
+    let bad_out = bad_cmd.output().expect("run bad flag");
+    assert_eq!(bad_out.status.code(), Some(2));
+
+    // Live unmocked smoke call emits valid JSON with expected keys
+    let live = run_mock(&[], &[]);
+    assert!(matches!(
+        live["state"].as_str(),
+        Some("GREEN" | "YELLOW" | "RED")
+    ));
+    assert!(live["ram_gb"].as_i64().is_some_and(|v| v > 0));
 }
 
 #[test]
