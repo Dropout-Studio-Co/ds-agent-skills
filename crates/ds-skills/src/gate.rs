@@ -1441,6 +1441,111 @@ fn untried_earlier_tiers(
     untried_earlier_tiers_with_cooldown(contracts, hit_idx, live_for, tried, |_, _| false)
 }
 
+/// Returns the non-empty `driverKind` registered for `instance_id` in
+/// `caps.providers`, without requiring `canRunChildTask: true` (the parent
+/// thread already runs on that instance). Malformed entries are skipped.
+fn provider_driver_kind(caps: &Value, instance_id: &str) -> Option<String> {
+    if instance_id.is_empty() {
+        return None;
+    }
+    for provider in caps
+        .get("providers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(obj) = provider.as_object() else {
+            continue;
+        };
+        if obj.get("providerInstanceId").and_then(Value::as_str) != Some(instance_id) {
+            continue;
+        }
+        if let Some(kind) = obj
+            .get("driverKind")
+            .and_then(Value::as_str)
+            .filter(|kind| !kind.is_empty())
+        {
+            return Some(kind.to_string());
+        }
+    }
+    None
+}
+
+/// Resolves the minimum tier index pinned by the parent thread's active
+/// `driverKind`. Returns `None` on a cross-thread `caps.parentThreadId`
+/// mismatch, an absent/unknown instance, or an unmatched `driverKind`.
+fn parent_affinity_tier(
+    contracts: &[routing::Contract],
+    caps: &Value,
+    parent_instance: Option<&str>,
+    expected_parent_thread: Option<&str>,
+) -> Option<usize> {
+    if let Some(expected) = expected_parent_thread
+        && let Some(actual) = caps
+            .get("parentThreadId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        && actual != expected
+    {
+        return None;
+    }
+    let inst = parent_instance.filter(|id| !id.is_empty()).or_else(|| {
+        caps.get("inheritedProviderInstanceId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+    })?;
+    let kind = provider_driver_kind(caps, inst)?;
+    contracts
+        .iter()
+        .position(|contract| contract.driver_kind == kind)
+}
+
+/// Returns the highest tier index that already recorded `status == "ok"` in
+/// `EVID/gates.log` (matching `row.route` first, then non-empty
+/// `row.driver_kind`). Non-`ok` rows never pin or advance the tier.
+fn evid_pinned_tier(contracts: &[routing::Contract], rows: &[Value]) -> Option<usize> {
+    let mut max_idx: Option<usize> = None;
+    for row in rows {
+        if row.get("status").and_then(Value::as_str) != Some("ok") {
+            continue;
+        }
+        let route = row
+            .get("route")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty());
+        let matched = route
+            .and_then(|name| contracts.iter().position(|contract| contract.route == name))
+            .or_else(|| {
+                row.get("driver_kind")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .and_then(|kind| {
+                        contracts
+                            .iter()
+                            .position(|contract| contract.driver_kind == kind)
+                    })
+            });
+        if let Some(idx) = matched {
+            max_idx = Some(max_idx.map_or(idx, |current| current.max(idx)));
+        }
+    }
+    max_idx
+}
+
+/// Minimum allowed tier index combining active-provider affinity and EVID-wide
+/// monotonic non-oscillation.
+fn pinned_tier(
+    contracts: &[routing::Contract],
+    caps: &Value,
+    rows: &[Value],
+    parent_instance: Option<&str>,
+    expected_parent_thread: Option<&str>,
+) -> usize {
+    parent_affinity_tier(contracts, caps, parent_instance, expected_parent_thread)
+        .unwrap_or(0)
+        .max(evid_pinned_tier(contracts, rows).unwrap_or(0))
+}
+
 /// Every effort an active route of `gate` may verify for `tier` (in contract
 /// order, without duplicates), failing closed on an inactive gate.
 fn expected_efforts(
@@ -2108,6 +2213,7 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
             .map(|(_, instances)| instances.clone())
             .unwrap_or_default()
     };
+    let pinned_idx = pinned_tier(&contracts, &caps, rows, None, Some(&log.args.parent_thread));
     let model_text = info.model.as_str().unwrap_or("");
     let instance_text = info.instance.as_str().unwrap_or("");
     let hit = contracts
@@ -2126,8 +2232,10 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
         .or_else(|| {
             contracts
                 .iter()
+                .skip(pinned_idx)
                 .find(|contract| !live_for(&contract.route).is_empty())
         })
+        .or_else(|| contracts.get(pinned_idx))
         .or_else(|| contracts.first());
     let Some(hit) = hit else {
         stop!(2, "reason" => format!("gate {gate} has no active route"));
@@ -2269,7 +2377,7 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
             Some(instance_text.to_string()),
         ));
         let mut rest: Vec<(String, String)> = Vec::new();
-        for contract in &contracts {
+        for contract in contracts.iter().skip(pinned_idx) {
             for account in live_for(&contract.route) {
                 let pair = (Some(contract.model.clone()), Some(account.clone()));
                 if tried.contains(&pair) {
@@ -2473,11 +2581,23 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
             )])
         );
     };
-    if hit_idx > 0 {
+    if hit_idx < pinned_idx {
+        stop!(
+            2,
+            with_obs(vec![(
+                "reason",
+                format!(
+                    "route {route} violates provider affinity; pinned to {} ({})",
+                    contracts[pinned_idx].route, contracts[pinned_idx].driver_kind
+                ),
+            )])
+        );
+    }
+    if hit_idx > pinned_idx {
         let tried = usage_limit_tried(rows, state.last_ok, &gate, &log.args.key);
         let untried = untried_earlier_tiers_with_cooldown(
-            &contracts,
-            hit_idx,
+            &contracts[pinned_idx..],
+            hit_idx - pinned_idx,
             live_for,
             &tried,
             |contract, account| {
@@ -3796,9 +3916,11 @@ fn dispatch_args_cli(skill_dir: &Path, argv: &[String]) -> u8 {
             })
             .count()
     };
+    let effective_parent = (!parent_instance.is_empty()).then_some(parent_instance.as_str());
+    let pinned_idx = pinned_tier(&contracts, &caps, &state.rows, effective_parent, None);
     let slot_value = slot.unwrap_or(0);
     let mut selected: Option<(usize, routing::Contract, String)> = None;
-    for (idx, contract) in contracts.iter().enumerate() {
+    for (idx, contract) in contracts.iter().enumerate().skip(pinned_idx) {
         let live = live_instances(&caps, &contract.driver_kind, &contract.model);
         if live.is_empty() {
             continue;
@@ -5388,5 +5510,146 @@ mod tests {
         check("review", "medium", true, "diff-large", "high (diff-large)");
         let got = packet("epoch", "high", true, "");
         assert_eq!(got, Err("gate epoch has no ui route".to_string()));
+    }
+
+    #[test]
+    fn provider_driver_kind_and_parent_affinity_tier_enforce_binding() {
+        let cs = contracts();
+        let caps = json!({
+            "parentThreadId": "parent-1",
+            "inheritedProviderInstanceId": "oc-a",
+            "providers": [
+                "malformed",
+                {"providerInstanceId": "ag-a", "driverKind": "antigravity", "canRunChildTask": false},
+                {"providerInstanceId": "oc-a", "driverKind": "opencode", "canRunChildTask": false},
+                {"providerInstanceId": "other-a", "driverKind": "other", "canRunChildTask": true},
+                {"providerInstanceId": "empty-dk", "driverKind": "", "canRunChildTask": true}
+            ]
+        });
+
+        assert_eq!(
+            provider_driver_kind(&caps, "ag-a"),
+            Some("antigravity".to_string())
+        );
+        assert_eq!(
+            provider_driver_kind(&caps, "oc-a"),
+            Some("opencode".to_string())
+        );
+        assert_eq!(provider_driver_kind(&caps, "empty-dk"), None);
+        assert_eq!(provider_driver_kind(&caps, "missing"), None);
+        assert_eq!(provider_driver_kind(&caps, ""), None);
+
+        // Inherited instance pins to opencode tier (1) even when canRunChildTask is false.
+        assert_eq!(
+            parent_affinity_tier(&cs, &caps, None, Some("parent-1")),
+            Some(1)
+        );
+        assert_eq!(parent_affinity_tier(&cs, &caps, None, None), Some(1));
+        // Absent parentThreadId still allows inherited affinity.
+        let no_parent_id = json!({
+            "inheritedProviderInstanceId": "oc-a",
+            "providers": [{"providerInstanceId": "oc-a", "driverKind": "opencode"}]
+        });
+        assert_eq!(
+            parent_affinity_tier(&cs, &no_parent_id, None, Some("parent-1")),
+            Some(1)
+        );
+        // Empty parentThreadId still allows inherited affinity.
+        let empty_parent_id = json!({
+            "parentThreadId": "",
+            "inheritedProviderInstanceId": "oc-a",
+            "providers": [{"providerInstanceId": "oc-a", "driverKind": "opencode"}]
+        });
+        assert_eq!(
+            parent_affinity_tier(&cs, &empty_parent_id, None, Some("parent-1")),
+            Some(1)
+        );
+        // Cross-thread mismatch fails closed (None).
+        assert_eq!(
+            parent_affinity_tier(&cs, &caps, None, Some("parent-other")),
+            None
+        );
+        // Explicit parent_instance overrides inheritedProviderInstanceId.
+        assert_eq!(
+            parent_affinity_tier(&cs, &caps, Some("ag-a"), Some("parent-1")),
+            Some(0)
+        );
+        // Explicit unknown or empty-dk instance does not fall back to inherited.
+        assert_eq!(
+            parent_affinity_tier(&cs, &caps, Some("missing"), Some("parent-1")),
+            None
+        );
+        assert_eq!(
+            parent_affinity_tier(&cs, &caps, Some("other-a"), Some("parent-1")),
+            None
+        );
+        assert_eq!(
+            parent_affinity_tier(&cs, &caps, Some("empty-dk"), Some("parent-1")),
+            None
+        );
+        // Empty explicit parent_instance falls back to inheritedProviderInstanceId.
+        assert_eq!(
+            parent_affinity_tier(&cs, &caps, Some(""), Some("parent-1")),
+            Some(1)
+        );
+        // Absent inheritedProviderInstanceId yields None.
+        let no_inherited =
+            json!({"providers": [{"providerInstanceId": "oc-a", "driverKind": "opencode"}]});
+        assert_eq!(
+            parent_affinity_tier(&cs, &no_inherited, None, Some("parent-1")),
+            None
+        );
+    }
+
+    #[test]
+    fn evid_pinned_tier_and_pinned_tier_are_monotonic_and_ignore_non_ok() {
+        let cs = contracts();
+        let rows = vec![
+            json!({"gate": "plan", "status": "invalid", "reason": "usage_limit", "route": "neon_opencode"}),
+            json!({"gate": "plan", "status": "blocked", "reason": "safety refusal", "route": "neon_opencode"}),
+            json!({"gate": "plan", "status": "cap", "route": "neon_opencode"}),
+            json!({"gate": "plan", "status": "invalid", "reason": "invalid output: bad", "driver_kind": "opencode"}),
+        ];
+        assert_eq!(evid_pinned_tier(&cs, &rows), None);
+
+        let rows_route = vec![
+            json!({"gate": "plan", "status": "ok", "route": "neon_opencode"}),
+            json!({"gate": "review", "status": "ok", "route": "neon"}),
+        ];
+        assert_eq!(evid_pinned_tier(&cs, &rows_route), Some(1));
+
+        // Fallback to driver_kind when route is absent or unknown.
+        let rows_dk = vec![
+            json!({"gate": "plan", "status": "ok", "driver_kind": "opencode"}),
+            json!({"gate": "review", "status": "ok", "route": "unknown", "driver_kind": "antigravity"}),
+        ];
+        assert_eq!(evid_pinned_tier(&cs, &rows_dk), Some(1));
+
+        let caps_primary = json!({
+            "parentThreadId": "p1",
+            "inheritedProviderInstanceId": "ag-a",
+            "providers": [
+                {"providerInstanceId": "ag-a", "driverKind": "antigravity"},
+                {"providerInstanceId": "oc-a", "driverKind": "opencode"}
+            ]
+        });
+        assert_eq!(
+            pinned_tier(&cs, &caps_primary, &rows_route, None, Some("p1")),
+            1
+        );
+        assert_eq!(
+            pinned_tier(&cs, &caps_primary, &rows, Some("oc-a"), Some("p1")),
+            1
+        );
+        assert_eq!(pinned_tier(&cs, &caps_primary, &rows, None, Some("p1")), 0);
+        // Cross-thread mismatch still preserves evid_pinned_tier.
+        assert_eq!(
+            pinned_tier(&cs, &caps_primary, &rows_route, Some("oc-a"), Some("p2")),
+            1
+        );
+        assert_eq!(
+            pinned_tier(&cs, &caps_primary, &rows, Some("oc-a"), Some("p2")),
+            0
+        );
     }
 }

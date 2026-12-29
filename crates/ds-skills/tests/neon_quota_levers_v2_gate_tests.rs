@@ -1973,3 +1973,417 @@ fn indented_multibyte_and_bom_section_guards() {
         assert!(o.2.contains(msg), "{name}: {}", o.2);
     }
 }
+fn caps_with(
+    entries: &[(&str, &str, &str)],
+    parent_thread: Option<&str>,
+    inherited: Option<&str>,
+) -> String {
+    let providers: Vec<Value> = entries
+        .iter()
+        .map(|(model, dk, inst)| {
+            json!({
+                "providerInstanceId": inst,
+                "driverKind": dk,
+                "canRunChildTask": true,
+                "models": [{"id": model}]
+            })
+        })
+        .collect();
+    let mut obj = serde_json::Map::new();
+    obj.insert("providers".into(), Value::Array(providers));
+    if let Some(pt) = parent_thread {
+        obj.insert("parentThreadId".into(), Value::String(pt.into()));
+    }
+    if let Some(inh) = inherited {
+        obj.insert(
+            "inheritedProviderInstanceId".into(),
+            Value::String(inh.into()),
+        );
+    }
+    serde_json::to_string(&Value::Object(obj)).unwrap()
+}
+#[cfg(unix)]
+fn status_node_script(t: &Temp) -> PathBuf {
+    let p = t.j("acp-status");
+    fs::write(&p, r#"#!/usr/bin/env bash
+set -uo pipefail
+[ "${1:-}" = acp-mcp-call ] && shift
+tool=${1:-}
+case $tool in
+orchestrator_capabilities) caps=${CAPS_JSON:-'{"providers":[]}'}; jq -cn --argjson c "$caps" '{structuredContent:$c}' ;;
+t3_thread_configure) jq -cn --arg inst "${INST:-}" --arg model "${MODEL:-}" --arg opt "${OPTION:-}" --arg eff "${EFF:-}" '{structuredContent:{modelSelection:{instanceId:$inst,model:$model,options:[{id:$opt,value:$eff}]}}}' ;;
+t3_thread_read) rec=$(jq -c . "${REC:-/dev/null}" 2>/dev/null || printf null); [ "$rec" = null ] && rec='{}'
+  tstat=${THREAD_STATUS:-completed}
+  rstat=${RUN_STATUS:-completed}
+  hcode=${HTTP_STATUS:-}
+  stopr=${STOP_REASON:-}
+  jq -cn --arg rec "$rec" --arg inst "${INST:-}" --arg model "${MODEL:-}" --arg tstat "$tstat" --arg rstat "$rstat" --arg hcode "$hcode" --arg stopr "$stopr" '
+    {structuredContent:{
+      thread:{status:$tstat,parentThreadId:"p1",providerInstanceId:$inst,model:$model},
+      recentRuns:[({status:$rstat,providerInstanceId:$inst,model:$model}
+        + (if $hcode == "429" then {errorCode:429} else {} end)
+        + (if $stopr != "" then {stopReason:$stopr} else {} end))],
+      items:[{type:"assistant_message",text:$rec}]
+    }}' ;;
+*) printf '{"structuredContent":{}}\n' ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+#[cfg(unix)]
+#[test]
+fn provider_affinity_inherited_opencode_pins_dispatch_and_record_without_oscillation() {
+    let t = Temp::new("aff-oc");
+    let r = init_repo(&t, "repo");
+    let n = status_node_script(&t);
+    let (pr, pm, po, pdk, pe) = routing("plan", "medium", false);
+    let (fr, fm, fo, fdk, fe) = routing("plan", "medium", true);
+    let cp = caps_with(
+        &[(&pm, &pdk, "p-a"), (&fm, &fdk, "op-a")],
+        Some("p1"),
+        Some("op-a"),
+    );
+    let cf = t.j("caps.json");
+    wr(&cf, &cp);
+    let v = evdir(&t, "ev");
+    wr(&v.join("facts.md"), "facts\n");
+    okb(&t, &r, &v, &["plan", "medium"]);
+    let k = sha_file(&v.join("facts.md"));
+    let rec = plan_rec(&v, &["src/a.txt"]);
+
+    // dispatch-args pins to neon_opencode without neon exhaustion.
+    let o = disp(&t, &r, v.s(), cf.s(), "");
+    ck(&o, 0);
+    let j = jout(&o);
+    assert_eq!(j["route"], fr);
+    assert_eq!(j["driver_kind"], fdk);
+    assert_eq!(j["target"]["providerInstanceId"], "op-a");
+    assert_eq!(j["fallback"], true);
+
+    // Attempt to oscillate back to primary neon is rejected exit 2.
+    let osc = fc(
+        (&t, &r, &v),
+        ("plan", "medium"),
+        "c-osc",
+        (&rec, &n),
+        "p-a",
+        (&pm, &po, &pe),
+        &cp,
+    );
+    ck(&osc, 2);
+    let osc_reason = last_row(&v)["reason"].as_str().unwrap().to_string();
+    assert!(
+        osc_reason.contains("violates provider affinity"),
+        "{osc_reason}"
+    );
+    assert!(osc_reason.contains(&fr), "{osc_reason}");
+    assert!(!v.join(format!("plan-{k}.json")).exists());
+
+    // usage_limit on the sole live opencode instance never suggests neon; blocks exit 3.
+    let mut ul_env = fc_env(&n, &rec, "op-a", &fm, &fo, &fe, &cp);
+    ul_env.push(e("HTTP_STATUS", "429"));
+    let ul = gate_run(
+        &t,
+        &r,
+        &v,
+        &[
+            "plan",
+            "medium",
+            "--from-child",
+            "--child-thread",
+            "c-ul",
+            "--parent-thread",
+            "p1",
+        ],
+        &ul_env,
+    );
+    ck(&ul, 3);
+    assert!(!both(&ul).contains(&pm), "{}", both(&ul));
+    assert_eq!(last_row(&v)["status"], "blocked");
+    assert!(
+        last_row(&v)["reason"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("{fm} quota exhausted on every live instance")),
+        "{}",
+        last_row(&v)
+    );
+
+    // Valid opencode run succeeds without exhausting neon.
+    let v_ok = evdir(&t, "ev-ok");
+    wr(&v_ok.join("facts.md"), "facts\n");
+    okb(&t, &r, &v_ok, &["plan", "medium"]);
+    let k_ok = sha_file(&v_ok.join("facts.md"));
+    let rec_ok = plan_rec(&v_ok, &["src/a.txt"]);
+    let ok_run = fc(
+        (&t, &r, &v_ok),
+        ("plan", "medium"),
+        "c-ok",
+        (&rec_ok, &n),
+        "op-a",
+        (&fm, &fo, &fe),
+        &cp,
+    );
+    ck(&ok_run, 0);
+    assert!(v_ok.join(format!("plan-{k_ok}.json")).is_file());
+    assert_eq!(last_row(&v_ok)["route"], fr);
+    assert_eq!(last_row(&v_ok)["driver_kind"], fdk);
+    // Primary route name must not appear as an exhaustion blocker.
+    assert_ne!(last_row(&v_ok)["route"], pr);
+}
+#[cfg(unix)]
+#[test]
+fn provider_affinity_cross_thread_caps_mismatch_ignores_inherited() {
+    let t = Temp::new("aff-xthread");
+    let r = init_repo(&t, "repo");
+    let n = node_script(&t);
+    let (_, pm, po, pdk, pe) = routing("plan", "medium", false);
+    let (_, fm, fo, fdk, fe) = routing("plan", "medium", true);
+    // caps snapshot claims parentThreadId is "p-other", while gate --parent-thread is "p1".
+    let cp = caps_with(
+        &[(&pm, &pdk, "p-a"), (&fm, &fdk, "op-a")],
+        Some("p-other"),
+        Some("op-a"),
+    );
+    let v = evdir(&t, "ev");
+    wr(&v.join("facts.md"), "facts\n");
+    okb(&t, &r, &v, &["plan", "medium"]);
+    let rec = plan_rec(&v, &["src/a.txt"]);
+
+    // opencode must still be rejected as last-resort only.
+    let early = fc(
+        (&t, &r, &v),
+        ("plan", "medium"),
+        "c-oc",
+        (&rec, &n),
+        "op-a",
+        (&fm, &fo, &fe),
+        &cp,
+    );
+    ck(&early, 2);
+    assert!(
+        last_row(&v)["reason"]
+            .as_str()
+            .unwrap()
+            .contains("last-resort only"),
+        "{}",
+        last_row(&v)
+    );
+
+    // primary neon succeeds normally.
+    okf(
+        (&t, &r, &v),
+        ("plan", "medium"),
+        "c-ag",
+        (&rec, &n),
+        "p-a",
+        (&pm, &po, &pe),
+        &cp,
+    );
+}
+#[cfg(unix)]
+#[test]
+fn provider_affinity_evid_non_oscillation_pins_subsequent_review_gate() {
+    let t = Temp::new("aff-evid");
+    let r = init_repo(&t, "repo");
+    let n = node_script(&t);
+    let h = commit(&r, &[("src/a.txt", "feature\n")], "feat");
+    let (_, pm, po, pdk, pe) = routing("plan", "medium", false);
+    let (fr, fm, fo, fdk, fe) = routing("plan", "medium", true);
+    let (_, rm, ro, rdk, re) = routing("review", "medium", false);
+    let (rfr, rfm, rfo, rfdk, rfe) = routing("review", "medium", true);
+    // Caps omit inheritedProviderInstanceId: only EVID history pins review.
+    let cp = caps(&[(&pm, &pdk, "p-a"), (&fm, &fdk, "op-a")]);
+    let cf = t.j("caps.json");
+    wr(&cf, &cp);
+    let v = evdir(&t, "ev");
+    wr(&v.join("facts.md"), "facts\n");
+    okb(&t, &r, &v, &["plan", "medium"]);
+    let k = sha_file(&v.join("facts.md"));
+    append_row(
+        &v,
+        &json!({"gate":"plan","key":k,"status":"invalid","reason":"usage_limit","model":pm,"account":"p-a"}),
+    );
+    let prec = plan_rec(&v, &["src/a.txt"]);
+    okf(
+        (&t, &r, &v),
+        ("plan", "medium"),
+        "c-plan",
+        (&prec, &n),
+        "op-a",
+        (&fm, &fo, &fe),
+        &cp,
+    );
+    assert_eq!(last_row(&v)["route"], fr);
+    assert_eq!(last_row(&v)["driver_kind"], fdk);
+
+    // Subsequent review dispatch-args stays pinned to neon_opencode even with live primary neon.
+    okb(&t, &r, &v, &["review", "medium", "--base", "origin/main"]);
+    let o = gc(
+        &t,
+        &r,
+        &format!(
+            "dispatch-args --evid {} --gate review --tier medium --key {h} --caps-file {}",
+            v.s(),
+            cf.s()
+        ),
+    );
+    ck(&o, 0);
+    let j = jout(&o);
+    assert_eq!(j["route"], rfr);
+    assert_eq!(j["driver_kind"], rfdk);
+    assert_eq!(j["target"]["providerInstanceId"], "op-a");
+    assert_eq!(j["fallback"], true);
+
+    // Attempting to oscillate back to primary neon on review fails exit 2.
+    let rrec = gate_rec(&v, "review", &h, "pass");
+    let osc = fc(
+        (&t, &r, &v),
+        ("review", "medium"),
+        "c-rev-ag",
+        (&rrec, &n),
+        "p-a",
+        (&rm, &ro, &re),
+        &cp,
+    );
+    ck(&osc, 2);
+    let reason = last_row(&v)["reason"].as_str().unwrap().to_string();
+    assert!(reason.contains("violates provider affinity"), "{reason}");
+    assert_eq!(rdk, pdk);
+
+    // Review on neon_opencode succeeds without re-exhausting neon.
+    okf(
+        (&t, &r, &v),
+        ("review", "medium"),
+        "c-rev-oc",
+        (&rrec, &n),
+        "op-a",
+        (&rfm, &rfo, &rfe),
+        &cp,
+    );
+    assert_eq!(last_row(&v)["route"], rfr);
+    let _ = (po, pe);
+}
+#[cfg(unix)]
+#[test]
+fn provider_affinity_transient_and_refusal_never_unlock_or_pin() {
+    let t = Temp::new("aff-nonexh");
+    let r = init_repo(&t, "repo");
+    let n = status_node_script(&t);
+    let (pr, pm, po, pdk, pe) = routing("plan", "medium", false);
+    let (_, fm, fo, fdk, fe) = routing("plan", "medium", true);
+    let cp = caps(&[(&pm, &pdk, "p-a"), (&fm, &fdk, "op-a")]);
+    let cf = t.j("caps.json");
+    wr(&cf, &cp);
+    let v = evdir(&t, "ev");
+    wr(&v.join("facts.md"), "facts\n");
+    okb(&t, &r, &v, &["plan", "medium"]);
+    let rec = plan_rec(&v, &["src/a.txt"]);
+
+    // Transient incomplete run on primary neon fails exit 2 and does not unlock neon_opencode.
+    let mut tr_env = fc_env(&n, &rec, "p-a", &pm, &po, &pe, &cp);
+    tr_env.push(e("THREAD_STATUS", "failed"));
+    let tr = gate_run(
+        &t,
+        &r,
+        &v,
+        &[
+            "plan",
+            "medium",
+            "--from-child",
+            "--child-thread",
+            "c-tr",
+            "--parent-thread",
+            "p1",
+        ],
+        &tr_env,
+    );
+    ck(&tr, 2);
+
+    // Safety refusal on primary neon blocks exit 3 and does not unlock neon_opencode.
+    let mut sf_env = fc_env(&n, &rec, "p-a", &pm, &po, &pe, &cp);
+    sf_env.push(e("STOP_REASON", "refusal"));
+    let sf = gate_run(
+        &t,
+        &r,
+        &v,
+        &[
+            "plan",
+            "medium",
+            "--from-child",
+            "--child-thread",
+            "c-sf",
+            "--parent-thread",
+            "p1",
+        ],
+        &sf_env,
+    );
+    ck(&sf, 3);
+    assert_eq!(last_row(&v)["reason"], "safety refusal");
+
+    // dispatch-args stays on primary tier 0.
+    let o = disp(&t, &r, v.s(), cf.s(), "");
+    ck(&o, 0);
+    assert_eq!(jout(&o)["route"], pr);
+    assert_eq!(jout(&o)["fallback"], false);
+
+    // Early neon_opencode record is still rejected last-resort only.
+    let early = fc(
+        (&t, &r, &v),
+        ("plan", "medium"),
+        "c-oc",
+        (&rec, &n),
+        "op-a",
+        (&fm, &fo, &fe),
+        &cp,
+    );
+    ck(&early, 2);
+    assert!(
+        last_row(&v)["reason"]
+            .as_str()
+            .unwrap()
+            .contains("last-resort only"),
+        "{}",
+        last_row(&v)
+    );
+}
+#[test]
+fn provider_affinity_unconfigured_driver_falls_back_to_tier_zero_and_parent_instance_balances() {
+    let t = Temp::new("aff-misc");
+    let v = evdir(&t, "ev");
+    let (pr, pm, _, pdk, _) = routing("plan", "medium", false);
+    let (fr, fm, _, fdk, _) = routing("plan", "medium", true);
+
+    // Unconfigured active driverKind falls back to tier 0 primary chain.
+    let mut other_caps: Value = serde_json::from_str(&caps_with(
+        &[(&pm, &pdk, "p-a"), (&fm, &fdk, "op-a")],
+        Some("p1"),
+        Some("unconfigured-a"),
+    ))
+    .unwrap();
+    other_caps["providers"].as_array_mut().unwrap().push(json!({
+        "providerInstanceId": "unconfigured-a",
+        "driverKind": "unconfigured-driver",
+        "canRunChildTask": false,
+        "models": []
+    }));
+    let cf_other = t.j("caps-other.json");
+    wr(&cf_other, serde_json::to_string(&other_caps).unwrap());
+    let o = disp(&t, &t.p, v.s(), cf_other.s(), "");
+    ck(&o, 0);
+    assert_eq!(jout(&o)["route"], pr);
+    assert_eq!(jout(&o)["fallback"], false);
+
+    // --parent-instance on opencode pins to neon_opencode and load-balances within that tier.
+    let c_op = caps(&[(&pm, &pdk, "p-a"), (&fm, &fdk, "op-a"), (&fm, &fdk, "op-b")]);
+    let cf_op = t.j("caps-op.json");
+    wr(&cf_op, &c_op);
+    let o = disp(&t, &t.p, v.s(), cf_op.s(), "--parent-instance op-a");
+    ck(&o, 0);
+    let j = jout(&o);
+    assert_eq!(j["route"], fr);
+    assert_eq!(j["driver_kind"], fdk);
+    assert_eq!(j["target"]["providerInstanceId"], "op-b");
+    assert_eq!(j["fallback"], true);
+}
