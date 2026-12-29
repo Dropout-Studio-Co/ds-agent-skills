@@ -1,6 +1,6 @@
 # T3 Code Primitives and Templates
 
-Reference for `ds-orchestrator`: verified live T3 Code MCP primitives, repo-level T3 Code configuration, and reusable templates for child briefs, thread adoption, clean-context reviews, proof-first reports and settle-check verdicts. Return to [`../SKILL.md`](../SKILL.md) for the parent lifecycle and to [`integration-and-verification.md`](integration-and-verification.md) for documentation verification, hygiene, circuit breakers, integration and the settle gate.
+Reference for `ds-orchestrator`: verified live T3 Code MCP primitives, repo-level T3 Code configuration, and reusable templates for child briefs, thread adoption, clean-context reviews, proof-first reports and settle-check verdicts. Return to [`../SKILL.md`](../SKILL.md) for the parent lifecycle, [`integration-and-verification.md`](integration-and-verification.md) for documentation verification, hygiene, circuit breakers, integration and the settle gate, and [`compounding-intelligence.md`](compounding-intelligence.md) for the mandatory compounding intelligence loop.
 
 ## 1. Verified T3 Code MCP Primitives
 
@@ -8,7 +8,7 @@ Call these tools exactly as exposed by the live T3 Code MCP server; never invent
 
 | Primitive | Purpose | Contract notes |
 | --- | --- | --- |
-| `t3_environment_links` | List the local `environmentId` and all linked remote environments with reachability (`status`), `access`, `expiresAt`, and `lastError`. | Call on multi-device activation (`--all-devices` or natural all-device phrasing) and before each dispatch wave; never hardcode device labels or environment IDs. |
+| `t3_environment_links` | List the local `environmentId` and all linked remote environments with reachability (`status`), `access`, `expiresAt`, and `lastError`. | Call when multi-device mode activates (automatically for multi-PR sprints or via `--all-devices` / natural phrasing) and before each dispatch wave; never hardcode device labels or environment IDs. |
 | `t3_environment_link` | Prompt the user via a card to link an unlinked machine (`hint`, optional `environmentId`/`url`). | Use only when the user names an unlinked machine; never ask for a pairing code in chat. |
 | `t3_project_list` | List projects for the local or a specified `environmentId`. | Source of truth for automatic project resolution; match repos across devices by `repositoryIdentity.canonicalKey`, never by local `projectId` or filesystem path. |
 | `t3_thread_list` | List threads for a resolved project or `allProjects: true` on the local or specified `environmentId`. | Use when locating mentioned threads, measuring live per-device load (`settled: false`), and re-reading live state after resume/compaction. |
@@ -50,7 +50,7 @@ Inspect active child threads (parent ledger + live `t3_thread_list`) and resolve
 | --- | --- | --- | --- |
 | Large multi-part prompt with disjoint write paths and no shared hotspot locks | Split into parallel work units (cap 3–5 active writers per project) | `t3_thread_launch` (`workspaceStrategy: { type: "worktree" }`) | Freeze one base SHA per project; assign disjoint paths, isolated ports/DBs and `stay-on-branch`. |
 | Staggered/follow-up unit in same `projectId` overlapping an active child's files, modules, or feature scope (child healthy, under cap) | Route into matching active child | `t3_thread_send` (`clientRequestId`) | Prevents thread sprawl and eliminates two-worktree races on the same files/modules. |
-| Independent unit in same or different `projectId` with disjoint paths, or would overload/conflict with an active child | Spawn new worktree child (if under 3–5 cap for that project); when `--all-devices` is active, pick least-loaded eligible reachable device matching `repositoryIdentity.canonicalKey` | `t3_thread_launch` (`workspaceStrategy: { type: "worktree" }`; add `environmentId`, remote `projectId`, `startFromOrigin: true`, `delegatedFrom` for remote) | Verify zero write-path overlap, zero shared hotspot locks, pushed frozen base on `origin`, and fallback cleanly if a remote device is offline or missing the repo. |
+| Independent unit in same or different `projectId` with disjoint paths, or would overload/conflict with an active child | Spawn new worktree child (if under 3–5 cap for that project); when multi-device mode is active, keep single-PR and UI/browser/Lighthouse-heavy workstreams on the local host unless forced remote, and pick the least-loaded eligible reachable device matching `repositoryIdentity.canonicalKey` for other independent units | `t3_thread_launch` (`workspaceStrategy: { type: "worktree" }`; add `environmentId`, remote `projectId`, `startFromOrigin: true`, `delegatedFrom` for remote) | Verify zero write-path overlap, zero shared hotspot locks, pushed frozen base on `origin`, and fallback cleanly if a remote device is offline or missing the repo. |
 | Dependent unit (needs an in-flight child's output or a held hotspot lock) or project is at 3–5 active writers | Queue serially in parent ledger | Wait via `t3_thread_wait`, integrate prerequisite, then dispatch | Serializes shared state, lockfiles, migrations, schemas and route/root configs. |
 
 ## 2. Repo-Level T3 Code Configuration
@@ -145,7 +145,7 @@ Return this compact report from the parent for workstream execution reports; raw
 
 ```text
 STATUS: settled|blocked|in-progress (<n> active, <n> done, <n> deferred)
-DEVICES (when --all-devices active): <active/eligible devices with load; skipped/ineligible devices with reason>
+DEVICES (when multi-device mode is active): <active/eligible devices with load; skipped/ineligible devices with reason>
 BY CHILD THREAD:
 - <child title> (<threadId>, <device/environmentId>) — Settled
   - <raw command> => exit 0 (<evidence path>)

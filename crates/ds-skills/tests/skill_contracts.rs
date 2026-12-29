@@ -401,7 +401,7 @@ fn mind_palace_skill_contract() {
         "SKILL.md body must stay under 500 lines"
     );
 
-    // The skill is text-only: exactly three Markdown files, no symlink,
+    // The skill is text-only: exactly four Markdown files, no symlink,
     // script, manifest or binary anywhere below the skill root.
     let mut files: Vec<PathBuf> = Vec::new();
     let mut relative: Vec<String> = Vec::new();
@@ -1593,7 +1593,7 @@ fn orchestrator_skill_contract() {
         "SKILL.md body must stay under 500 lines"
     );
 
-    // The skill is text-only: exactly three Markdown files, no symlink,
+    // The skill is text-only: exactly four Markdown files, no symlink,
     // script, manifest or binary anywhere below the skill root.
     let mut files: Vec<PathBuf> = Vec::new();
     let mut relative: Vec<String> = Vec::new();
@@ -1692,7 +1692,24 @@ fn orchestrator_skill_contract() {
     let compounding = read(&root.join("references/compounding-intelligence.md"));
     let haystack = format!("{text}\n{primitives}\n{integration}\n{compounding}");
     let lower = haystack.to_lowercase();
+    let skill_lower = text.to_lowercase();
+    let integration_lower = integration.to_lowercase();
+    let primitives_lower = primitives.to_lowercase();
+    let compounding_lower = compounding.to_lowercase();
 
+    assert!(
+        skill_lower.contains("## 11. automatic compounding intelligence loop"),
+        "SKILL.md must define §11 Automatic Compounding Intelligence Loop"
+    );
+    assert!(
+        integration_lower.contains("6. **compounding intelligence loop completed:**"),
+        "integration-and-verification.md must enforce settle-gate precondition 6"
+    );
+    assert!(
+        primitives_lower.contains("learning signals:")
+            && primitives_lower.contains("learning & upgrades:"),
+        "t3-primitives-and-templates.md must wire Learning signals and LEARNING & UPGRADES"
+    );
     for required in [
         "compounding intelligence loop",
         "mid-run hot-patch",
@@ -1702,17 +1719,17 @@ fn orchestrator_skill_contract() {
         "l1 — project tests & testing system",
         "l2 — deterministic gate / automation",
         "l3 — canonical skill, template, or instruction",
-        "l4 — durable knowledge base (`mind-palace`)",
+        "l4 — durable knowledge base",
         "recurrence escalation",
         "active pruning & compaction",
         "dynamic machine-wide topology discovery",
         "strict scope isolation",
-        "learning & upgrades",
+        "multi-device & remote sync hygiene",
         "0 durable signals",
     ] {
         assert!(
-            lower.contains(required),
-            "ds-orchestrator must define the compounding intelligence invariant: {required}"
+            compounding_lower.contains(required),
+            "compounding-intelligence.md must define invariant: {required}"
         );
     }
 
@@ -2277,9 +2294,12 @@ fn orchestrator_skill_contract() {
         "README.md must not contradict ds-orchestrator requiring T3 Code"
     );
 
-    // Live multi-device opt-in contract (--all-devices / natural phrasing).
+    // Live adaptive multi-device contract (default on for multi-PR sprints; local-only for single-PR/UI).
     for required in [
+        "Adaptive multi-device mode",
         "--all-devices",
+        "--local-only",
+        "Local affinity for single-PR & UI/browser/Lighthouse tasks",
         "t3_environment_links",
         "t3_environment_link",
         "t3_thread_handoff",
@@ -2308,6 +2328,7 @@ fn orchestrator_skill_contract() {
     assert!(layout.contains("skills/ds-orchestrator/"));
     assert!(layout.contains("t3-primitives-and-templates.md"));
     assert!(layout.contains("integration-and-verification.md"));
+    assert!(layout.contains("compounding-intelligence.md"));
 }
 
 #[test]
