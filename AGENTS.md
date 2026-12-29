@@ -100,8 +100,8 @@ skills/ds-mind-palace/         SKILL.md, references/ (discovery-sources.md, cura
 skills/ds-ui-overhaul/             SKILL.md, task-profile.json, references/ (platforms.md, parallel-work.md)
 skills/ds-media-cleanup/           SKILL.md, references/ (naming-and-jargon.md)
 skills/ds-storage-audit/           SKILL.md, references/ (os-locations.md, safety-classification.md)
-skills/ds-orchestrator/            SKILL.md, references/ (t3-primitives-and-templates.md, integration-and-verification.md,
-                          compounding-intelligence.md)
+skills/ds-orchestrator/            SKILL.md, scripts/ (host-pressure.sh), references/ (t3-primitives-and-templates.md,
+                          integration-and-verification.md, compounding-intelligence.md)
 skills/ds-settle-check/            SKILL.md
 skills/dropout-studio-admin/       SKILL.md, references/ (connection-and-auth.md,
                           tools-and-resources.md, playbooks.md)
@@ -155,7 +155,7 @@ crates/ds-skills/                Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, 
 - Scripts keep their executable bit (`ds-dev-protocol` `scripts/gate.sh`, `scripts/build-packet.sh`,
   `scripts/premerge-and-merge.sh`, `scripts/implement.sh`, `evals/run.sh`, `evals/fixture-check.sh`,
   `tests/smoke.sh`, `tests/gate-smoke.sh`, `tests/implement-smoke.sh`, `tests/premerge-smoke.sh` and
-  `tests/ui-routing-smoke.sh`); the sourced `scripts/ds-skills.sh` resolver stays non-executable, and
+  `tests/ui-routing-smoke.sh`, plus `ds-orchestrator` `scripts/host-pressure.sh`); the sourced `scripts/ds-skills.sh` resolver stays non-executable, and
   `tests/ds-skills-env.sh` is sourced too.
 
 ## Always

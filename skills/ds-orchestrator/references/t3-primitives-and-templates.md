@@ -50,7 +50,7 @@ Inspect active child threads (parent ledger + live `t3_thread_list`) and resolve
 | --- | --- | --- | --- |
 | Large multi-part prompt with disjoint write paths and no shared hotspot locks | Split into parallel work units (cap 3–5 active writers per project) | `t3_thread_launch` (`workspaceStrategy: { type: "worktree" }`) | Freeze one base SHA per project; assign disjoint paths, isolated ports/DBs and `stay-on-branch`. |
 | Staggered/follow-up unit in same `projectId` overlapping an active child's files, modules, or feature scope (child healthy, under cap) | Route into matching active child | `t3_thread_send` (`clientRequestId`) | Prevents thread sprawl and eliminates two-worktree races on the same files/modules. |
-| Independent unit in same or different `projectId` with disjoint paths, or would overload/conflict with an active child | Spawn new worktree child (if under 3–5 cap for that project); when multi-device mode is active, keep single-PR and UI/browser/Lighthouse-heavy workstreams on the local host unless forced remote, and pick the least-loaded eligible reachable device matching `repositoryIdentity.canonicalKey` for other independent units | `t3_thread_launch` (`workspaceStrategy: { type: "worktree" }`; add `environmentId`, remote `projectId`, `startFromOrigin: true`, `delegatedFrom` for remote) | Verify zero write-path overlap, zero shared hotspot locks, pushed frozen base on `origin`, and fallback cleanly if a remote device is offline or missing the repo. |
+| Independent unit in same or different `projectId` with disjoint paths, or would overload/conflict with an active child | Run `scripts/host-pressure.sh` first, then spawn new worktree child (under 3–5 cap): at `GREEN` balance across local and reachable linked devices by least load (keeping single-PR & UI/browser/Lighthouse-heavy workstreams local unless forced remote); at `YELLOW`/`RED` offload eligible non-local-pinned work to reachable linked devices (`RED` freezes new local launches; offline fallback throttles `YELLOW` to `<= 1` lightweight local task and queues heavy/benchmark work) | `t3_thread_launch` (`workspaceStrategy: { type: "worktree" }`; add `environmentId`, remote `projectId`, `startFromOrigin: true`, `delegatedFrom` for remote) | Verify zero write-path overlap, zero shared hotspot locks, pushed frozen base on `origin`, hysteresis state respected, and in-flight local worktrees kept on their owning device. |
 | Dependent unit (needs an in-flight child's output or a held hotspot lock) or project is at 3–5 active writers | Queue serially in parent ledger | Wait via `t3_thread_wait`, integrate prerequisite, then dispatch | Serializes shared state, lockfiles, migrations, schemas and route/root configs. |
 
 ## 2. Repo-Level T3 Code Configuration
@@ -145,7 +145,7 @@ Return this compact report from the parent for workstream execution reports; raw
 
 ```text
 STATUS: settled|blocked|in-progress (<n> active, <n> done, <n> deferred)
-DEVICES (when multi-device mode is active): <active/eligible devices with load; skipped/ineligible devices with reason>
+DEVICES (when multi-device or pressure offload is active): <host-pressure state/action; active/eligible devices with load; skipped/ineligible devices with reason>
 BY CHILD THREAD:
 - <child title> (<threadId>, <device/environmentId>) — Settled
   - <raw command> => exit 0 (<evidence path>)
