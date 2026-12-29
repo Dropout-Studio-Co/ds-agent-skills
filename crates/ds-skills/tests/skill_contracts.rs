@@ -2448,14 +2448,14 @@ fn orchestrator_host_pressure_script_state_machine() {
     let script = to_bash_path(&skills_dir().join("ds-orchestrator/scripts/host-pressure.sh"));
     let run_mock = |envs: &[(&str, &str)], args: &[&str]| -> Value {
         let mut cmd = Command::new(&bash);
-        if cfg!(windows) {
-            if let Some(parent) = Path::new(&bash).parent() {
-                let current_path = std::env::var_os("PATH").unwrap_or_default();
-                let mut paths = vec![parent.to_path_buf()];
-                paths.extend(std::env::split_paths(&current_path));
-                if let Ok(joined) = std::env::join_paths(paths) {
-                    cmd.env("PATH", joined);
-                }
+        if cfg!(windows)
+            && let Some(parent) = Path::new(&bash).parent()
+        {
+            let current_path = std::env::var_os("PATH").unwrap_or_default();
+            let mut paths = vec![parent.to_path_buf()];
+            paths.extend(std::env::split_paths(&current_path));
+            if let Ok(joined) = std::env::join_paths(paths) {
+                cmd.env("PATH", joined);
             }
         }
         cmd.arg(&script).args(args);
