@@ -89,16 +89,24 @@ On any trip: write exact raw output to an external evidence file, interrupt the 
 
 ### Zero-exception 100% settle gate
 
-Auto-settle child threads via `t3_thread_organize` (`action: settle`, always passing the child's `threadId`, plus `environmentId` for remote children) only when 100% of items (required, optional and human) across the current thread and all linked parent/child threads are complete and verified:
+**Instant per-child settlement (default):** do not hold finished child threads open waiting for end-of-run §11 synthesis. As soon as an individual child passes this **3-point safety gate**, run `ds-settle-check` on it and immediately auto-settle that child via `t3_thread_organize` (`action: settle`, always passing the child's `threadId`, plus `environmentId` for remote children):
 
-1. **0 active items across all linked threads:** every enrolled workstream is integrated and verified, every child is finished or explicitly closed, clean-context verification is green, and no optional item is silently dropped; any deferred item is explicitly logged in the parent deferral log with reason, owner, next step and evidence path.
+1. **Merged or verified complete:** its PR is **merged** into the default branch (or its task is 100% complete and verified with clean git). **Never settle early** while a PR is still in CI, unmerged, or could still need its worktree for fixes or merge conflicts.
+2. **Local worktree artifacts saved:** any needed local-only worktree artifacts (e.g., screenshots or external evidence files) are saved and verified outside the worktree.
+3. **Final turn read & signals logged:** its final turn has been read and any durable signals are logged as 1-line entries in the parent signal ledger for end-of-run §11 synthesis.
+
+Settling each child immediately keeps the sidebar clean and keeps `t3_thread_list({ settled: false })` an accurate live load signal for multi-device routing.
+
+**Run-level handback gate (100% complete):** before final handback, verify 100% of items (required, optional and human) across the current thread and all linked parent/child threads are complete and verified:
+
+1. **0 active items across all linked threads:** every enrolled workstream is integrated and verified, every child is settled or explicitly closed, clean-context verification is green, and no optional item is silently dropped; any deferred item is explicitly logged in the parent deferral log with reason, owner, next step and evidence path.
 2. **Verification green:** serial rebase-then-verify and clean-context verification passed for the integrated work, with raw command proof.
 3. **Adopted threads resolved:** every adopted thread had verified identity and its completion claim was audited; any remediation finished.
 4. **Deferral log complete:** every deferred item is recorded in the explicit deferral log with reason, owner, next step and evidence path.
 5. **Runtime clean:** no running child or delegate, no background processes, and worktrees either cleaned or documented with `git worktree prune` applied where safe.
-6. **Compounding intelligence loop completed:** the mandatory automatic end-of-run synthesis ([`compounding-intelligence.md`](compounding-intelligence.md)) has audited the parent `ORCHESTRATOR` thread and every enrolled/launched child thread, applied and verified every justified upgrade across the L1–L4 fix hierarchy (escalating recurring L3/L4 failures to L1/L2, compacting modified skills, and syncing canonical repos/mirrors/durable knowledge base), or recorded verified proof of `0 durable signals`.
+6. **Compounding intelligence loop completed:** the mandatory automatic end-of-run synthesis ([`compounding-intelligence.md`](compounding-intelligence.md)) has synthesized the parent signal ledger and audited the parent `ORCHESTRATOR` thread plus every enrolled/launched child thread (reading settled/open transcripts via `t3_thread_read` when deeper inspection is needed), applied and verified every justified upgrade across the L1–L4 fix hierarchy (escalating recurring L3/L4 failures to L1/L2, compacting modified skills, and syncing canonical repos/mirrors/durable knowledge base), or recorded verified proof of `0 durable signals`.
 
-Only then call `t3_thread_organize` with `action: settle` on the eligible child thread (always passing the child's `threadId`, plus `environmentId` for remote children). **Parent `ORCHESTRATOR` exception:** never auto-settle the main parent `ORCHESTRATOR` thread—never call `t3_thread_organize` with `action: settle` omitting `threadId` or targeting the parent `threadId`; keep the parent `ORCHESTRATOR` thread open so the user can manually review completed work across all child threads and the parent thread before settling it themselves. If any precondition fails, do not settle; complete all remaining AI-doable items in Audit-and-Finish mode, report the exact blockers and keep the workstream active or explicitly deferred.
+**Parent `ORCHESTRATOR` exception:** never auto-settle the main parent `ORCHESTRATOR` thread—never call `t3_thread_organize` with `action: settle` omitting `threadId` or targeting the parent `threadId`; keep the parent `ORCHESTRATOR` thread open so the user can manually review completed work across all child threads and the parent thread before settling it themselves. If any precondition fails, do not settle that child or close out the run; complete all remaining AI-doable items in Audit-and-Finish mode, report the exact blockers and keep the workstream active or explicitly deferred.
 
 ### Reporting pairing
 
