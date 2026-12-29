@@ -99,7 +99,8 @@ skills/ds-agent-docs/           SKILL.md, references/ (audit-rubric.md, agent-su
 skills/ds-mind-palace/         SKILL.md, references/ (discovery-sources.md, curation-rubric.md)
 skills/ds-ui-overhaul/             SKILL.md, task-profile.json, references/ (platforms.md, parallel-work.md)
 skills/ds-media-cleanup/           SKILL.md, references/ (naming-and-jargon.md)
-skills/ds-storage-audit/           SKILL.md, references/ (os-locations.md, safety-classification.md)
+skills/ds-storage-audit/           SKILL.md, references/ (os-locations.md, safety-classification.md),
+                          scripts/ (t3-active-exclusions.py), tests/ (test_t3_active_exclusions.py)
 skills/ds-orchestrator/            SKILL.md, scripts/ (host-pressure.sh), references/ (t3-primitives-and-templates.md,
                           integration-and-verification.md, compounding-intelligence.md)
 skills/ds-settle-check/            SKILL.md
