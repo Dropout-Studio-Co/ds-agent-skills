@@ -314,6 +314,8 @@ fn wt_setup(t: &Temp, r: &Path, slp: &str) -> (PathBuf, PathBuf) {
         "#!/bin/bash\n[ \"$1 $2\" = \"session export\" ] && {{ x=\"{pin}\"; p=${{x%%/*}}; r=${{x#*/}}; printf '{{\"info\":{{\"id\":\"%s\",\"cost\":0,\"tokens\":{{\"input\":5,\"output\":2}}}},\"messages\":[{{\"type\":\"assistant\",\"model\":{{\"providerID\":\"%s\",\"id\":\"%s\",\"variant\":\"%s\"}},\"error\":null}}]}}\\n' \"${{!#}}\" \"$p\" \"${{r%%#*}}\" \"${{r#*#}}\"; exit 0; }}\na=\"\"; while [ $# -gt 0 ]; do [ \"$1\" = --agent ] && a=$2; shift; done\n[ \"$a\" = implementer-probe ] && {{ echo '{{\"type\":\"step_finish\",\"sessionID\":\"sp\",\"part\":{{\"cost\":0}}}}'; exit 0; }}\n{slp}\necho c > src/app.txt\necho '{{\"status\":\"done\",\"tests_run\":[\"t\"],\"not_checked\":[]}}' > .impl/result.json\necho '{{\"type\":\"step_finish\",\"sessionID\":\"sm\",\"part\":{{\"cost\":0}}}}'\n"
     );
     wex(&t.p("bin/opencode"), &body);
+    let to = "#!/usr/bin/env bash\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -k) shift 2 ;;\n    -*) shift ;;\n    *) shift; break ;;\n  esac\ndone\nexec \"$@\"\n";
+    wex(&t.p("bin/timeout"), to);
     (wt, ev)
 }
 
