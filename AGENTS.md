@@ -100,7 +100,8 @@ skills/ds-mind-palace/         SKILL.md, references/ (discovery-sources.md, cura
 skills/ds-ui-overhaul/             SKILL.md, task-profile.json, references/ (platforms.md, parallel-work.md)
 skills/ds-media-cleanup/           SKILL.md, references/ (naming-and-jargon.md)
 skills/ds-storage-audit/           SKILL.md, references/ (os-locations.md, safety-classification.md)
-skills/ds-orchestrator/            SKILL.md, references/ (t3-primitives-and-templates.md, integration-and-verification.md)
+skills/ds-orchestrator/            SKILL.md, references/ (t3-primitives-and-templates.md, integration-and-verification.md,
+                          compounding-intelligence.md)
 skills/ds-settle-check/            SKILL.md
 skills/dropout-studio-admin/       SKILL.md, references/ (connection-and-auth.md,
                           tools-and-resources.md, playbooks.md)

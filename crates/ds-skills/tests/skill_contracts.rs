@@ -1635,10 +1635,11 @@ fn orchestrator_skill_contract() {
         relative,
         vec![
             "SKILL.md",
+            "references/compounding-intelligence.md",
             "references/integration-and-verification.md",
             "references/t3-primitives-and-templates.md",
         ],
-        "the skill ships SKILL.md plus exactly the two reference files"
+        "the skill ships SKILL.md plus exactly the three reference files"
     );
 
     let skill_root = realpath(&root);
@@ -1661,6 +1662,7 @@ fn orchestrator_skill_contract() {
     for reference in [
         "references/t3-primitives-and-templates.md",
         "references/integration-and-verification.md",
+        "references/compounding-intelligence.md",
     ] {
         assert!(
             body.contains(reference),
@@ -1687,8 +1689,32 @@ fn orchestrator_skill_contract() {
 
     let primitives = read(&root.join("references/t3-primitives-and-templates.md"));
     let integration = read(&root.join("references/integration-and-verification.md"));
-    let haystack = format!("{text}\n{primitives}\n{integration}");
+    let compounding = read(&root.join("references/compounding-intelligence.md"));
+    let haystack = format!("{text}\n{primitives}\n{integration}\n{compounding}");
     let lower = haystack.to_lowercase();
+
+    for required in [
+        "compounding intelligence loop",
+        "mid-run hot-patch",
+        "end-of-run synthesis",
+        "full parent + all child",
+        "structure & tests over prose",
+        "l1 — project tests & testing system",
+        "l2 — deterministic gate / automation",
+        "l3 — canonical skill, template, or instruction",
+        "l4 — durable knowledge base (`mind-palace`)",
+        "recurrence escalation",
+        "active pruning & compaction",
+        "dynamic machine-wide topology discovery",
+        "strict scope isolation",
+        "learning & upgrades",
+        "0 durable signals",
+    ] {
+        assert!(
+            lower.contains(required),
+            "ds-orchestrator must define the compounding intelligence invariant: {required}"
+        );
+    }
 
     // Parent-orchestrator initialization, deterministic lifecycle and the 10 rules.
     for rule in [
