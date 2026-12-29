@@ -2251,6 +2251,24 @@ fn orchestrator_skill_contract() {
         "README.md must not contradict ds-orchestrator requiring T3 Code"
     );
 
+    // Live multi-device opt-in contract (--all-devices / natural phrasing).
+    for required in [
+        "--all-devices",
+        "t3_environment_links",
+        "t3_environment_link",
+        "t3_thread_handoff",
+        "environmentId",
+        "repositoryIdentity.canonicalKey",
+        "delegatedFrom",
+        "Graceful fallback",
+        "local-only",
+    ] {
+        assert!(
+            haystack.contains(required),
+            "ds-orchestrator must define multi-device contract term: {required}"
+        );
+    }
+
     // AGENTS.md Layout registration.
     let agents_text = read(&repo.join("AGENTS.md"));
     let layout = agents_text
