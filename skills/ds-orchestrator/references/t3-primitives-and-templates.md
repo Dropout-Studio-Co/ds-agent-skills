@@ -8,22 +8,25 @@ Call these tools exactly as exposed by the live T3 Code MCP server; never invent
 
 | Primitive | Purpose | Contract notes |
 | --- | --- | --- |
-| `t3_project_list` | List local T3 Code projects. | Source of truth for automatic project resolution; never hardcode a repository. |
-| `t3_thread_list` | List threads for a resolved project. | Use when locating mentioned threads and when re-reading live state after resume/compaction. |
+| `t3_environment_links` | List the local `environmentId` and all linked remote environments with reachability (`status`), `access`, `expiresAt`, and `lastError`. | Call on multi-device activation (`--all-devices` or natural all-device phrasing) and before each dispatch wave; never hardcode device labels or environment IDs. |
+| `t3_environment_link` | Prompt the user via a card to link an unlinked machine (`hint`, optional `environmentId`/`url`). | Use only when the user names an unlinked machine; never ask for a pairing code in chat. |
+| `t3_project_list` | List projects for the local or a specified `environmentId`. | Source of truth for automatic project resolution; match repos across devices by `repositoryIdentity.canonicalKey`, never by local `projectId` or filesystem path. |
+| `t3_thread_list` | List threads for a resolved project or `allProjects: true` on the local or specified `environmentId`. | Use when locating mentioned threads, measuring live per-device load (`settled: false`), and re-reading live state after resume/compaction. |
 | `t3_thread_search` | Search existing threads by title or text. | Combine with `t3_thread_list`; never enroll unmentioned threads. |
-| `t3_thread_read` | Read a thread's live state, title, `threadId`, `projectId`, workspace/branch and messages. | Required before adopting a thread, auditing a completion claim, or re-dispatching after resume. |
-| `t3_thread_launch` | Launch a child thread from a brief. | Use `workspaceStrategy: { type: "worktree" }` for writer children, or `workspaceStrategy: { type: "existing_worktree", worktreePath: "<path>" }` to bind an existing worktree; always pass `clientRequestId`. |
-| `t3_thread_send` | Send a follow-up, related work unit, or remediation turn to an existing child. | Always pass `clientRequestId`; use to route staggered/overlapping work units into a matching active child instead of spawning redundant siblings; never use it to replace fresh-context research or review delegates. |
+| `t3_thread_read` | Read a thread's live state, title, `threadId`, `projectId`, workspace/branch and messages (pass `environmentId` for remote threads). | Required before adopting a thread, auditing a completion claim, or re-dispatching after resume. |
+| `t3_thread_launch` | Launch a child thread from a brief (local or remote via `environmentId`). | Use `workspaceStrategy: { type: "worktree" }` for writer children (with `baseRef: "origin/<default>"`, `startFromOrigin: true`, remote `projectId`, remote-verified `modelSelection`, and `delegatedFrom` for remote devices), or `workspaceStrategy: { type: "existing_worktree", worktreePath: "<path>" }` to bind an existing worktree; always pass `clientRequestId`. |
+| `t3_thread_send` | Send a follow-up, related work unit, or remediation turn to an existing child (pass `environmentId` for remote children). | Always pass `clientRequestId`; use to route staggered/overlapping work units into a matching active child instead of spawning redundant siblings; never use it to replace fresh-context research or review delegates. |
 | `t3_thread_wait` | Wait for a child thread to reach a waiting or terminal state. | Use instead of sleep loops or busy polling. |
 | `t3_thread_interrupt` | Interrupt a running child thread turn. | Use when a circuit breaker trips or a child stalls. |
 | `t3_thread_update` | Rename a thread (`action: "rename"` with `title`) or regenerate its title (`action: "regenerate_title"`). | Accepts the live schema below; omitting `threadId` targets the current thread. Only renames or regenerates the title; never organization actions (`pin`, `snooze`, `settle`, `archive`, `mark_unread`), which belong to `t3_thread_organize`. Never call `action: "regenerate_title"` on the parent `ORCHESTRATOR` thread. Never send work or change code through it. |
-| `t3_thread_organize` | Organize parent and child items with `action`: `pin`, `unpin`, `snooze`, `unsnooze`, `settle`, `unsettle`, `archive`, `unarchive`, `mark_unread`. | Accepts the live schema below; omitting `threadId` targets the current thread. Pin the parent with `action: "pin"` omitting `threadId`. Call with `action: settle` only on child threads (always passing the child's `threadId`) after the strict settle gate passes; never auto-settle the main parent `ORCHESTRATOR` thread. |
+| `t3_thread_organize` | Organize parent and child items with `action`: `pin`, `unpin`, `snooze`, `unsnooze`, `settle`, `unsettle`, `archive`, `unarchive`, `mark_unread`. | Accepts the live schema below; omitting `threadId` targets the current thread. Pin the parent with `action: "pin"` omitting `threadId`. Call with `action: settle` only on child threads (always passing the child's `threadId`, plus `environmentId` for remote children) after the strict settle gate passes; never auto-settle the main parent `ORCHESTRATOR` thread. |
 | `t3_worktree_handoff` | Move this thread to a new git worktree and branch (`branch`, `baseRef`, `startFromOrigin`, `runSetupScript`). | Fails if the thread is already in a worktree and accepts no `threadId` or `worktreePath`. To bind an existing worktree for a newly launched thread, use `t3_thread_launch` with `workspaceStrategy: { type: "existing_worktree", worktreePath: "<path>" }`. |
-| `delegate_task` | Run fresh-context research or review. | Independent context per task; return structured output through `t3_submit_output`. |
+| `t3_thread_handoff` | Move this thread with its code and edits to another machine (`environmentId`, `projectId`, `continuationPrompt`). | Use only when explicitly moving the current thread to another device—never for parallel multi-device fan-out. |
+| `delegate_task` | Run fresh-context research or review (local or remote via `target.environmentId`). | Independent context per task; return structured output through `t3_submit_output`. Pass remote-verified `target.projectId`, `target.providerInstanceId`, and `target.model` when offloading to a linked device. |
 | `task_status` | Check a delegate task's status on demand. | Never busy-poll; check after a state change or completion. |
 | `task_cancel` | Cancel a delegate task. | Use when a circuit breaker trips or the task is obsolete. |
 | `t3_submit_output` | Submit structured output from a child or delegate. | Use for schemas, verification evidence and review verdicts. |
-| `orchestrator_capabilities` | Read live provider instances, models and capabilities. | Call once per parent before the first dispatch and again only after a provider error or a user-named change. |
+| `orchestrator_capabilities` | Read live provider instances, models and capabilities (local or per `environmentId`). | Call once per parent (and per reachable linked environment when multi-device mode is active) before the first dispatch and again only after a provider error or a user-named change. |
 
 Verified live schemas (`threadId` optional for both; omitting `threadId` targets the current thread):
 
@@ -47,7 +50,7 @@ Inspect active child threads (parent ledger + live `t3_thread_list`) and resolve
 | --- | --- | --- | --- |
 | Large multi-part prompt with disjoint write paths and no shared hotspot locks | Split into parallel work units (cap 3–5 active writers per project) | `t3_thread_launch` (`workspaceStrategy: { type: "worktree" }`) | Freeze one base SHA per project; assign disjoint paths, isolated ports/DBs and `stay-on-branch`. |
 | Staggered/follow-up unit in same `projectId` overlapping an active child's files, modules, or feature scope (child healthy, under cap) | Route into matching active child | `t3_thread_send` (`clientRequestId`) | Prevents thread sprawl and eliminates two-worktree races on the same files/modules. |
-| Independent unit in same or different `projectId` with disjoint paths, or would overload/conflict with an active child | Spawn new worktree child (if under 3–5 cap for that project) | `t3_thread_launch` (`workspaceStrategy: { type: "worktree" }`) | Verify zero write-path overlap and zero shared hotspot locks before launch. |
+| Independent unit in same or different `projectId` with disjoint paths, or would overload/conflict with an active child | Spawn new worktree child (if under 3–5 cap for that project); when `--all-devices` is active, pick least-loaded eligible reachable device matching `repositoryIdentity.canonicalKey` | `t3_thread_launch` (`workspaceStrategy: { type: "worktree" }`; add `environmentId`, remote `projectId`, `startFromOrigin: true`, `delegatedFrom` for remote) | Verify zero write-path overlap, zero shared hotspot locks, pushed frozen base on `origin`, and fallback cleanly if a remote device is offline or missing the repo. |
 | Dependent unit (needs an in-flight child's output or a held hotspot lock) or project is at 3–5 active writers | Queue serially in parent ledger | Wait via `t3_thread_wait`, integrate prerequisite, then dispatch | Serializes shared state, lockfiles, migrations, schemas and route/root configs. |
 
 ## 2. Repo-Level T3 Code Configuration
@@ -72,7 +75,8 @@ Use this brief for every writer child launched with `t3_thread_launch`. Fill eve
 
 ```text
 Role: bounded writer child of parent thread <parentThreadId>
-projectId: <projectId>
+environmentId: <local or remote environmentId>
+projectId: <projectId for that environment>
 Objective: <one bounded objective>
 Workstream: <name>
 Work unit(s): <unit IDs and scope>
@@ -81,7 +85,7 @@ Parent identity: ORCHESTRATOR (reserved exclusively for the parent thread)
 Base commit: <frozen base SHA>
 Allowed write paths: <paths>
 Forbidden paths: <paths>
-Stay on branch: <assigned branch; stay-on-branch until handoff>
+Stay on branch: <assigned branch; stay-on-branch until handoff; push to origin when running on a remote device>
 Hotspot locks owned: <lock names or none>
 Dependencies: <workstreams that must integrate before this one>
 Verification command: <exact command and expected exit code>
@@ -140,10 +144,11 @@ Return this compact report from the parent for workstream execution reports; raw
 
 ```text
 STATUS: settled|blocked|in-progress (<n> active, <n> done, <n> deferred)
+DEVICES (when --all-devices active): <active/eligible devices with load; skipped/ineligible devices with reason>
 BY CHILD THREAD:
-- <child title> (<threadId>) — Settled
+- <child title> (<threadId>, <device/environmentId>) — Settled
   - <raw command> => exit 0 (<evidence path>)
-- <child title> (<threadId>) — Kept open / Blocked
+- <child title> (<threadId>, <device/environmentId>) — Kept open / Blocked
   - <exact remaining item or circuit-breaker trigger> (<evidence path>)
 CHANGES:
 - <workstream> <changed paths> (<base or integrated commit SHA>)
