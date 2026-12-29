@@ -2099,7 +2099,8 @@ fn provider_affinity_inherited_opencode_pins_dispatch_and_record_without_oscilla
         &ul_env,
     );
     ck(&ul, 3);
-    assert!(!both(&ul).contains(&pm), "{}", both(&ul));
+    assert!(!both(&ul).contains("p-a"), "{}", both(&ul));
+    assert!(!both(&ul).contains("retry this gate on"), "{}", both(&ul));
     assert_eq!(last_row(&v)["status"], "blocked");
     assert!(
         last_row(&v)["reason"]
@@ -2386,4 +2387,69 @@ fn provider_affinity_unconfigured_driver_falls_back_to_tier_zero_and_parent_inst
     assert_eq!(j["driver_kind"], fdk);
     assert_eq!(j["target"]["providerInstanceId"], "op-b");
     assert_eq!(j["fallback"], true);
+
+    // inheritedProviderInstanceId alone pins to neon_opencode and balances to secondary instance.
+    let c_inh = caps_with(
+        &[(&pm, &pdk, "p-a"), (&fm, &fdk, "op-a"), (&fm, &fdk, "op-b")],
+        Some("p1"),
+        Some("op-a"),
+    );
+    let cf_inh = t.j("caps-inh.json");
+    wr(&cf_inh, &c_inh);
+    let o_inh = disp(&t, &t.p, v.s(), cf_inh.s(), "");
+    ck(&o_inh, 0);
+    let j_inh = jout(&o_inh);
+    assert_eq!(j_inh["route"], fr);
+    assert_eq!(j_inh["driver_kind"], fdk);
+    assert_eq!(j_inh["target"]["providerInstanceId"], "op-b");
+    assert_eq!(j_inh["fallback"], true);
+}
+#[cfg(unix)]
+#[test]
+fn provider_affinity_disallowed_tier_usage_limit_rejected_exit_2() {
+    let t = Temp::new("aff-osc-ul");
+    let r = init_repo(&t, "repo");
+    let n = status_node_script(&t);
+    let (_, pm, po, pdk, pe) = routing("plan", "medium", false);
+    let (fr, fm, _, fdk, _) = routing("plan", "medium", true);
+    // Parent thread is pinned to opencode via inheritedProviderInstanceId; op-a
+    // cannot run child tasks, so if the usage_limit branch ran first a 429 on
+    // disallowed primary p-a would log blocked (exit 3) with the primary model.
+    let mut cp_val: Value =
+        serde_json::from_str(&caps_with(&[(&pm, &pdk, "p-a")], Some("p1"), Some("op-a"))).unwrap();
+    cp_val["providers"].as_array_mut().unwrap().push(json!({
+        "providerInstanceId": "op-a",
+        "driverKind": fdk,
+        "canRunChildTask": false,
+        "models": [{"id": fm}]
+    }));
+    let cp = serde_json::to_string(&cp_val).unwrap();
+    let v = evdir(&t, "ev");
+    wr(&v.join("facts.md"), "facts\n");
+    okb(&t, &r, &v, &["plan", "medium"]);
+    let rec = plan_rec(&v, &["src/a.txt"]);
+    let mut env = fc_env(&n, &rec, "p-a", &pm, &po, &pe, &cp);
+    env.push(e("HTTP_STATUS", "429"));
+    let out = gate_run(
+        &t,
+        &r,
+        &v,
+        &[
+            "plan",
+            "medium",
+            "--from-child",
+            "--child-thread",
+            "c-osc-ul",
+            "--parent-thread",
+            "p1",
+        ],
+        &env,
+    );
+    ck(&out, 2);
+    let row = last_row(&v);
+    assert_eq!(row["status"], "invalid", "{row}");
+    let reason = row["reason"].as_str().unwrap();
+    assert!(reason.contains("violates provider affinity"), "{reason}");
+    assert!(reason.contains(&fr), "{reason}");
+    assert!(!both(&out).contains("retry this gate on"), "{}", both(&out));
 }

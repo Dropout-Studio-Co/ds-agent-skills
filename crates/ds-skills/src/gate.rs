@@ -1472,8 +1472,9 @@ fn provider_driver_kind(caps: &Value, instance_id: &str) -> Option<String> {
 }
 
 /// Resolves the minimum tier index pinned by the parent thread's active
-/// `driverKind`. Returns `None` on a cross-thread `caps.parentThreadId`
-/// mismatch, an absent/unknown instance, or an unmatched `driverKind`.
+/// `driverKind`. Returns `None` on a cross-thread or non-string non-null
+/// `caps.parentThreadId`, an absent/unknown instance, or an unmatched
+/// `driverKind`.
 fn parent_affinity_tier(
     contracts: &[routing::Contract],
     caps: &Value,
@@ -1481,13 +1482,13 @@ fn parent_affinity_tier(
     expected_parent_thread: Option<&str>,
 ) -> Option<usize> {
     if let Some(expected) = expected_parent_thread
-        && let Some(actual) = caps
-            .get("parentThreadId")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-        && actual != expected
+        && let Some(parent_val) = caps.get("parentThreadId")
+        && !parent_val.is_null()
     {
-        return None;
+        let actual = parent_val.as_str()?;
+        if !actual.is_empty() && actual != expected {
+            return None;
+        }
     }
     let inst = parent_instance.filter(|id| !id.is_empty()).or_else(|| {
         caps.get("inheritedProviderInstanceId")
@@ -2352,6 +2353,30 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
             ])
         );
     }
+    let Some(hit_idx) = contracts
+        .iter()
+        .position(|contract| contract.route == route)
+    else {
+        stop!(
+            2,
+            with_obs(vec![(
+                "reason",
+                format!("route {route} is not in gate {gate} contracts")
+            )])
+        );
+    };
+    if hit_idx < pinned_idx {
+        stop!(
+            2,
+            with_obs(vec![(
+                "reason",
+                format!(
+                    "route {route} violates provider affinity; pinned to {} ({})",
+                    contracts[pinned_idx].route, contracts[pinned_idx].driver_kind
+                ),
+            )])
+        );
+    }
     let meta_lower = info.meta.clone();
     let notice_lower = info.notice.clone();
     if info.status_429
@@ -2569,30 +2594,6 @@ fn run(skill_dir: &Path, args: Args) -> u8 {
     // Last-resort order: a fallback tier is accepted only after every live
     // instance of every earlier tier logged `usage_limit` for this gate key
     // since the last ok row (or an earlier tier has zero live instances).
-    let Some(hit_idx) = contracts
-        .iter()
-        .position(|contract| contract.route == route)
-    else {
-        stop!(
-            2,
-            with_obs(vec![(
-                "reason",
-                format!("route {route} is not in gate {gate} contracts")
-            )])
-        );
-    };
-    if hit_idx < pinned_idx {
-        stop!(
-            2,
-            with_obs(vec![(
-                "reason",
-                format!(
-                    "route {route} violates provider affinity; pinned to {} ({})",
-                    contracts[pinned_idx].route, contracts[pinned_idx].driver_kind
-                ),
-            )])
-        );
-    }
     if hit_idx > pinned_idx {
         let tried = usage_limit_tried(rows, state.last_ok, &gate, &log.args.key);
         let untried = untried_earlier_tiers_with_cooldown(
@@ -3917,6 +3918,11 @@ fn dispatch_args_cli(skill_dir: &Path, argv: &[String]) -> u8 {
             .count()
     };
     let effective_parent = (!parent_instance.is_empty()).then_some(parent_instance.as_str());
+    let balance_parent = effective_parent.or_else(|| {
+        caps.get("inheritedProviderInstanceId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+    });
     let pinned_idx = pinned_tier(&contracts, &caps, &state.rows, effective_parent, None);
     let slot_value = slot.unwrap_or(0);
     let mut selected: Option<(usize, routing::Contract, String)> = None;
@@ -3951,7 +3957,7 @@ fn dispatch_args_cli(skill_dir: &Path, argv: &[String]) -> u8 {
             continue;
         }
         available.sort_by_key(|(original, instance)| {
-            let is_parent = if !parent_instance.is_empty() && instance == &parent_instance {
+            let is_parent = if balance_parent == Some(instance.as_str()) {
                 1u8
             } else {
                 0u8
@@ -5562,6 +5568,28 @@ mod tests {
         });
         assert_eq!(
             parent_affinity_tier(&cs, &empty_parent_id, None, Some("parent-1")),
+            Some(1)
+        );
+        // Non-string non-null parentThreadId fails closed (None).
+        for bad in [json!(42), json!(true), json!({"id": "parent-1"})] {
+            let bad_parent_id = json!({
+                "parentThreadId": bad,
+                "inheritedProviderInstanceId": "oc-a",
+                "providers": [{"providerInstanceId": "oc-a", "driverKind": "opencode"}]
+            });
+            assert_eq!(
+                parent_affinity_tier(&cs, &bad_parent_id, None, Some("parent-1")),
+                None
+            );
+        }
+        // Null parentThreadId is treated as absent.
+        let null_parent_id = json!({
+            "parentThreadId": null,
+            "inheritedProviderInstanceId": "oc-a",
+            "providers": [{"providerInstanceId": "oc-a", "driverKind": "opencode"}]
+        });
+        assert_eq!(
+            parent_affinity_tier(&cs, &null_parent_id, None, Some("parent-1")),
             Some(1)
         );
         // Cross-thread mismatch fails closed (None).
