@@ -145,13 +145,13 @@ outcome() { local st why fo rc; fo=$(cd / && py final "$EVID" "$WT" "$pf" "$tag"
   case $st in
     done) rm -rf "$WT/.impl"; git clean -ffdXq; clr_pid || exit $?
       printf 'implement.sh: done. Conductor: read the full diff (git status; git diff HEAD) before running anything from it, then re-run the bootstrap.\n'; exit 0 ;;
-    escalate) patch_out "$1"; discard; printf 'implement.sh: escalated; read %s\n' "$EVID/escalation-$tag.md"; exit 5 ;;
-    *) patch_out "$1"; discard; exit 1 ;; esac; }
+    escalate) patch_out "$1"; discard; clr_pid || exit $?; printf 'implement.sh: escalated; read %s\n' "$EVID/escalation-$tag.md"; exit 5 ;;
+    *) patch_out "$1"; discard; clr_pid || exit $?; exit 1 ;; esac; }
 unavail() { py row "$EVID" "$step" "$round" "$ps" "$tier" "$1" "$2" "$3" unavailable "$WHY" "$SID" "$TIN" "$TOUT" "$COST" || die "cannot append unavailable row to $EVID/impl.log"
   printf 'implement %s round %s route=%s unavailable: %s\n' "$step" "$round" "$1" "$WHY" >&2; }
 record_cd() { local cdres crc=0; cdres=$(py cooldown set "impl:$RT" "$WHY" --if-quota) || crc=$?
   [ "$crc" != 6 ] || { TAINT=1; exit 6; }; [ "$crc" = 0 ] || cdres=""; [ -n "$cdres" ] && TRIED="${TRIED:+$TRIED, }$PINNED (reset $cdres)" || TRIED="${TRIED:+$TRIED, }$PINNED"; }
-cost_halt() { unavail "$RT" "$DSM" "$RE"; [ "${1:-}" = patch ] && { patch_out "$RT"; discard; }; printf 'implement.sh: route %s hit its cost cap of %s USD or left its spend unverified (%s); no fallback after a cost cap\n' "$RT" "$MAXCOST" "$WHY" >&2; exit 3; }
+cost_halt() { unavail "$RT" "$DSM" "$RE"; [ "${1:-}" = patch ] && { patch_out "$RT"; discard; }; clr_pid || exit $?; printf 'implement.sh: route %s hit its cost cap of %s USD or left its spend unverified (%s); no fallback after a cost cap\n' "$RT" "$MAXCOST" "$WHY" >&2; exit 3; }
 resdone() { [ -f "$WT/.impl/result.json" ] && [ ! -L "$WT/.impl/result.json" ]; }
 samehead() { [ "$(git -C "$WT" rev-parse HEAD)" = "$BASE" ]; }
 leaked() { local out rc; out=$(py leak "$EVID/impl-$tag-${EP}$1.events"); rc=$?; [ "$rc" != 6 ] || { TAINT=1; exit 6; }; [ "$rc" = 0 ] && [ "$out" = - ] && return 1; return 0; }

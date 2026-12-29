@@ -305,24 +305,17 @@ pub struct LockGuard {
 }
 
 fn remove_legacy_lock_dir(lock_path: &Path) -> Result<(), String> {
-    let parent = lock_path
-        .parent()
-        .ok_or_else(|| format!("lock {} has no parent", lock_path.display()))?;
-    let name = lock_path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or("lock");
-    let aside = parent.join(format!(
-        ".{name}.legacy.{}.{}",
-        std::process::id(),
-        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    match fs::rename(lock_path, &aside) {
-        Ok(()) => {
-            let _ = fs::remove_dir_all(&aside);
+    let _ = fs::remove_file(lock_path.join("pid"));
+    match fs::remove_dir(lock_path) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
             Ok(())
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!(
             "cannot replace legacy lock directory {}: {error}",
             lock_path.display()

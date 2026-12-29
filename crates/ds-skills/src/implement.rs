@@ -4073,11 +4073,14 @@ fn pidfile_command(argv: &[String]) -> u8 {
                     return 2;
                 }
             };
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > 65536 {
+            if meta.file_type().is_symlink()
+                || !meta.file_type().is_file()
+                || meta.len() > MAX_PIDFILE_BYTES
+            {
                 eprintln!("implement pidfile status: impl.pid is not a valid regular file");
                 return 2;
             }
-            let Ok(text) = fs::read_to_string(&target) else {
+            let Ok(text) = read_pidfile_bounded(&target) else {
                 println!("stale\t-\t-");
                 return 1;
             };
