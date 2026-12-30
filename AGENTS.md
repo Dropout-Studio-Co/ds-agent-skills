@@ -101,8 +101,9 @@ skills/ds-ui-overhaul/             SKILL.md, task-profile.json, references/ (pla
 skills/ds-media-cleanup/           SKILL.md, references/ (naming-and-jargon.md)
 skills/ds-storage-audit/           SKILL.md, references/ (os-locations.md, safety-classification.md),
                           scripts/ (t3-active-exclusions.py), tests/ (test_t3_active_exclusions.py)
-skills/ds-orchestrator/            SKILL.md, scripts/ (host-pressure.sh), references/ (t3-primitives-and-templates.md,
-                          integration-and-verification.md, compounding-intelligence.md)
+skills/ds-orchestrator/            SKILL.md, scripts/ (host-pressure.sh, priority-queue.mjs, conflict-guard.mjs),
+                          references/ (t3-primitives-and-templates.md, integration-and-verification.md,
+                          compounding-intelligence.md, priority-queue-schema.json)
 skills/ds-settle-check/            SKILL.md
 skills/dropout-studio-admin/       SKILL.md, references/ (connection-and-auth.md,
                           tools-and-resources.md, playbooks.md)
@@ -113,7 +114,7 @@ crates/ds-skills/                Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, 
                           depup.rs, depup/, gate.rs, implement.rs, premerge.rs, evals.rs,
                           conductor.rs, cooldown.rs),
                           tests/ (pyjson_tests.rs, evals_tests.rs,
-                          skill_contracts.rs, task_protocol_tests.rs, review_task_tests.rs,
+                          skill_contracts.rs, orchestrator_scheduler_tests.rs, task_protocol_tests.rs, review_task_tests.rs,
                           helium_antigravity_tests.rs, protocol_12_upgrades_tests.rs,
                           neon_quota_levers_tests.rs, neon_quota_levers_v2_gate_tests.rs,
                           neon_quota_levers_v2_conductor_tests.rs, fixtures/,
@@ -135,7 +136,7 @@ crates/ds-skills/                Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, 
   `dropout-studio-admin` is the only skill folder and frontmatter `name` that does not match the
   `ds-*` pattern (explicit naming exception; its `name` still equals its folder name);
   `ds-deps-upgrade` also declares `allowed-tools`, `license` and `disable-model-invocation`.
-- Skills under `skills/` are text-only (Markdown, JSON, POSIX shell and Python). `crates/ds-agent-docs/` and
+- Skills under `skills/` are text-only (Markdown, JSON, POSIX shell, zero-dependency Node ESM `.mjs`, and Python). `crates/ds-agent-docs/` and
   `crates/ds-skills/` are the explicit exceptions: each is one Rust crate per directory with its own
   `Cargo.toml`, `Cargo.lock` and dependencies, and they stay outside `skills/` so the text-only skill
   sync never carries build output.
@@ -158,7 +159,7 @@ crates/ds-skills/                Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, 
 - Scripts keep their executable bit (`ds-dev-protocol` `scripts/gate.sh`, `scripts/build-packet.sh`,
   `scripts/premerge-and-merge.sh`, `scripts/implement.sh`, `evals/run.sh`, `evals/fixture-check.sh`,
   `tests/smoke.sh`, `tests/gate-smoke.sh`, `tests/implement-smoke.sh`, `tests/premerge-smoke.sh` and
-  `tests/ui-routing-smoke.sh`, plus `ds-orchestrator` `scripts/host-pressure.sh`); the sourced `scripts/ds-skills.sh` resolver stays non-executable, and
+  `tests/ui-routing-smoke.sh`, plus `ds-orchestrator` `scripts/host-pressure.sh`, `scripts/priority-queue.mjs`, and `scripts/conflict-guard.mjs`); the sourced `scripts/ds-skills.sh` resolver stays non-executable, and
   `tests/ds-skills-env.sh` is sourced too.
 
 ## Always

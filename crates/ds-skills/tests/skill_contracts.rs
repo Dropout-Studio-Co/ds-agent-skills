@@ -318,7 +318,7 @@ fn all_non_exception_skills_are_model_and_harness_agnostic() {
             let is_scanned = path
                 .extension()
                 .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| matches!(extension, "md" | "py" | "json" | "sh"));
+                .is_some_and(|extension| matches!(extension, "md" | "py" | "json" | "sh" | "mjs"));
             if !is_scanned {
                 continue;
             }
@@ -1619,8 +1619,12 @@ fn orchestrator_skill_contract() {
                 continue;
             }
             assert!(
-                meta.is_file() && (name.ends_with(".md") || name.ends_with(".sh")),
-                "the skill must ship Markdown and shell scripts only: {}",
+                meta.is_file()
+                    && (name.ends_with(".md")
+                        || name.ends_with(".sh")
+                        || name.ends_with(".mjs")
+                        || name.ends_with(".json")),
+                "the skill must ship Markdown, shell, Node ESM, and JSON schema files only: {}",
                 path.display()
             );
             relative.push(
@@ -1642,11 +1646,111 @@ fn orchestrator_skill_contract() {
             "SKILL.md",
             "references/compounding-intelligence.md",
             "references/integration-and-verification.md",
+            "references/priority-queue-schema.json",
             "references/t3-primitives-and-templates.md",
+            "scripts/conflict-guard.mjs",
             "scripts/host-pressure.sh",
+            "scripts/priority-queue.mjs",
         ],
-        "the skill ships SKILL.md, the three reference files, and scripts/host-pressure.sh"
+        "the skill ships SKILL.md, the four reference files, and the three scripts"
     );
+
+    assert!(
+        text.len() <= 41687,
+        "skills/ds-orchestrator/SKILL.md must stay compacted <= 41687 bytes, got {}",
+        text.len()
+    );
+    let dev_protocol_skill = read_skill("ds-dev-protocol", "SKILL.md");
+    assert!(
+        dev_protocol_skill.len() <= 25356,
+        "skills/ds-dev-protocol/SKILL.md must stay compacted <= 25356 bytes, got {}",
+        dev_protocol_skill.len()
+    );
+
+    let schema_val: Value =
+        serde_json::from_str(&read(&root.join("references/priority-queue-schema.json")))
+            .expect("priority-queue-schema.json must be valid JSON");
+    assert_eq!(
+        schema_val["properties"]["schema_version"]["const"],
+        serde_json::json!(1)
+    );
+    let schema_text = schema_val.to_string();
+    for required in [
+        "P0",
+        "P1",
+        "P2",
+        "P3",
+        "context_signals",
+        "max_slots",
+        "min_run_sec",
+        "grace_progress_pct",
+        "cooldown_sec",
+        "age_boost_sec",
+        "depends_on",
+        "holds_locks",
+        "needs_locks",
+        "paused_by_preemption",
+        "head_sha",
+        "preempted_by",
+    ] {
+        assert!(
+            schema_text.contains(required),
+            "priority-queue-schema.json must define {required}"
+        );
+    }
+
+    let import_re =
+        Regex::new(r#"(?m)^\s*import\b.*from\s+["']([^"']+)["']"#).expect("import regex");
+    for script_name in ["scripts/priority-queue.mjs", "scripts/conflict-guard.mjs"] {
+        let sp = root.join(script_name);
+        let src = read(&sp);
+        assert!(
+            src.starts_with("#!/usr/bin/env node\n") && !src.contains('\r'),
+            "{script_name} must start with #!/usr/bin/env node and use LF endings"
+        );
+        assert!(
+            src.lines().count() <= 200,
+            "{script_name} must stay <= 200 lines, got {}",
+            src.lines().count()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&sp)
+                .expect("mjs metadata")
+                .permissions()
+                .mode();
+            assert!(
+                mode & 0o111 != 0,
+                "{script_name} must be executable (mode {mode:o})"
+            );
+        }
+        for cap in import_re.captures_iter(&src) {
+            let spec = cap.get(1).unwrap().as_str();
+            assert!(
+                spec.starts_with("node:"),
+                "{script_name} must use zero external deps (found import {spec})"
+            );
+        }
+        let src_lower = src.to_lowercase();
+        for forbidden in [
+            "macbook",
+            "windows pc",
+            "dropout-studio",
+            "beyourahi",
+            "horcrux",
+            "mind-palace",
+            "opus",
+            "sonnet",
+            "gemini",
+            "deepseek",
+        ] {
+            assert!(
+                !src_lower.contains(forbidden),
+                "{script_name} must stay repo/device/model-agnostic (found {forbidden})"
+            );
+        }
+    }
 
     let host_pressure_path = root.join("scripts/host-pressure.sh");
     let host_pressure = read(&host_pressure_path);
@@ -2419,6 +2523,25 @@ fn orchestrator_skill_contract() {
         );
     }
 
+    // Preemptive priority scheduling & race-condition/merge-conflict guard contract.
+    for required in [
+        "scripts/priority-queue.mjs",
+        "references/priority-queue-schema.json",
+        "scripts/conflict-guard.mjs",
+        "paused_by_preemption",
+        "priority inheritance",
+        "anti-thrashing hysteresis",
+        "check-dispatch",
+        "check-resume",
+        "merge-order",
+        "scan-markers",
+    ] {
+        assert!(
+            lower.contains(required),
+            "ds-orchestrator must define scheduler/conflict-guard term: {required}"
+        );
+    }
+
     // AGENTS.md Layout registration.
     let agents_text = read(&repo.join("AGENTS.md"));
     let layout = agents_text
@@ -2431,6 +2554,10 @@ fn orchestrator_skill_contract() {
         .unwrap_or(layout);
     assert!(layout.contains("skills/ds-orchestrator/"));
     assert!(layout.contains("host-pressure.sh"));
+    assert!(layout.contains("priority-queue.mjs"));
+    assert!(layout.contains("conflict-guard.mjs"));
+    assert!(layout.contains("priority-queue-schema.json"));
+    assert!(layout.contains("orchestrator_scheduler_tests.rs"));
     assert!(layout.contains("t3-primitives-and-templates.md"));
     assert!(layout.contains("integration-and-verification.md"));
     assert!(layout.contains("compounding-intelligence.md"));

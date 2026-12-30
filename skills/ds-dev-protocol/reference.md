@@ -103,6 +103,14 @@ Quick is a pre-gate path inside `SKILL.md` Section 2, not an opt-out from `ds-de
 - **Flow (in-repo):** branch/worktree from latest `origin/<default>`; Conductor edits directly (skip `EVID/`, Planner, `implement.sh`, and `premerge-and-merge.sh`); run `ds-skills routing --skill-dir skills/ds-dev-protocol check`, `bash skills/ds-dev-protocol/tests/smoke.sh` (plus `cargo test` if touching `task-profile.json`), self-review the full diff, open a PR stating `Path: skill-maintenance`, merge with `--match-head-commit` only after green CI, then sync `~/.agents/skills/` and run Step 9 cleanup.
 - **Flow (outside-repo markdown-only policy docs, e.g. `~/.agents/AGENTS.md`):** save a backup copy first, apply the exact edit, verify byte limits and `~/.agents/bin/policy-health` (restore immediately on any failure), and report the backup and checks in Step 10. Any scope growth into code/scripts/hooks/permissions stops and escalates to Gated High.
 
+## Cross-lane preemption, conflict guards & serial merge queue
+
+When multiple Gated lanes run concurrently under a parent orchestrator:
+
+- **Preemptive priority & checkpoints (`P0`–`P3`):** higher-priority lanes may preempt lower-priority active lanes only when anti-thrashing hysteresis allows (`min_run_sec`, near-completion `grace_progress_pct`, post-resume `cooldown_sec`) and priority inheritance confirms the victim holds no lock or dependency needed by a higher-priority lane. Preempted lanes persist a `paused_by_preemption` checkpoint (`branch`, `worktree`, `head_sha`, `next_step`, `saved_at`, `preempted_by`); before resuming, check `origin/<default>` base drift, dirty writes, interrupted git ops, and orphaned locks, then rebase/re-verify as needed.
+- **Pre-dispatch disjoint write sets & hotspot serialization:** verify disjoint write paths across concurrent lanes before launch and serialize shared hotspots (lockfiles, migrations/`_journal.json`, route tables, schemas, generated files, shared root configs) plus per-device unique ports/DBs/scratch dirs and pushed frozen bases for remote devices.
+- **Transactional serial merge order:** integrate concurrent lane PRs one at a time in topological `depends_on` order (breaking ties by priority and smallest blast radius), scanning for conflict markers and binding every merge to its verified `HEAD` SHA; never delete temp or worktree artifacts while active sibling PIDs are alive.
+
 ## Step 8 delivery: premerge checks
 
 `ds-skills premerge` checks the clean tree; the tier floor (final tier is the highest `Tier:` line across the re-check and `PLAN.md`; a lower one fails); and the 4-stage chronology, fail closed at exit 1:
