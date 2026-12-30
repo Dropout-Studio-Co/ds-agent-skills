@@ -2129,6 +2129,16 @@ fn fold_name(text: &str) -> String {
     text.chars().map(pytext::ignore_case).collect()
 }
 
+/// Lockfiles changed by the implementer that were not explicitly named by exact
+/// path in `plan.files`. Directory prefixes and globs never unlock a lockfile.
+fn unexpected_lockfiles<'a>(changes: &'a [(String, String)], allow: &[String]) -> Vec<&'a String> {
+    changes
+        .iter()
+        .filter(|(_, path)| is_lockfile(path) && !allow.iter().any(|entry| entry == path))
+        .map(|(_, path)| path)
+        .collect()
+}
+
 /// A lockfile basename under the reaper's case-folded comparison.
 pub(crate) fn is_lockfile(path: &str) -> bool {
     let name = fold_name(&pytext::basename(Path::new(path)));
@@ -2654,11 +2664,7 @@ fn run_final_checks(
                 .join(",")
         );
     }
-    let locks: Vec<&String> = changes
-        .iter()
-        .filter(|(_, path)| is_lockfile(path))
-        .map(|(_, path)| path)
-        .collect();
+    let locks = unexpected_lockfiles(&changes, &allow);
     if why.is_empty() && !locks.is_empty() {
         why = format!(
             "lockfile changed: {}",
@@ -5357,6 +5363,37 @@ mod tests {
             assert!(is_lockfile(path), "{path}");
         }
         assert!(!is_lockfile("notbun.lock"));
+    }
+
+    #[test]
+    fn unexpected_lockfiles_allows_only_exact_plan_file_matches() {
+        let changes = vec![
+            (
+                " M".to_string(),
+                "starters/custom-storefront/bun.lock".to_string(),
+            ),
+            (" M".to_string(), "package-lock.json".to_string()),
+            (" M".to_string(), "src/app.ts".to_string()),
+        ];
+
+        let exact_allow = vec!["starters/custom-storefront/bun.lock".to_string()];
+        assert_eq!(
+            unexpected_lockfiles(&changes, &exact_allow),
+            vec![&"package-lock.json".to_string()]
+        );
+
+        let dir_and_glob_allow = vec![
+            "starters/custom-storefront/".to_string(),
+            "*.lock".to_string(),
+            "**/*.lock".to_string(),
+        ];
+        assert_eq!(
+            unexpected_lockfiles(&changes, &dir_and_glob_allow),
+            vec![
+                &"starters/custom-storefront/bun.lock".to_string(),
+                &"package-lock.json".to_string(),
+            ]
+        );
     }
 
     fn manifest(text: &str) -> BTreeMap<String, Value> {
