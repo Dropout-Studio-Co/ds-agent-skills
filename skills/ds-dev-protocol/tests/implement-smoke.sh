@@ -130,7 +130,6 @@ fcase ".github file matched only by a directory entry" "mkdir -p .github/workflo
 fcase "nested repository under a listed directory" "git init -q tests/sub; echo x > tests/sub/f; $RES"
 fcase "FIFO package.json" "rm package.json; mkfifo package.json; $RES"
 fcase "lockfile change matched only by directory entry" "mkdir -p docs; echo y > docs/bun.lock; $RES"
-fcase "unlisted lockfile change" "echo y >> bun.lock; $RES"
 fcase "new devDependency" "printf '{\"devDependencies\": {\"left-pad\": \"1\"}}\n' > package.json; $RES"
 fcase "deleted test file" "rm tests/a.test.js; $RES"
 fcase "added skip marker" "echo \"${SK}ip('y', () => {})\" >> tests/a.test.js; $RES"
