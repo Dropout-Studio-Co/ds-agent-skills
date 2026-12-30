@@ -2940,14 +2940,14 @@ mod tests {
         ev.cfg["gates"]["epoch"][1]["efforts"] = serde_json::from_str(fallback_efforts).unwrap();
         ev.tier = "medium".to_string();
         ev.task_rank = 1;
-        let fallback = opencode_row("epoch", "medium", "high", None);
-        assert_eq!(ev.prov(&fallback, "epoch", Some("medium"), false), None);
-        let mut primary = fallback.clone();
-        primary["route"] = "neon".into();
-        primary["model"] = "gemini-4-neon".into();
-        primary["driver_kind"] = "antigravity".into();
-        primary["effort"] = "medium".into();
+        let primary = opencode_row("epoch", "medium", "medium", None);
         assert_eq!(ev.prov(&primary, "epoch", Some("medium"), false), None);
+        let mut fallback = primary.clone();
+        fallback["route"] = "neon".into();
+        fallback["model"] = "gemini-4-neon".into();
+        fallback["driver_kind"] = "antigravity".into();
+        fallback["effort"] = "high".into();
+        assert_eq!(ev.prov(&fallback, "epoch", Some("medium"), false), None);
     }
 
     #[test]

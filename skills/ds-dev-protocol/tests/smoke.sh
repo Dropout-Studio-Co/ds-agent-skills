@@ -47,7 +47,7 @@ chk "build-packet.sh is executable and <80 lines" bash -c "[ -x '$SCRIPT/build-p
 chk "four-role model routing in SKILL.md" bash -c 'f=$1; for m in $2; do grep -qF "$m" "$f" || exit 1; done; for r in "Architect & Planner" Implementer "Reviewer, Security & Epoch"; do grep -qF "$r" "$f" || exit 1; done' _ "$ROOT/SKILL.md" "$NMODEL $OMODEL $IPIN"
 chk "Orchestration V2 contract in SKILL.md" bash -c "f='$ROOT/SKILL.md'; for k in orchestrator_capabilities delegate_task task_cancel t3_submit_output 'T3 Orchestration V2' 'never poll'; do grep -qiF \"\$k\" \"\$f\" || exit 1; done"
 chk "medium/high-only effort stated" bash -c "grep -qF 'medium' '$ROOT/SKILL.md' && grep -qF 'high' '$ROOT/SKILL.md' && grep -qF 'No other model, route or account' '$ROOT/SKILL.md' && grep -qF 'implement.sh, fallback helium_opencode' '$ROOT/SKILL.md' && grep -qF 'Gemini 4 Helium' '$ROOT/SKILL.md'"
-chk "conductor effort locked to medium always" bash -c 'f=$ROOT/SKILL.md; m=$NMODEL; e=$CE; l=$CLABEL; [ "$e" = medium ] && grep -qF "conducts (Medium always)" "$f" && grep -qE "^[|] Conductor [|].*$m.*$e.*always.*never.*high" "$f" && grep -qE "Start check \(MUST\):.*$l at .$e. in T3 Code; any other model or effort stops" "$f" && ! grep -qF "medium (routine) / high" "$f" && ! grep -qF "by tier and complexity" "$f" && ! grep -qF "Gemini 4 Neon (Med/High) conducts" "$f"'
+chk "conductor effort locked to medium always" bash -c 'f=$ROOT/SKILL.md; m=$(rt conductor-tsv | sed -n 1p | cut -f3); e=$CE; l=$CLABEL; [ "$e" = medium ] && grep -qF "conducts (Medium always)" "$f" && grep -qE "^[|] Conductor [|].*$m.*$e.*always.*never.*high" "$f" && grep -qE "Start check \(MUST\):.*$l at .$e. in T3 Code; any other model or effort stops" "$f" && ! grep -qF "medium (routine) / high" "$f" && ! grep -qF "by tier and complexity" "$f" && ! grep -qF "Gemini 4 Neon (Med/High) conducts" "$f"'
 chk "scripts wired into SKILL.md" bash -c "f='$ROOT/SKILL.md'; for s in scripts/gate.sh scripts/premerge-and-merge.sh scripts/implement.sh; do grep -qF \"\$s\" \"\$f\" || exit 1; done && grep -qF 'gate.sh epoch' \"\$f\" && grep -qF 'Rounds are counted per gate from EVID/gates.log' \"\$f\""
 chk "reference.md documents T3-verified provenance" bash -c "f='$ROOT/reference.md'; test -s \"\$f\" && grep -qF 't3_thread_read' \"\$f\" && grep -qF 't3-verified' \"\$f\" && grep -qF '4-stage chronology' \"\$f\" && grep -qF 'reference.md' \"\$ROOT/SKILL.md\""
 chk "all 12 workflow skills in SKILL.md" bash -c "f='$ROOT/SKILL.md'; bt=\$(printf '\\140'); for s in tdd diagnosing-bugs pr retro setup-pre-commit codebase-design writing-for-agents domain-modeling research prototype wizard grilling; do grep -qF -- \"\$s\$bt\" \"\$f\" || exit 1; done"
@@ -90,32 +90,31 @@ chk "routing check" rt check
 chk "routing.json contract" jq -e '
   .schema_version==1 and
   .allowed_efforts==["medium","high"] and
-  ((.routes|keys)==["deepseek","helium_opencode","neon","neon_opencode"]) and
+  ((.routes|keys)==["deepseek","helium_\u0061ntigravity","helium_opencode","neon","neon_opencode"]) and
   ([.routes[]|has("accounts")]|any|not) and
-  ({neon:.routes.neon.driver_kind, deepseek:.routes.deepseek.driver_kind, neon_opencode:.routes.neon_opencode.driver_kind, helium_opencode:.routes.helium_opencode.driver_kind}=={"neon":"\u0061ntigravity","deepseek":"opencode","neon_opencode":"opencode","helium_opencode":"opencode"}) and
-  .routes.neon_opencode=={label:"Gemini 4 Neon (OpenCode)",provider:"google-ai-pl\u0061n",model:"google-ai-pl\u0061n/gemini-4-ne\u006fn",option_key:"variant",driver_kind:"opencode"} and
-  .routes.helium_opencode=={label:"Gemini 4 Helium",provider:"google-ai-pl\u0061n",model_id:"gemini-heliu\u006d",driver_kind:"opencode",max_cost_usd:0} and
+  ({neon:.routes.neon.driver_kind, deepseek:.routes.deepseek.driver_kind, neon_opencode:.routes.neon_opencode.driver_kind, helium_opencode:.routes.helium_opencode.driver_kind, helium_ag:.routes["helium_\u0061ntigravity"].driver_kind}=={"neon":"\u0061ntigravity","deepseek":"opencode","neon_opencode":"opencode","helium_opencode":"opencode","helium_ag":"\u0061ntigravity"}) and
+  .routes.neon_opencode=={label:"Gemini 4 Neon (OpenCode)",provider:"google-ai-pl\u0061n",model:"google-ai-pl\u0061n/gemini-4-ne\u006fn",option_key:"variant",driver_kind:"opencode"} and .routes.helium_opencode=={label:"Gemini 4 Helium",provider:"google-ai-pl\u0061n",model_id:"gemini-heliu\u006d",driver_kind:"opencode",max_cost_usd:0} and .routes["helium_\u0061ntigravity"]=={label:"Gemini 4 Helium (Antigravity)",provider:"google-\u0061ntigravity",model:"gemini-heliu\u006d",option_key:"thought_level",driver_kind:"\u0061ntigravity",executed_model_suffix:"-{effort}",max_cost_usd:0} and
   .routes.deepseek.max_cost_usd==0 and
   ((.gates|keys)==["epoch","plan","review","security"]) and
-  (.gates.plan|length)==2 and ([.gates.plan[].route]==["neon","neon_opencode"]) and
+  (.gates.plan|length)==2 and ([.gates.plan[].route]==["neon_opencode","neon"]) and
   .gates.plan[0].efforts=={"low":"medium","medium":"medium","high":"medium"} and
   .gates.plan[1].efforts==.gates.plan[0].efforts and .gates.plan[0].trigger_effort=="high" and .gates.plan[1].trigger_effort=="high" and
-  (.gates.review|length)==2 and ([.gates.review[].route]==["neon","neon_opencode"]) and
+  (.gates.review|length)==2 and ([.gates.review[].route]==["neon_opencode","neon"]) and
   .gates.review[0].efforts=={"low":"medium","medium":"medium","high":"medium"} and
   .gates.review[1].efforts==.gates.review[0].efforts and .gates.review[0].trigger_effort=="high" and .gates.review[1].trigger_effort=="high" and
-  (.gates.security|length)==2 and ([.gates.security[].route]==["neon","neon_opencode"]) and
+  (.gates.security|length)==2 and ([.gates.security[].route]==["neon_opencode","neon"]) and
   .gates.security[0].efforts=={"high":"medium"} and .gates.security[1].efforts==.gates.security[0].efforts and
   .gates.security[0].trigger_effort=="high" and .gates.security[1].trigger_effort=="high" and
-  (.gates.epoch|length)==2 and ([.gates.epoch[].route]==["neon","neon_opencode"]) and
+  (.gates.epoch|length)==2 and ([.gates.epoch[].route]==["neon_opencode","neon"]) and
   .gates.epoch[0].efforts=={"medium":"high","high":"high"} and .gates.epoch[1].efforts==.gates.epoch[0].efforts and
   (.gates.epoch[0]|has("trigger_effort")|not) and (.gates.epoch[1]|has("trigger_effort")|not) and
   .conductor=={"route":"neon","effort":"medium","fallbacks":["neon_opencode"]} and
-  .implementer=={"route":"deepseek","effort":"high","fallbacks":["helium_opencode"]} and
+  .implementer=={"route":"deepseek","effort":"high","fallbacks":["helium_opencode","helium_\u0061ntigravity"]} and
   ((.ui_gates|keys)==["plan","review"]) and
-  (.ui_gates.plan|length)==2 and ([.ui_gates.plan[].route]==["neon","neon_opencode"]) and
+  (.ui_gates.plan|length)==2 and ([.ui_gates.plan[].route]==["neon_opencode","neon"]) and
   .ui_gates.plan[0].efforts=={"low":"medium","medium":"medium","high":"medium"} and
   .ui_gates.plan[1].efforts==.ui_gates.plan[0].efforts and .ui_gates.plan[0].trigger_effort=="high" and .ui_gates.plan[1].trigger_effort=="high" and
-  (.ui_gates.review|length)==2 and ([.ui_gates.review[].route]==["neon","neon_opencode"]) and
+  (.ui_gates.review|length)==2 and ([.ui_gates.review[].route]==["neon_opencode","neon"]) and
   .ui_gates.review[0].efforts=={"low":"medium","medium":"medium","high":"medium"} and
   .ui_gates.review[1].efforts==.ui_gates.review[0].efforts and .ui_gates.review[0].trigger_effort=="high" and .ui_gates.review[1].trigger_effort=="high" and
   .routes.neon.executed_model_suffix=="-{effort}" and
@@ -129,13 +128,14 @@ chk "routing derives roles" bash -c '
   IFS=$'"'"'\t'"'"' read -r CP CR CM CO CE CL CDK <<< "$(S "$1" conductor-tsv | sed -n 1p)"
   IFS=$'"'"'\t'"'"' read -r GP GR GM GO GDK <<< "$(S "$1" gate-tsv plan | sed -n 1p)"
   [ "$IPIN" = "$IM#$IE" ] && [ "$IDK" = "$(jq -r .routes.deepseek.driver_kind "$1/routing.json")" ] && [ "$CE" = medium ] && [ "$CL" = "$(jq -r .routes.neon.label "$1/routing.json")" ] &&
-  [ "$GR" = neon ] && [ "$GM" = "$(jq -r .routes.neon.model "$1/routing.json")" ] && [ "$GDK" = "$(jq -r .routes.neon.driver_kind "$1/routing.json")" ] && [ -n "$GO" ] && [ -n "$CO" ] &&
-  [ "$(S "$1" gate-tsv plan | wc -l | tr -d " ")" = 2 ] && [ "$(S "$1" gate-tsv plan | sed -n 2p | cut -f2)" = neon_opencode ] && [ "$(S "$1" gate-tsv plan | sed -n 2p | cut -f3)" = "$(jq -r .routes.neon_opencode.model "$1/routing.json")" ] && [ "$(S "$1" gate-tsv plan | sed -n 2p | cut -f4)" = variant ] && [ "$(S "$1" gate-tsv plan | sed -n 2p | cut -f5)" = opencode ] &&
+  [ "$GR" = neon_opencode ] && [ "$GM" = "$(jq -r .routes.neon_opencode.model "$1/routing.json")" ] && [ "$GDK" = "$(jq -r .routes.neon_opencode.driver_kind "$1/routing.json")" ] && [ -n "$GO" ] && [ -n "$CO" ] &&
+  [ "$(S "$1" gate-tsv plan | wc -l | tr -d " ")" = 2 ] && [ "$(S "$1" gate-tsv plan | sed -n 2p | cut -f2)" = neon ] && [ "$(S "$1" gate-tsv plan | sed -n 2p | cut -f3)" = "$(jq -r .routes.neon.model "$1/routing.json")" ] && [ "$(S "$1" gate-tsv plan | sed -n 2p | cut -f4)" = thought_level ] && [ "$(S "$1" gate-tsv plan | sed -n 2p | cut -f5)" = "$(jq -r .routes.neon.driver_kind "$1/routing.json")" ] &&
   [ "$(S "$1" conductor-tsv | wc -l | tr -d " ")" = 2 ] && [ "$(S "$1" conductor-tsv | sed -n 2p | cut -f2)" = neon_opencode ] && [ "$(S "$1" conductor-tsv | sed -n 2p | cut -f3)" = "$(jq -r .routes.neon_opencode.model "$1/routing.json")" ] && [ "$(S "$1" conductor-tsv | sed -n 2p | cut -f5)" = medium ] &&
   [ "$(S "$1" effort review low "")" = medium ] && [ "$(S "$1" effort review low 1)" = high ] && [ "$(S "$1" effort review medium "")" = medium ] && [ "$(S "$1" effort review high "")" = medium ] &&
   [ "$(S "$1" effort plan high "")" = medium ] && [ "$(S "$1" effort plan high 1)" = high ] && [ "$(S "$1" effort security high)" = medium ] && [ "$(S "$1" effort epoch high)" = high ] &&
   [ "$(S "$1" effort plan medium "" neon_opencode)" = medium ] && [ "$(S "$1" effort plan medium 1 neon_opencode)" = high ] && [ "$(S "$1" effort epoch high "" neon_opencode)" = high ] &&
-  [ "$(S "$1" impl-tsv | wc -l | tr -d " ")" = 2 ] && IFS=$'"'"'\t'"'"' read -r HR HP HM HMID HE HPIN HDK HMC <<< "$(S "$1" impl-tsv | sed -n 2p)" && [ "$HR" = helium_opencode ] && [ "$HP" = "$(jq -r .routes.helium_opencode.provider "$1/routing.json")" ] && [ "$HMID" = "$(jq -r .routes.helium_opencode.model_id "$1/routing.json")" ] && [ "$HM" = "$HP/$HMID" ] && [ "$HE" = high ] && [ "$HPIN" = "$HM#$HE" ] && [ "$HMC" = 0 ] &&
+  [ "$(S "$1" impl-tsv | wc -l | tr -d " ")" = 3 ] && IFS=$'"'"'\t'"'"' read -r HR HP HM HMID HE HPIN HDK HMC <<< "$(S "$1" impl-tsv | sed -n 2p)" && [ "$HR" = helium_opencode ] && [ "$HP" = "$(jq -r .routes.helium_opencode.provider "$1/routing.json")" ] && [ "$HMID" = "$(jq -r .routes.helium_opencode.model_id "$1/routing.json")" ] && [ "$HM" = "$HP/$HMID" ] && [ "$HE" = high ] && [ "$HPIN" = "$HM#$HE" ] && [ "$HMC" = 0 ] &&
+  IFS=$'"'"'\t'"'"' read -r AR AP AM AMID AE APIN ADK AMC <<< "$(S "$1" impl-tsv | sed -n 3p)" && [ "$ADK" = "$CDK" ] && [ "$AE" = high ] && [ "$AMC" = 0 ] && ! S "$1" opencode-config "$AR" >/dev/null 2>&1 &&
   [ "$(S "$1" opencode-config helium_opencode | jq -r .model)" = "$HPIN" ] && [ "$(S "$1" opencode-config | jq -r .model)" = "$IPIN" ] && ! S "$1" opencode-config ghost >/dev/null 2>&1 && ! S "$1" opencode-config one two >/dev/null 2>&1
 ' _ "$ROOT"
 chk "check-triggers normalizes tags and rejects empty/omitted/whitespace/unknown/wrong-gate/epoch" bash -c '
@@ -204,7 +204,7 @@ mutate() { rm -rf "$T/skill"; cp -R "$ROOT" "$T/skill"; local pt='.routes.pt // 
     gate-nonmono) setcfg '.gates.plan[0].efforts.low = "high"' ;;
     ui-nonmono) setcfg '.ui_gates.review[0].efforts.low = "high"' ;;
     gate-empty) setcfg '.gates.plan = []' ;;
-    gate-dup) setcfg '.gates.review[1].route = "neon"' ;;
+    gate-dup) setcfg '.gates.review[1].route = "neon_opencode"' ;;
     gate-model-id) setcfg '.gates.plan[1].route = "deepseek"' ;;
     conductor-fallback-self) setcfg '.conductor.fallbacks = ["neon"]' ;;
     impl-fallback) setcfg '.implementer.fallbacks = ["neon_opencode"]' ;;
@@ -236,7 +236,7 @@ jq '
   .routes.alt_review = {label:"Alt Reviewer", provider:"alt-reviewer", model:"alt-review-1", option_key:"effort", driver_kind:"alt-review-driver"} |
   .routes.alt_fallback = {label:"Alt Fallback", provider:"alt-fallback", model:"alt-fallback-1", option_key:"effort", driver_kind:"alt-fallback-driver"} |
   .routes.deepseek += {label:"Alt Implementer", provider:"alt-impl", model_id:"alt-code-1", driver_kind:"alt-code-driver"} |
-  .conductor = {route:"neon", effort:"medium", fallbacks:["alt_review"]} | .gates.plan = .gates.plan[0] |
+  .conductor = {route:"neon", effort:"medium", fallbacks:["alt_review"]} | .gates.plan = (.gates.plan[0] | .route = "neon") |
   .gates.review = [(.gates.review[0] | .route = "alt_review"), (.gates.review[1] | .route = "alt_fallback")] |
   .gates.security = [(.gates.security[0] | .route = "alt_review"), (.gates.security[1] | .route = "alt_fallback")] |
   .gates.epoch = [(.gates.epoch[0] | .route = "alt_review"), (.gates.epoch[1] | .route = "alt_fallback")]

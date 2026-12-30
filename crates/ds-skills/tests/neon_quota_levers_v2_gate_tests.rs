@@ -637,9 +637,10 @@ fn gate_from_child_refuses_downgrades_dirty_tree_and_early_fallback() {
     let (_, pm, po, pdk, pe) = routing("plan", "medium", false);
     let (_, fm, fo, fdk, fe) = routing("plan", "medium", true);
     let cp = caps(&[(&pm, &pdk, "a"), (&fm, &fdk, "op-a")]);
+    let opt_want = format!("child {po}");
     let cases: [(&str, &str, &str, &str, &str, &str); 5] = [
         ("model", "gemini-4-pro", &po, &pe, "a", "child model"),
-        ("effort", &pm, &po, "low", "a", "child thought_level"),
+        ("effort", &pm, &po, "low", "a", opt_want.as_str()),
         ("account", &pm, &po, &pe, "ghost", "not a live"),
         ("fallback", &fm, &fo, &fe, "op-a", "last-resort only"),
         ("dirty", &pm, &po, &pe, "a", "dirty"),
@@ -2052,36 +2053,19 @@ fn provider_affinity_inherited_opencode_pins_dispatch_and_record_without_oscilla
     let k = sha_file(&v.join("facts.md"));
     let rec = plan_rec(&v, &["src/a.txt"]);
 
-    // dispatch-args pins to neon_opencode without neon exhaustion.
+    // Child gates prioritize tier 0 (neon_opencode) even when the Conductor's
+    // inheritedProviderInstanceId is on tier 1 (neon / antigravity).
     let o = disp(&t, &r, v.s(), cf.s(), "");
     ck(&o, 0);
     let j = jout(&o);
-    assert_eq!(j["route"], fr);
-    assert_eq!(j["driver_kind"], fdk);
-    assert_eq!(j["target"]["providerInstanceId"], "op-a");
-    assert_eq!(j["fallback"], true);
+    assert_eq!(j["route"], pr);
+    assert_eq!(j["driver_kind"], pdk);
+    assert_eq!(j["target"]["providerInstanceId"], "p-a");
+    assert_eq!(j["fallback"], false);
 
-    // Attempt to oscillate back to primary neon is rejected exit 2.
-    let osc = fc(
-        (&t, &r, &v),
-        ("plan", "medium"),
-        "c-osc",
-        (&rec, &n),
-        "p-a",
-        (&pm, &po, &pe),
-        &cp,
-    );
-    ck(&osc, 2);
-    let osc_reason = last_row(&v)["reason"].as_str().unwrap().to_string();
-    assert!(
-        osc_reason.contains("violates provider affinity"),
-        "{osc_reason}"
-    );
-    assert!(osc_reason.contains(&fr), "{osc_reason}");
-    assert!(!v.join(format!("plan-{k}.json")).exists());
-
-    // usage_limit on the sole live opencode instance never suggests neon; blocks exit 3.
-    let mut ul_env = fc_env(&n, &rec, "op-a", &fm, &fo, &fe, &cp);
+    // Exhausting tier 0 unlocks tier 1 (neon), and once tier 1 records ok,
+    // EVID-wide non-oscillation rejects oscillating back to tier 0.
+    let mut ul_env = fc_env(&n, &rec, "p-a", &pm, &po, &pe, &cp);
     ul_env.push(e("HTTP_STATUS", "429"));
     let ul = gate_run(
         &t,
@@ -2098,20 +2082,40 @@ fn provider_affinity_inherited_opencode_pins_dispatch_and_record_without_oscilla
         ],
         &ul_env,
     );
-    ck(&ul, 3);
-    assert!(!both(&ul).contains("p-a"), "{}", both(&ul));
-    assert!(!both(&ul).contains("retry this gate on"), "{}", both(&ul));
-    assert_eq!(last_row(&v)["status"], "blocked");
-    assert!(
-        last_row(&v)["reason"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("{fm} quota exhausted on every live instance")),
-        "{}",
-        last_row(&v)
-    );
+    ck(&ul, 2);
+    assert!(both(&ul).contains("op-a"), "{}", both(&ul));
 
-    // Valid opencode run succeeds without exhausting neon.
+    let fb_ok = fc(
+        (&t, &r, &v),
+        ("plan", "medium"),
+        "c-fb-ok",
+        (&rec, &n),
+        "op-a",
+        (&fm, &fo, &fe),
+        &cp,
+    );
+    ck(&fb_ok, 0);
+    assert!(v.join(format!("plan-{k}.json")).exists());
+
+    // Subsequent attempt to oscillate back to tier 0 in the same EVID is rejected exit 2.
+    let osc = fc(
+        (&t, &r, &v),
+        ("plan", "medium"),
+        "c-osc",
+        (&rec, &n),
+        "p-a",
+        (&pm, &po, &pe),
+        &cp,
+    );
+    ck(&osc, 2);
+    let osc_reason = last_row(&v)["reason"].as_str().unwrap().to_string();
+    assert!(
+        osc_reason.contains("violates provider affinity"),
+        "{osc_reason}"
+    );
+    assert!(osc_reason.contains(&fr), "{osc_reason}");
+
+    // Fresh EVID runs tier 0 directly without touching tier 1.
     let v_ok = evdir(&t, "ev-ok");
     wr(&v_ok.join("facts.md"), "facts\n");
     okb(&t, &r, &v_ok, &["plan", "medium"]);
@@ -2122,16 +2126,14 @@ fn provider_affinity_inherited_opencode_pins_dispatch_and_record_without_oscilla
         ("plan", "medium"),
         "c-ok",
         (&rec_ok, &n),
-        "op-a",
-        (&fm, &fo, &fe),
+        "p-a",
+        (&pm, &po, &pe),
         &cp,
     );
     ck(&ok_run, 0);
     assert!(v_ok.join(format!("plan-{k_ok}.json")).is_file());
-    assert_eq!(last_row(&v_ok)["route"], fr);
-    assert_eq!(last_row(&v_ok)["driver_kind"], fdk);
-    // Primary route name must not appear as an exhaustion blocker.
-    assert_ne!(last_row(&v_ok)["route"], pr);
+    assert_eq!(last_row(&v_ok)["route"], pr);
+    assert_eq!(last_row(&v_ok)["driver_kind"], pdk);
 }
 #[cfg(unix)]
 #[test]
@@ -2354,7 +2356,7 @@ fn provider_affinity_unconfigured_driver_falls_back_to_tier_zero_and_parent_inst
     let t = Temp::new("aff-misc");
     let v = evdir(&t, "ev");
     let (pr, pm, _, pdk, _) = routing("plan", "medium", false);
-    let (fr, fm, _, fdk, _) = routing("plan", "medium", true);
+    let (_fr, fm, _, fdk, _) = routing("plan", "medium", true);
 
     // Unconfigured active driverKind falls back to tier 0 primary chain.
     let mut other_caps: Value = serde_json::from_str(&caps_with(
@@ -2376,33 +2378,42 @@ fn provider_affinity_unconfigured_driver_falls_back_to_tier_zero_and_parent_inst
     assert_eq!(jout(&o)["route"], pr);
     assert_eq!(jout(&o)["fallback"], false);
 
-    // --parent-instance on opencode pins to neon_opencode and load-balances within that tier.
-    let c_op = caps(&[(&pm, &pdk, "p-a"), (&fm, &fdk, "op-a"), (&fm, &fdk, "op-b")]);
+    // --parent-instance on tier 1 does not override child gate priority:
+    // dispatch-args still selects tier 0 (neon_opencode) and balances within tier 0.
+    let c_op = caps(&[(&pm, &pdk, "p-a"), (&pm, &pdk, "p-b"), (&fm, &fdk, "op-a")]);
     let cf_op = t.j("caps-op.json");
     wr(&cf_op, &c_op);
     let o = disp(&t, &t.p, v.s(), cf_op.s(), "--parent-instance op-a");
     ck(&o, 0);
     let j = jout(&o);
-    assert_eq!(j["route"], fr);
-    assert_eq!(j["driver_kind"], fdk);
-    assert_eq!(j["target"]["providerInstanceId"], "op-b");
-    assert_eq!(j["fallback"], true);
+    assert_eq!(j["route"], pr);
+    assert_eq!(j["driver_kind"], pdk);
+    assert_eq!(j["target"]["providerInstanceId"], "p-a");
+    assert_eq!(j["fallback"], false);
 
-    // inheritedProviderInstanceId alone pins to neon_opencode and balances to secondary instance.
+    // --parent-instance on p-a balances to secondary tier-0 instance p-b.
+    let o2 = disp(&t, &t.p, v.s(), cf_op.s(), "--parent-instance p-a");
+    ck(&o2, 0);
+    let j2 = jout(&o2);
+    assert_eq!(j2["route"], pr);
+    assert_eq!(j2["target"]["providerInstanceId"], "p-b");
+    assert_eq!(j2["fallback"], false);
+
+    // inheritedProviderInstanceId on p-a also balances to secondary tier-0 instance p-b.
     let c_inh = caps_with(
-        &[(&pm, &pdk, "p-a"), (&fm, &fdk, "op-a"), (&fm, &fdk, "op-b")],
+        &[(&pm, &pdk, "p-a"), (&pm, &pdk, "p-b"), (&fm, &fdk, "op-a")],
         Some("p1"),
-        Some("op-a"),
+        Some("p-a"),
     );
     let cf_inh = t.j("caps-inh.json");
     wr(&cf_inh, &c_inh);
     let o_inh = disp(&t, &t.p, v.s(), cf_inh.s(), "");
     ck(&o_inh, 0);
     let j_inh = jout(&o_inh);
-    assert_eq!(j_inh["route"], fr);
-    assert_eq!(j_inh["driver_kind"], fdk);
-    assert_eq!(j_inh["target"]["providerInstanceId"], "op-b");
-    assert_eq!(j_inh["fallback"], true);
+    assert_eq!(j_inh["route"], pr);
+    assert_eq!(j_inh["driver_kind"], pdk);
+    assert_eq!(j_inh["target"]["providerInstanceId"], "p-b");
+    assert_eq!(j_inh["fallback"], false);
 }
 #[cfg(unix)]
 #[test]
@@ -2412,9 +2423,9 @@ fn provider_affinity_disallowed_tier_usage_limit_rejected_exit_2() {
     let n = status_node_script(&t);
     let (_, pm, po, pdk, pe) = routing("plan", "medium", false);
     let (fr, fm, _, fdk, _) = routing("plan", "medium", true);
-    // Parent thread is pinned to opencode via inheritedProviderInstanceId; op-a
-    // cannot run child tasks, so if the usage_limit branch ran first a 429 on
-    // disallowed primary p-a would log blocked (exit 3) with the primary model.
+    // EVID is already pinned to tier 1 via a prior ok row on fr; a 429 on
+    // disallowed tier 0 p-a must be rejected exit 2 (violates provider affinity)
+    // before the usage_limit handler runs.
     let mut cp_val: Value =
         serde_json::from_str(&caps_with(&[(&pm, &pdk, "p-a")], Some("p1"), Some("op-a"))).unwrap();
     cp_val["providers"].as_array_mut().unwrap().push(json!({
@@ -2427,6 +2438,13 @@ fn provider_affinity_disallowed_tier_usage_limit_rejected_exit_2() {
     let v = evdir(&t, "ev");
     wr(&v.join("facts.md"), "facts\n");
     okb(&t, &r, &v, &["plan", "medium"]);
+    wr(
+        &v.join("gates.log"),
+        format!(
+            "{}\n",
+            json!({"gate": "plan", "status": "ok", "route": fr, "driver_kind": fdk, "session_id": "prev-ok"})
+        ),
+    );
     let rec = plan_rec(&v, &["src/a.txt"]);
     let mut env = fc_env(&n, &rec, "p-a", &pm, &po, &pe, &cp);
     env.push(e("HTTP_STATUS", "429"));
