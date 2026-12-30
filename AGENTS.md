@@ -88,11 +88,11 @@ skills/ds-deps-upgrade/           SKILL.md, README.md, references/ (ecosystems.m
 skills/ds-dev-protocol/       SKILL.md, routing.json, reference.md, review-gate-brief.md, plan-gate-brief.md,
                           implementer-brief.md, plan-schema.json, review-schema.json, opencode/,
                           scripts/ (gate.sh, implement.sh, ds-skills.sh, build-packet.sh,
-                          premerge-and-merge.sh),
+                          premerge-and-merge.sh, opencode-account-pool.py),
                           evals/ (fixtures/, fixture-check.sh, run.sh,
                           rubric.json, answer-key.md, keys.txt, inputs.sha256, README.md),
                           tests/ (smoke.sh, gate-smoke.sh, implement-smoke.sh, premerge-smoke.sh,
-                          ui-routing-smoke.sh, ds-skills-env.sh)
+                          ui-routing-smoke.sh, ds-skills-env.sh, test_opencode_account_pool.py)
 skills/ds-responsive/     SKILL.md, references/ (platforms.md)
 skills/ds-handoff/         SKILL.md
 skills/ds-agent-docs/           SKILL.md, references/ (audit-rubric.md, agent-surfaces.md)
@@ -110,9 +110,11 @@ crates/ds-agent-docs/             Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs,
                           git.rs, redact.rs, repo.rs)
 crates/ds-skills/                Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, pyjson.rs, pytext.rs,
                           pyargparse.rs, wordtable.rs, routing.rs, task_protocol.rs, review_task.rs,
-                          depup.rs, depup/, gate.rs, implement.rs, premerge.rs, evals.rs, conductor.rs),
+                          depup.rs, depup/, gate.rs, implement.rs, premerge.rs, evals.rs,
+                          conductor.rs, cooldown.rs),
                           tests/ (pyjson_tests.rs, evals_tests.rs,
                           skill_contracts.rs, task_protocol_tests.rs, review_task_tests.rs,
+                          helium_antigravity_tests.rs, protocol_12_upgrades_tests.rs,
                           neon_quota_levers_tests.rs, neon_quota_levers_v2_gate_tests.rs,
                           neon_quota_levers_v2_conductor_tests.rs, fixtures/,
                           depup_support/, depup_*.rs)
@@ -133,7 +135,7 @@ crates/ds-skills/                Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, 
   `dropout-studio-admin` is the only skill folder and frontmatter `name` that does not match the
   `ds-*` pattern (explicit naming exception; its `name` still equals its folder name);
   `ds-deps-upgrade` also declares `allowed-tools`, `license` and `disable-model-invocation`.
-- Skills under `skills/` are text-only (Markdown, JSON and POSIX shell). `crates/ds-agent-docs/` and
+- Skills under `skills/` are text-only (Markdown, JSON, POSIX shell and Python). `crates/ds-agent-docs/` and
   `crates/ds-skills/` are the explicit exceptions: each is one Rust crate per directory with its own
   `Cargo.toml`, `Cargo.lock` and dependencies, and they stay outside `skills/` so the text-only skill
   sync never carries build output.

@@ -33,10 +33,10 @@ Once installed, type the phrase in the right column whenever you want to use a s
 
 | Skill | What it does | What to type |
 | --- | --- | --- |
-| [`ds-dev-protocol`](skills/ds-dev-protocol/) | Runs a strict step-by-step plan, build, review, and merge workflow for coding tasks in T3 Code (Antigravity and OpenCode providers), with OpenCode for the implementer. | Runs automatically |
+| [`ds-dev-protocol`](skills/ds-dev-protocol/) | Runs a strict step-by-step plan, build, review, and merge workflow for coding tasks in T3 Code (Antigravity and OpenCode providers), with OpenCode-first gates and Antigravity fallback for the implementer. | Runs automatically |
 | [`ds-handoff`](skills/ds-handoff/) | Produces a copyable session handoff (no args) or hands off and continues in a fresh session with a next-step directive (with args). | `/ds-handoff` or `/ds-handoff <next task>` (or `Safe Switch` when routed) |
 | [`ds-consolidate`](skills/ds-consolidate/) | Gathers unfinished work from all branches, copies, worktrees, stashes, and pull requests into the default branch, verifies everything is safe, and cleans up leftovers. | `consolidate` or `/ds-consolidate` |
-| [`ds-orchestrator`](skills/ds-orchestrator/) | Acts as the single parent orchestrator for T3 Code threads — resolves the project, adopts mentioned threads after verification, plans bounded workstreams, launches worktree-isolated child threads, and enforces proof-first integration and a strict settle gate. | `Run ds-orchestrator.` |
+| [`ds-orchestrator`](skills/ds-orchestrator/) | Acts as the single parent orchestrator for T3 Code threads — resolves the project, adopts mentioned threads after verification, plans bounded workstreams, launches worktree-isolated child threads with host-pressure gating and multi-device support, and enforces proof-first integration and instant post-merge settlement. | `Run ds-orchestrator.` |
 | [`ds-settle-check`](skills/ds-settle-check/) | Audits the current thread, workspace, and linked parent/child threads for unfinished, partial, optional, or unverified work, finishes all AI-doable items in the current thread, re-verifies, and returns an ultra-short remaining list or settle confirmation. | `/ds-settle-check` or `/ds-settle-check audit-only` |
 
 ### UI & Design
@@ -65,7 +65,7 @@ Once installed, type the phrase in the right column whenever you want to use a s
 | Skill | What it does | What to type |
 | --- | --- | --- |
 | [`ds-media-cleanup`](skills/ds-media-cleanup/) | Cleans up movie and TV libraries — standardizes movie, TV show, and episode filenames (and season folders), infers your library's naming style, and flags duplicates with quality-to-size keep/remove recommendations without deleting files. | `/ds-media-cleanup` or `/ds-media-cleanup <path or drive>` |
-| [`ds-storage-audit`](skills/ds-storage-audit/) | Audits your computer's storage — finds what is safe to remove, explains what each item is, and reports how much each one frees plus the total reclaimable space, without deleting anything. | `/ds-storage-audit` or `/ds-storage-audit <path or drive>` |
+| [`ds-storage-audit`](skills/ds-storage-audit/) | Audits your computer's storage — finds what is safe to remove (auto-excluding active unsettled T3 Code threads), explains what each item is, and reports how much each one frees plus the total reclaimable space, without deleting anything. | `/ds-storage-audit` or `/ds-storage-audit <path or drive>` |
 
 ### Good to Know
 
