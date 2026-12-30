@@ -76,8 +76,8 @@ function checkDispatch(manifest) {
     if (!isObj(w) || typeof w.id !== "string" || !w.id || typeof w.project_id !== "string" || !w.project_id || ids.has(w.id)) fail(`invalid or duplicate workstream: ${w?.id}`);
     ids.add(w.id);
     for (const k of ["write_paths", "depends_on"]) if (w[k] !== undefined && !Array.isArray(w[k])) fail(`${w.id}.${k} must be array`);
-    if (w.device_id !== undefined && (typeof w.device_id !== "string" || !w.device_id.trim())) fail(`invalid device_id: ${w.id}`);
-    if (w.db != null && (typeof w.db !== "string" || !w.db.trim())) fail(`invalid db: ${w.id}`);
+    if (w.device_id !== undefined && (typeof w.device_id !== "string" || !w.device_id || w.device_id !== w.device_id.trim())) fail(`invalid device_id: ${w.id}`);
+    if (w.db != null && (typeof w.db !== "string" || !w.db || w.db !== w.db.trim())) fail(`invalid db: ${w.id}`);
     if (w.base_sha != null && (typeof w.base_sha !== "string" || !SHA_RE.test(w.base_sha))) fail(`invalid base_sha: ${w.id}`);
     if (w.port != null && (!Number.isInteger(w.port) || w.port < 1 || w.port > 65535)) fail(`invalid port: ${w.id}`);
     w._paths = (w.write_paths || []).map(normPath); w._hot = [...new Set(w._paths.map((p) => hotspotKey(p, extra)).filter(Boolean))]; w._deps = new Set(w.depends_on || []);
@@ -115,11 +115,12 @@ function checkResume(opts) {
   validateRef(base, "--base"); if (git(wt, ["rev-parse", "--is-inside-work-tree"]).trim() !== "true") fail("not a git worktree");
   const head = git(wt, ["rev-parse", "HEAD"]).trim(), [behind, ahead] = git(wt, ["rev-list", "--left-right", "--count", "--end-of-options", `${base}...HEAD`]).trim().split(/\s+/).map(Number), hazards = [];
   if (behind > 0) hazards.push({ kind: "stale_base_drift", behind, base });
-  if (opts["expected-sha"]) { if (!SHA_RE.test(opts["expected-sha"])) fail("invalid 40-hex --expected-sha"); if (head !== opts["expected-sha"]) hazards.push({ kind: "sha_mismatch", expected: opts["expected-sha"], actual: head }); }
+  if (opts["expected-sha"] !== undefined) { if (!SHA_RE.test(opts["expected-sha"])) fail("invalid 40-hex --expected-sha"); if (head !== opts["expected-sha"]) hazards.push({ kind: "sha_mismatch", expected: opts["expected-sha"], actual: head }); }
   const status = git(wt, ["status", "--porcelain", "--untracked-files=all"]);
   if (status.trim()) hazards.push({ kind: "dirty_worktree", files: status.trim().split("\n").length });
   for (const m of ["MERGE_HEAD", "rebase-merge", "rebase-apply", "index.lock"]) if (fs.existsSync(path.resolve(wt, git(wt, ["rev-parse", "--git-path", m]).trim()))) hazards.push({ kind: "interrupted_git_op", marker: m });
-  if (opts["lock-file"]) {
+  if (opts["lock-file"] !== undefined) {
+    if (!opts["lock-file"].trim()) fail("invalid --lock-file");
     let exists = true; try { fs.lstatSync(opts["lock-file"]); } catch (e) { if (e.code === "ENOENT") exists = false; else fail(`cannot stat --lock-file: ${e.message}`); }
     if (exists) {
       const txt = readBoundedFile(opts["lock-file"], "--lock-file").trim();
@@ -157,7 +158,7 @@ function scanMarkers(opts) {
   const wt = opts.worktree, base = opts.base; if (!wt || !base) fail("scan-markers requires --worktree and --base");
   validateRef(base, "--base"); if (git(wt, ["rev-parse", "--is-inside-work-tree"]).trim() !== "true") fail("not a git worktree");
   const top = fs.realpathSync(git(wt, ["rev-parse", "--show-toplevel"]).trim()), head = git(wt, ["rev-parse", "HEAD"]).trim(), hazards = [], conflict_markers = [];
-  if (opts["verified-sha"]) { if (!SHA_RE.test(opts["verified-sha"])) fail("invalid 40-hex --verified-sha"); if (head !== opts["verified-sha"]) hazards.push({ kind: "sha_mismatch", expected: opts["verified-sha"], actual: head }); }
+  if (opts["verified-sha"] !== undefined) { if (!SHA_RE.test(opts["verified-sha"])) fail("invalid 40-hex --verified-sha"); if (head !== opts["verified-sha"]) hazards.push({ kind: "sha_mismatch", expected: opts["verified-sha"], actual: head }); }
   if (git(wt, ["diff", "--check", "--end-of-options", base, "--"], true) === null) hazards.push({ kind: "git_diff_check_failed" });
   const raw = git(wt, ["diff", "--numstat", "-z", "--no-renames", "--end-of-options", base, "--"]);
   for (const entry of raw.split("\0").filter(Boolean)) {
@@ -165,14 +166,16 @@ function scanMarkers(opts) {
     if (t1 < 0 || t2 < 0) continue;
     const a = entry.slice(0, t1), d = entry.slice(t1 + 1, t2), rel = entry.slice(t2 + 1);
     if (!rel || (a === "-" && d === "-")) continue;
-    const full = path.resolve(top, rel); let fd;
+    const full = path.resolve(top, rel); let lst, fd;
+    try { lst = fs.lstatSync(full); } catch (e) { if (e.code === "ENOENT") continue; hazards.push({ kind: "file_read_error", file: rel, code: e.code }); continue; }
+    if (lst.isSymbolicLink() || !lst.isFile()) continue;
     try {
-      const lst = fs.lstatSync(full); if (lst.isSymbolicLink() || !lst.isFile()) continue;
       const real = fs.realpathSync(full); if (real !== top && !real.startsWith(`${top}${path.sep}`)) fail(`path escapes worktree: ${rel}`);
-      fd = fs.openSync(real, OPEN_FLAGS); const st = fs.fstatSync(fd); if (!st.isFile()) continue;
+      fd = fs.openSync(real, OPEN_FLAGS); const st = fs.fstatSync(fd);
+      if (!st.isFile()) { hazards.push({ kind: "file_read_error", file: rel, reason: "non_regular_file" }); continue; }
       if (st.size > MAX_BYTES) { hazards.push({ kind: "oversized_file_skipped", file: rel }); continue; }
       fs.readFileSync(fd, "utf8").split(/\r?\n/).forEach((ln, idx) => { if (MARKER_RE.test(ln)) conflict_markers.push({ file: rel, line: idx + 1 }); });
-    } catch { continue; } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} }
+    } catch (e) { hazards.push({ kind: "file_read_error", file: rel, code: e.code || "ERR" }); } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} }
   }
   emit({ ok: !hazards.length && !conflict_markers.length, head, conflict_markers, hazards }, !hazards.length && !conflict_markers.length ? 0 : 1);
 }

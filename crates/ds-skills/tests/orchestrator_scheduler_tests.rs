@@ -984,14 +984,14 @@ fn priority_queue_security_validation_age_boost_and_lock_exclusivity() {
     let ex = parse_stdout_json(&ex_out, "excess slot preemption");
     assert_eq!(ex["dispatch_after_preempt"], json!(["c-p0"]));
 
-    // age_boost_sec promotes aged P3 over fresh P3 when max_slots=1.
+    // age_boost_sec promotes aged P3 (rank 3 -> 2) ahead of later-enqueued fresh P2 when max_slots=1.
     write_json(
         &state_file,
         &json!({
             "schema_version": 1,
             "config": { "max_slots": 1, "age_boost_sec": 3600 },
             "tasks": [
-                { "id": "fresh-p3", "project_id": "p", "priority": "P3", "status": "queued", "enqueued_at": "2026-01-01T02:00:00Z" },
+                { "id": "fresh-p2", "project_id": "p", "priority": "P2", "status": "queued", "enqueued_at": "2026-01-01T02:00:00Z" },
                 { "id": "aged-p3", "project_id": "p", "priority": "P3", "status": "queued", "enqueued_at": "2026-01-01T00:00:00Z" }
             ],
             "history": []
@@ -1229,4 +1229,107 @@ fn conflict_guard_security_and_sibling_hotspot_guards() {
             .iter()
             .any(|h| h["kind"] == "interrupted_git_op")
     );
+
+    // Empty --verified-sha / --expected-sha / --lock-file and untrimmed device_id/db fail closed (exit 2).
+    assert_eq!(
+        run_node(
+            "conflict-guard.mjs",
+            &[
+                "scan-markers",
+                "--worktree",
+                wt.to_str().unwrap(),
+                "--base",
+                &head,
+                "--verified-sha",
+                ""
+            ]
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run_node(
+            "conflict-guard.mjs",
+            &[
+                "check-resume",
+                "--worktree",
+                wt.to_str().unwrap(),
+                "--base",
+                &head,
+                "--expected-sha",
+                ""
+            ]
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+    write_json(
+        &manifest_file,
+        &json!({ "workstreams": [{ "id": "a", "project_id": "p", "device_id": " local ", "write_paths": ["src/a.ts"] }] }),
+    );
+    assert_eq!(
+        run_node(
+            "conflict-guard.mjs",
+            &[
+                "check-dispatch",
+                "--manifest",
+                manifest_file.to_str().unwrap()
+            ]
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_state = tmp.path().join("sym-state.json");
+        let sym_manifest = tmp.path().join("sym-manifest.json");
+        let sym_lock = tmp.path().join("sym.lock");
+        symlink(&manifest_file, &sym_state).unwrap();
+        symlink(&manifest_file, &sym_manifest).unwrap();
+        symlink(tmp.path().join("missing-target"), &sym_lock).unwrap();
+        assert_eq!(
+            run_node(
+                "priority-queue.mjs",
+                &["validate", "--state", sym_state.to_str().unwrap()]
+            )
+            .status
+            .code(),
+            Some(2)
+        );
+        assert_eq!(
+            run_node(
+                "conflict-guard.mjs",
+                &[
+                    "check-dispatch",
+                    "--manifest",
+                    sym_manifest.to_str().unwrap()
+                ]
+            )
+            .status
+            .code(),
+            Some(2)
+        );
+        assert_eq!(
+            run_node(
+                "conflict-guard.mjs",
+                &[
+                    "check-resume",
+                    "--worktree",
+                    wt.to_str().unwrap(),
+                    "--base",
+                    &head,
+                    "--lock-file",
+                    sym_lock.to_str().unwrap()
+                ]
+            )
+            .status
+            .code(),
+            Some(2)
+        );
+    }
 }
