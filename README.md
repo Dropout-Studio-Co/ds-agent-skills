@@ -1,6 +1,6 @@
 # ds-agent-skills
 
-A collection of 13 Dropout Studio skills (twelve using the `ds-*` prefix plus the operationally named `dropout-studio-admin`) for AI coding assistants (like Claude Code and OpenCode). Each skill works across web, mobile, native, desktop, TV, CLI, and backend projects — teaching your AI assistant how to handle a specific job from start to finish.
+A collection of 14 Dropout Studio skills (thirteen using the `ds-*` prefix plus the operationally named `dropout-studio-admin`) for AI coding assistants (like Claude Code and OpenCode). Each skill works across web, mobile, native, desktop, TV, CLI, and backend projects — teaching your AI assistant how to handle a specific job from start to finish.
 
 > This is a personal workflow collection shared as-is, not a commercial product.
 
@@ -38,6 +38,7 @@ Once installed, type the phrase in the right column whenever you want to use a s
 | [`ds-consolidate`](skills/ds-consolidate/) | Gathers unfinished work from all branches, copies, worktrees, stashes, and pull requests into the default branch, verifies everything is safe, and cleans up leftovers. | `consolidate` or `/ds-consolidate` |
 | [`ds-orchestrator`](skills/ds-orchestrator/) | Acts as the single parent orchestrator for T3 Code threads — resolves the project, adopts mentioned threads after verification, plans bounded workstreams, launches worktree-isolated child threads, and enforces proof-first integration and a strict settle gate. | `Run ds-orchestrator.` |
 | [`ds-settle-check`](skills/ds-settle-check/) | Audits the current thread, workspace, and linked parent/child threads for unfinished, partial, optional, or unverified work, finishes all AI-doable items in the current thread, re-verifies, and returns an ultra-short remaining list or settle confirmation. | `/ds-settle-check` or `/ds-settle-check audit-only` |
+| [`ds-t3-upgrade`](skills/ds-t3-upgrade/) | Safely upgrades T3 Code across all linked machines (macOS, Windows, Linux) only when every machine is 100% idle, with double-checked idle gates, SHA-256 verification, remote-first ordering, and optional automatic idle-only scheduled upgrades. | `Upgrade T3 Code` or `/ds-t3-upgrade` |
 
 ### UI & Design
 
@@ -72,6 +73,7 @@ Once installed, type the phrase in the right column whenever you want to use a s
 - **Updating packages:** `ds-deps-upgrade` only makes changes when you ask for it by name (`/ds-deps-upgrade`). If you casually ask to "update my dependencies," it will only show you a plan. You can also run `/ds-deps-upgrade plan` anytime to preview changes first.
 - **Using `ds-dev-protocol`:** Skills other than `ds-dev-protocol` and `ds-orchestrator` work with whichever AI assistant you already use. `ds-dev-protocol` needs extra tools signed in on your computer: T3 Code (Antigravity and OpenCode providers; gates run as T3 `delegate_task` children), GitHub CLI (`gh`) for pull requests and checks, and OpenCode (`opencode`) for the implementer route. If you don't use those, you can ignore or remove the `ds-dev-protocol` folder.
 - **Using `ds-orchestrator`:** `ds-orchestrator` runs as the parent orchestrator inside T3 Code, using T3 Code's orchestration MCP primitives to resolve projects, adopt mentioned threads, launch worktree-isolated child threads, and enforce integration, verification, and a strict settle gate. If you don't use T3 Code, you can ignore or remove the `ds-orchestrator` folder.
+- **Using `ds-t3-upgrade`:** `ds-t3-upgrade` uses T3 Code's MCP tools (`t3_environment_links`, `t3_thread_list`, `schedule_task`) to enforce fail-closed idle gates before upgrading T3 Code across linked devices. If you don't use T3 Code, you can ignore or remove the `ds-t3-upgrade` folder.
 - **Using `dropout-studio-admin`:** `dropout-studio-admin` talks to the Dropout Studio admin MCP server over HTTP and requires the operator's `ADMIN_MCP_TOKEN` secret; guarded changes always use two-step preview and confirmation. If you don't administer Dropout Studio, you can ignore or remove the `dropout-studio-admin` folder.
 
 ## License

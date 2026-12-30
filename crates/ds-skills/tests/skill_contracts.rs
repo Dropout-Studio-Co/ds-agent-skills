@@ -256,6 +256,7 @@ fn all_skills_follow_ds_naming_and_valid_frontmatter() {
         "ds-mind-palace",
         "ds-orchestrator",
         "ds-settle-check",
+        "ds-t3-upgrade",
         "dropout-studio-admin",
     ]
     .into_iter()
@@ -304,6 +305,7 @@ fn all_non_exception_skills_are_model_and_harness_agnostic() {
         "ds-mind-palace",
         "ds-orchestrator",
         "ds-settle-check",
+        "ds-t3-upgrade",
         "dropout-studio-admin",
     ];
     let skills = skills_dir();
@@ -661,7 +663,7 @@ fn mind_palace_skill_contract() {
 
     let repo = repo_root();
     let readme_text = read(&repo.join("README.md"));
-    assert!(readme_text.contains("A collection of 13 Dropout Studio"));
+    assert!(readme_text.contains("A collection of 14 Dropout Studio"));
     let maintenance = readme_text
         .split_once("### Maintenance & Docs")
         .expect("README.md needs a Maintenance & Docs section")
@@ -1212,7 +1214,7 @@ fn storage_audit_skill_contract() {
     let readme = repo_root.join("README.md");
     if readme.is_file() {
         let readme_text = read(&readme);
-        assert!(readme_text.contains("A collection of 13 Dropout Studio"));
+        assert!(readme_text.contains("A collection of 14 Dropout Studio"));
         // The install prompt stays idempotent: it derives the skill list from
         // `skills/` instead of hardcoding a fixed count.
         assert!(readme_text.contains("do not assume a fixed count"));
@@ -2329,7 +2331,7 @@ fn orchestrator_skill_contract() {
     // README.md registration: count, Workflow & Sessions row, Good to Know T3 Code note.
     let repo = repo_root();
     let readme_text = read(&repo.join("README.md"));
-    assert!(readme_text.contains("A collection of 13 Dropout Studio"));
+    assert!(readme_text.contains("A collection of 14 Dropout Studio"));
     let workflow = readme_text
         .split_once("### Workflow & Sessions")
         .expect("README.md needs a Workflow & Sessions section")
@@ -2826,7 +2828,7 @@ fn settle_check_skill_contract() {
     // README.md and AGENTS.md registration.
     let repo = repo_root();
     let readme_text = read(&repo.join("README.md"));
-    assert!(readme_text.contains("A collection of 13 Dropout Studio"));
+    assert!(readme_text.contains("A collection of 14 Dropout Studio"));
     let workflow = readme_text
         .split_once("### Workflow & Sessions")
         .expect("README.md needs a Workflow & Sessions section")
@@ -3570,7 +3572,7 @@ fn dropout_studio_admin_skill_contract() {
     // README registration: count, Operations & Admin section placement, Good to Know note.
     let repo = repo_root();
     let readme_text = read(&repo.join("README.md"));
-    assert!(readme_text.contains("A collection of 13 Dropout Studio"));
+    assert!(readme_text.contains("A collection of 14 Dropout Studio"));
     let maintenance_pos = readme_text
         .find("### Maintenance & Docs")
         .expect("README.md needs a Maintenance & Docs section");
@@ -3729,4 +3731,110 @@ fn protocol_12_sibling_skill_upgrades_contract() {
             "ds-agent-docs SKILL.md must document: {required}"
         );
     }
+}
+
+#[test]
+fn t3_upgrade_skill_contract() {
+    let skills = skills_dir();
+    let root = skills.join("ds-t3-upgrade");
+    let skill_md = root.join("SKILL.md");
+    assert!(
+        skill_md.is_file(),
+        "skills/ds-t3-upgrade/SKILL.md is missing"
+    );
+
+    let text = read(&skill_md);
+    assert!(text.starts_with("---\n"));
+    let front = segment(&text, "---\n", "\n---");
+    assert!(front.contains("name: ds-t3-upgrade\n"));
+    assert!(front.contains("description:"));
+    assert!(
+        !front.contains("disable-model-invocation"),
+        "ds-t3-upgrade is model-invoked so natural phrases trigger it"
+    );
+
+    let lower = text.to_lowercase();
+    for required in [
+        "fail-closed",
+        "t3_environment_links",
+        "t3_thread_list",
+        "allprojects: true",
+        "includesubagents: true",
+        "preparing",
+        "queued",
+        "starting",
+        "running",
+        "waiting",
+        "gate 1",
+        "gate 2",
+        "sha256sums",
+        "remote machines first",
+        "schedule_task",
+        "--auto",
+        "--dry-run",
+        "references/platform-installers.md",
+        "scripts/upgrade-macos.sh",
+    ] {
+        assert!(
+            lower.contains(required),
+            "ds-t3-upgrade SKILL.md must document: {required}"
+        );
+    }
+
+    let ref_path = root.join("references/platform-installers.md");
+    assert!(ref_path.is_file(), "platform-installers.md is missing");
+    let ref_text = read(&ref_path);
+    for required in [
+        "pingdotgg/t3code",
+        "SHA256SUMS",
+        "/S",
+        "app-update.yml",
+        "upgrade-macos.sh",
+    ] {
+        assert!(
+            ref_text.contains(required),
+            "platform-installers.md must document: {required}"
+        );
+    }
+
+    let script_path = root.join("scripts/upgrade-macos.sh");
+    assert!(script_path.is_file(), "scripts/upgrade-macos.sh is missing");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&script_path)
+            .expect("upgrade-macos.sh metadata")
+            .permissions()
+            .mode();
+        assert!(
+            mode & 0o111 != 0,
+            "skills/ds-t3-upgrade/scripts/upgrade-macos.sh must be executable"
+        );
+    }
+
+    // No hardcoded personal home paths anywhere in ds-t3-upgrade.
+    for path in [&skill_md, &ref_path, &script_path] {
+        let content = read(path);
+        assert!(
+            !content.contains("/Users/") && !content.contains("C:\\Users\\"),
+            "{} must not hardcode personal home paths",
+            path.display()
+        );
+    }
+
+    // README.md and AGENTS.md registration.
+    let repo = repo_root();
+    let readme_text = read(&repo.join("README.md"));
+    assert!(readme_text.contains("A collection of 14 Dropout Studio"));
+    let workflow_section = segment(&readme_text, "### Workflow & Sessions", "### UI & Design");
+    assert!(
+        workflow_section.contains("[`ds-t3-upgrade`](skills/ds-t3-upgrade/)"),
+        "README.md must register ds-t3-upgrade under Workflow & Sessions"
+    );
+
+    let agents_text = read(&repo.join("AGENTS.md"));
+    let layout = segment(&agents_text, "## Layout", "## Invariants");
+    assert!(layout.contains("skills/ds-t3-upgrade/"));
+    assert!(layout.contains("platform-installers.md"));
+    assert!(layout.contains("upgrade-macos.sh"));
 }
