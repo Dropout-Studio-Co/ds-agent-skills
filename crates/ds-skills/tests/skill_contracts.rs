@@ -3747,3 +3747,46 @@ fn protocol_12_sibling_skill_upgrades_contract() {
         );
     }
 }
+
+#[test]
+fn three_tier_motion_and_interaction_discipline_contract() {
+    let responsive = read_skill("ds-responsive", "SKILL.md").to_lowercase();
+    for required in [
+        "3-tier motion & interaction discipline",
+        "<= 80ms",
+        "150–200ms",
+        "zero-overshoot",
+        "single-driver",
+        "1:1 continuous finger-tracked physics",
+        "~24px",
+        "7 interaction laws",
+        "no scroll-jacking",
+        "translate3d",
+        "resizeobserver",
+        "prefers-reduced-motion: reduce",
+        "aria-hidden=\"true\"",
+        "tabindex=\"-1\"",
+        "deterministic test enforcement",
+    ] {
+        assert!(
+            responsive.contains(required),
+            "ds-responsive SKILL.md must document: {required}"
+        );
+    }
+    assert!(
+        !responsive.contains("horcrux"),
+        "ds-responsive SKILL.md must stay repo-agnostic"
+    );
+
+    let ui_overhaul = read_skill("ds-ui-overhaul", "SKILL.md").to_lowercase();
+    for required in [
+        "3-tier motion & interaction discipline",
+        "7 interaction laws",
+        "ds-responsive",
+    ] {
+        assert!(
+            ui_overhaul.contains(required),
+            "ds-ui-overhaul SKILL.md must reference: {required}"
+        );
+    }
+}

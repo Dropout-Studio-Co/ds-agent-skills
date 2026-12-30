@@ -116,11 +116,33 @@ loaded/fallback metrics → optical sizing → measured loading/shift/payload �
   platform-minimum, and high-visibility TV focus targets (exact minimums and focus cues in
   [`references/platforms.md`](references/platforms.md)). Support pointer, touch, keyboard, D-pad, and hybrid input independently
   of screen width; treat hover as optional enrichment and provide single-pointer, keyboard, and D-pad alternatives for dragging.
-- Preserve immediate feedback, interruptibility, spatial consistency, and the project's existing motion language. Animate
-  explicit, compositor-friendly properties only when motion aids comprehension, keeping ordinary wrapping instant and avoiding
-  arbitrary timers, layout-heavy resize loops, blanket `transition: all`, or unnecessary animation dependencies. Support reduced
-  motion, forced/high contrast, and transparency preferences on top of usable baselines; progressively supported preferences are
+- Support forced/high contrast and transparency preferences on top of usable baselines; progressively supported preferences are
   enhancements, never prerequisites for usability.
+
+### 3-Tier Motion & Interaction Discipline
+
+- **Tier 1 — Instant or `<= 80ms`:** high-frequency utility controls (checkboxes, switches, filter pills, table sorts, bulk
+  selects, form inputs, quick status taps, search typing) — subtle `:active` feedback only; hard ban on 150–200ms choreography.
+- **Tier 2 — `150–200ms`, zero-overshoot decel, interruptible, single-driver:** spatial transitions (dialogs, modals, popovers,
+  drawers/sheets, menus, search overlays, accordions/disclosures, toasts) — surface and backdrop scrim share one curve.
+- **Tier 3 — 1:1 continuous finger-tracked physics:** direct-manipulation gestures only (pagers, swipe-to-dismiss
+  sheets/drawers/toasts) — velocity-aware settle, axis lock, and `~24px` left-edge iOS Safari swipe-back guard.
+
+### 7 Interaction Laws
+
+1. **No scroll-jacking (hard ban):** never hijack native scroll momentum, rubber-banding, or wheel/touch scrolling.
+2. **GPU-only hot path:** animate only compositor-friendly `translate3d` and `opacity` (never layout/paint properties or blanket
+   `transition: all`); keep ordinary wrapping instant.
+3. **Measured geometry:** use `ResizeObserver` for dynamic track/slide/indicator geometry instead of hardcoded pixel widths or
+   layout-thrashing reads.
+4. **Interruptible & single-driver:** cancel/retarget in-flight motion cleanly; never drive the same property with competing CSS
+   transitions and JS/rAF loops.
+5. **Instant reduced motion:** honor `prefers-reduced-motion: reduce` (and OS Reduce Motion / Animator Duration Scale) with
+   instant state changes and zero travel/fade choreography.
+6. **Offscreen clone a11y:** set `aria-hidden="true"` and `tabindex="-1"` on offscreen wrap/loop clones so assistive tech and
+   keyboard focus never land on duplicates.
+7. **Deterministic test enforcement:** back tier durations, reduced-motion instant transitions, and gesture/clone invariants with
+   deterministic unit/E2E assertions rather than visual-only spot checks.
 
 ## Testing and performance
 

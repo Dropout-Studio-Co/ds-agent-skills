@@ -44,8 +44,12 @@ Unless a newer repository authority says otherwise:
   product's intentional focus-elevation convention.
 - Preserve the canonical primary/CTA treatment.
 - Reuse canonical design-system components and established icon/motion primitives instead of local clones.
-- Honor reduced-motion preferences (`prefers-reduced-motion` on web, OS Reduce Motion / Animator Duration
-  Scale on native, mobile, desktop, and TV) and omit gratuitous animation.
+- Follow the **3-Tier Motion & Interaction Discipline** and **7 Interaction Laws** in `ds-responsive`
+  (Tier 1 instant/`<= 80ms` utility controls, Tier 2 `150–200ms` zero-overshoot single-driver spatial
+  transitions, Tier 3 1:1 finger-tracked direct manipulation; no scroll-jacking, GPU-only
+  `translate3d`/`opacity`, `ResizeObserver` measured geometry, instant `prefers-reduced-motion: reduce`,
+  `aria-hidden="true"`/`tabindex="-1"` offscreen wrap clones, deterministic test enforcement) and omit
+  gratuitous animation.
 - Verify nested parent/child surface contrast, overflow/clipping, focus visibility, and target sizes.
 - **Single-`<h1>` & desktop-first DOM parity:** never render duplicate CSS-hidden mobile/desktop `<h1>` elements or place hidden mobile headers before desktop headers in DOM order.
 - **Elevation polarity & reference parity:** ban inverted elevation (`surface-2` controls on lighter `surface-3` cards); inspect a visual reference before coding bespoke chrome.
@@ -103,11 +107,11 @@ continue with installed skills and native verification.
    - *Component and design-system reuse* (the repository's component specialist or native/desktop/TV toolkit
      conventions, plus `frontend-design`/`swiss-design`): prefer existing primitives and fix systemic root
      causes; avoid hand-rolled duplicates and new UI frameworks.
-   - *Existing motion* (`improve-animations`, `apple-design`): treat `improve-animations` as read-only when
-     it declares an audit contract; it produces a plan and never edits source.
-   - *Motion opportunities* (`find-animation-opportunities`, `animation-vocabulary`, `animate`): add motion
-     only for feedback, continuity, orientation, state understanding, or perceived responsiveness; reject
-     noise, delay, distraction, frame drops, and maintenance cost.
+   - *Motion* (`improve-animations`, `find-animation-opportunities`, `animation-vocabulary`, `animate`,
+     `apple-design`): treat `improve-animations` as read-only when it declares an audit contract. Enforce
+     `ds-responsive`'s 3-Tier Motion Discipline and 7 Interaction Laws; add motion only for feedback,
+     continuity, orientation, or state understanding, and reject delay, noise, frame drops, and maintenance
+     cost.
 4. **Prototype** (`prototype`) only when materially different viable solutions cannot be resolved from
    repository truth; skip prototyping for obvious fixes.
 5. **Large multi-surface overhauls** may fan static, read-only specialist passes (design-system reuse,
@@ -149,13 +153,13 @@ patterns, and identity win. If planning is `unavailable`, do not edit: report th
 - Implement the selected fixes inside the existing architecture, root causes first where safe. Read
   `animate` for motion implementation and the narrowest relevant specialist for other changes; preserve
   intentional product behavior and unrelated work with no unrequested redesign.
-- **Rendering-performance and motion review (always run).** Always check platform rendering hazards — on
-  web: layout thrashing, unnecessary measurements, expensive filters/blur, poor scroll animation, excessive
-  JS animation, avoidable rerenders, `will-change` misuse, and avoidable main-thread work (`modern-web-guidance`);
-  on mobile/desktop/TV: dropped frames/jank against the target refresh rate (60/120Hz), UI-thread blocking,
-  overdraw/shadows/blur, texture/GPU memory bloat (especially constrained TVs), and avoidable rebuilds. When
-  motion changed or existing motion is material, read `review-animations` once as part of this pass. Fix
-  material findings and preserve reduced-motion behavior.
+- **Rendering-performance and motion review (always run).** Audit against `ds-responsive`'s 3-Tier Motion
+  Discipline and 7 Interaction Laws plus platform rendering hazards — on web: layout thrashing, expensive
+  filters/blur, excessive JS animation, avoidable rerenders, `will-change` misuse, and avoidable main-thread
+  work (`modern-web-guidance`); on mobile/desktop/TV: dropped frames/jank against the target refresh rate
+  (60/120Hz), UI-thread blocking, overdraw/shadows/blur, texture/GPU memory bloat (especially constrained
+  TVs), and avoidable rebuilds. When motion changed or existing motion is material, read `review-animations`
+  once as part of this pass and fix material findings.
 - **Final polish** (web: `fixing-metadata` and `modern-web-guidance` when useful): fix spacing
   inconsistency, typography, wrapping, alignment, visual noise, adaptive/responsive discontinuities,
   overflow/clipping, stacking/z-order, and inconsistent states. Stop before unrequested redesign.

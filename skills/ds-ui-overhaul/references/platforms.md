@@ -6,9 +6,8 @@ motion/rendering budgets, platform-specific UX checks, and rendered capture/veri
 
 ## Web (HTML/CSS/JS, SvelteKit, React, Vue, Astro)
 
-- **Motion budget:** animate compositor-friendly properties (`transform`, `opacity`); keep interaction
-  feedback interruptible and honor `@media (prefers-reduced-motion: reduce)`. Avoid layout thrashing, heavy
-  `backdrop-filter` over scrolling content, blanket `will-change`, and `transition: all`.
+- **Motion budget:** enforce `ds-responsive`'s 3-Tier Motion Discipline and 7 Interaction Laws; avoid layout
+  thrashing, heavy `backdrop-filter` over scrolling content, and blanket `will-change`.
 - **Rendering budget:** hold production-build Core Web Vitals and long-task/memory stability; investigate
   avoidable main-thread work, hydration cost, and excessive JS animation rather than tweaking scores.
 - **Capture and logs:** use `chrome-devtools-axi` (AXI Chrome, never personal Chrome) across desktop, tablet,
