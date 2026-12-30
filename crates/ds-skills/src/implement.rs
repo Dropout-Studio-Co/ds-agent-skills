@@ -7320,6 +7320,7 @@ mod tests {
             ("-", "dash"),
             ("antigravity 1", "whitespace"),
             ("antigravity\n", "control character"),
+            ("antigravity\x01", "non-whitespace control character"),
         ] {
             let mut ag_bad_acct = ag_ok.clone();
             ag_bad_acct["account"] = Value::String(bad_acct.into());
