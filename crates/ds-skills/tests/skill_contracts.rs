@@ -3076,9 +3076,6 @@ fn dropout_studio_admin_skill_contract() {
         "horcrux_releases_create",
         "horcrux_releases_update",
         "horcrux_releases_retire",
-        "horcrux_waitlist_list",
-        "horcrux_waitlist_delete",
-        "horcrux_waitlist_export_csv",
     ];
     let guarded_horcrux_tools = [
         "horcrux_store_move_to_starter",
@@ -3086,7 +3083,6 @@ fn dropout_studio_admin_skill_contract() {
         "horcrux_feedback_merge",
         "horcrux_operations_action",
         "horcrux_releases_retire",
-        "horcrux_waitlist_delete",
     ];
     let guarded_tools: Vec<&str> = guarded_studio_tools
         .iter()
@@ -3185,14 +3181,14 @@ fn dropout_studio_admin_skill_contract() {
     ];
     assert_eq!(studio_tools.len(), 15);
     assert_eq!(guarded_studio_tools.len(), 3);
-    assert_eq!(horcrux_tools.len(), 24);
-    assert_eq!(guarded_horcrux_tools.len(), 6);
+    assert_eq!(horcrux_tools.len(), 21);
+    assert_eq!(guarded_horcrux_tools.len(), 5);
     assert_eq!(
         studio_tools.len() + horcrux_tools.len(),
-        39,
-        "the server exposes 15 Studio tools plus 24 Horcrux bridge tools"
+        36,
+        "the server exposes 15 Studio tools plus 21 Horcrux bridge tools"
     );
-    assert_eq!(guarded_tools.len(), 9, "exactly 9 tools are guarded");
+    assert_eq!(guarded_tools.len(), 8, "exactly 8 tools are guarded");
     assert_eq!(guarded_actions.len(), 13);
     assert_eq!(unguarded_actions.len(), 10);
     for tool in studio_tools.iter().chain(horcrux_tools.iter()) {
@@ -3216,7 +3212,7 @@ fn dropout_studio_admin_skill_contract() {
         "the skill must state the two-step preview and HMAC-SHA256 confirmation law"
     );
     assert!(
-        lower.contains("9 guarded")
+        lower.contains("8 guarded")
             && lower.contains("13 guarded")
             && lower.contains("10 unguarded"),
         "the skill must document the exact guarded and unguarded surface split"
@@ -3435,19 +3431,18 @@ fn dropout_studio_admin_skill_contract() {
         "tool mismatch must only apply across two different MCP tool names; a different action fails with digest"
     );
 
-    // Review round 1: exact loadPreview split across the 9 guarded tools.
+    // Review round 1: exact loadPreview split across the 8 guarded tools.
     assert!(
-        lower.contains("5 guarded tools load live state")
+        lower.contains("4 guarded tools load live state")
             && lower.contains("4 guarded tools")
             && lower.contains("echo caller-supplied"),
-        "the skill must document the 5 live-reload vs 4 echo loadPreview split"
+        "the skill must document the 4 live-reload vs 4 echo loadPreview split"
     );
     for live_tool in [
         "studio_onboarding_delete",
         "studio_referral_delete",
         "studio_chat_delete",
         "horcrux_billing_decide_claim",
-        "horcrux_waitlist_delete",
     ] {
         assert!(
             tools.contains(live_tool),
@@ -3564,8 +3559,6 @@ fn dropout_studio_admin_skill_contract() {
         "horcrux_feedback_merge",
         "compliance",
         "starter review",
-        "waitlist",
-        "non-accepted",
         "requiresreauth",
         "revision",
         "429",
