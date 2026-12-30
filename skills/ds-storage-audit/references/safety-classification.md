@@ -37,6 +37,7 @@ Never list any of the following, even when it is large. This list wins over ever
 - **Credentials and keys:** SSH and GPG keys, keychains, password-manager data, tokens, certificates, `.env` files, `.dev.vars`, `.npmrc`/`.pypirc` credentials, and cloud CLI credentials.
 - **Cloud placeholders:** iCloud Drive, OneDrive, Dropbox, Google Drive, and similar placeholder or streamed files; inspecting or "freeing" them can force a re-download or data loss.
 - **Backups:** Time Machine backups, backup destinations, restore points, and recovery partitions.
+- **Active, unsettled T3 Code threads (mandatory):** every workspace, repository, git worktree, branch, stash, project build/cache/dependency/temp/lock/log/DB subtree (`node_modules`, `target`, `.svelte-kit`, `.wrangler`, etc.), and T3 Code metadata/session/checkpoint state (`~/.t3/`, platform T3 app data) returned by [`scripts/t3-active-exclusions.py`](../scripts/t3-active-exclusions.py). When the script returns `fail_safe: true` or cannot run, exclude all T3 Code state and every ambiguous workspace or git worktree.
 - **Anything unverified or ambiguous:** an unknown folder, an unfamiliar large file, a cache whose owner cannot be identified, or an item the user did not clearly consent to remove. Exclude when unsure.
 
 ## 3. Double-Counting, Links, Sparse Files & Cloud
