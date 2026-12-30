@@ -53,7 +53,7 @@ Always apply the **highest deterministic level** the evidence supports. Prose re
 Before authoring any fix, search existing project tests, hooks, CI configs, canonical skills, repo instructions, and the local durable knowledge base for prior rules covering the same failure class.
 
 - **Escalation law:** if a failure, near-miss, or friction recurs **despite an existing L3 (prose/skill/instruction) or L4 (memory) rule**, treat that prior fix as **proven insufficient**.
-- **Mandatory upgrade:** do **not** append another prose reminder or emphasize the old sentence. Escalate the fix to **L1 (automated regression test / test-system fix)** or **L2 (deterministic hook, lint, schema, contract test, or script gate)**, and **prune or replace** the ineffective prose so the workflow gets tighter and stronger.
+- **Mandatory upgrade:** do **not** append another prose reminder or emphasize the old sentence. Escalate the fix to **L1 (automated regression test / test-system fix)** or **L2 (deterministic hook, lint, schema, contract test, or script gate — e.g., tightening `scripts/priority-queue.mjs`, `scripts/conflict-guard.mjs`, or `scripts/host-pressure.sh` and their tests on repeated priority inversion, race condition, or merge conflict)**, and **prune or replace** the ineffective prose so the workflow gets tighter and stronger.
 
 ## 5. Anti-Corruption, Evidence-Gating & Active Compaction
 

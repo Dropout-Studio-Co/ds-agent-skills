@@ -90,9 +90,9 @@ Verify latest official docs for commands, configs, APIs, versions; never trust m
 
 Never commit to main. One branch/worktree per workstream from latest default branch, one owner per file set. Independent work runs in parallel; dependent in order; read-only research needs none.
 
-**Lanes.** At most 6 concurrent lanes; each disjoint workstream gets its own worktree and EVID (`<task>-<lane>`), running `implement.sh`. Subagents only for bounded read-only lookups; never two sessions on one file set. Parallel waves use late-bound Drizzle `_journal.json` migration numbering (feature-scoped during dev/test, finalized sequentially at merge) and defer/fragment hot changelogs (`docs/updates.md` deferred to pre-PR or per-PR fragments).
+**Lanes.** Max 6 concurrent lanes; each disjoint workstream owns its worktree, EVID (`<task>-<lane>`), and `implement.sh`. Verify disjoint write sets and hotspot locks before parallel launch; serialize overlaps or hotspots (`_journal.json` migrations, lockfiles, schemas, routes, root configs) and defer/fragment hot changelogs (`docs/updates.md`). Cross-lane `P0`–`P3` preemption preserves `paused_by_preemption` checkpoints (branch/worktree/SHA/next-step) with hysteresis and anti-inversion (`reference.md`); never drop a paused worktree. Subagents run read-only lookups only; never two sessions on one file set.
 
-**Outside-repo/no-code work**: same Gated tiers/gates, no PR; source-repo skills change via PR; installed copy is never edited first. Quick covers non-policy markdown typos; skill-maintenance handles markdown policy updates. Other policy/skill markdown is **Medium** (1 review); hooks, scripts, routing.json, routing/policy code, secrets/credentials stay **High**. Back up to `EVID/backup/`, gate `EVID/outside-<name>.diff`, apply on pass, verify load, restore on fail. No-diff: `EVID/op-<name>.md` (commands, targets, pass criteria), gate with `--diff`, run only on exit 0; report in `PROGRESS.md`/Step 10.
+**Outside-repo/no-code work**: same Gated tiers/gates, no PR; source-repo skills change via PR, never edit installed copies first. Quick covers non-policy markdown typos; skill-maintenance handles markdown policy updates. Other policy/skill markdown is **Medium** (1 review); hooks, scripts, routing.json, routing/policy code, secrets stay **High**. Back up to `EVID/backup/`, gate `EVID/outside-<name>.diff`, apply on pass, verify load, restore on fail. No-diff: `EVID/op-<name>.md` (commands, targets, pass criteria), gate with `--diff`, run only on exit 0; report in `PROGRESS.md`/Step 10.
 
 ## 6. Implement Gated tasks through implement.sh, test-first, and verify locally
 
@@ -154,22 +154,21 @@ EVID=~/.local/state/dev-evidence/<task> "$SKILL/scripts/premerge-and-merge.sh" <
 
 Runs `reference.md` checks, writes PR body, squash-merges with `--match-head-commit` (read-only `--preflight [--base REF]` checks contract before PR; outside-repo `--diff FILE` on diff sha256, no `gh`). `PLAN.md` + re-check need `Tier:`. `--no-ci` only when no workflows/checks exist. Exit 1 blocks merge.
 
-**Update from main before tier re-check and final gate.** If main moves after final gate, gates carry only on a byte-identical PR diff (`CARRY <gate> <old> -> <new>`), valid `polish-nits` carry, or allowlisted `docs-only-merge` carry (`docs/updates.md`, rendering inventories; `reference.md`); otherwise re-gate new head. Integrate, retest, re-gate, merge; check production if auto-deployed.
+**Update from main before tier re-check and final gate.** Merge multi-lane PRs serially in topological + priority/blast-radius order with conflict-marker and SHA-bound checks (`reference.md`). If main moves after final gate, gates carry only on a byte-identical PR diff (`CARRY <gate> <old> -> <new>`), valid `polish-nits` carry, or allowlisted `docs-only-merge` carry (`docs/updates.md`, rendering inventories; `reference.md`); else re-gate new head, retest, merge, and verify production if auto-deployed.
 
 ## 9. Clean up
 
-**Post-session consolidation and cleanup (MUST).** Once session work is complete, all checks and CI are green, and PRs and code are merged into `main`: consolidate remaining verified session changes into `main` via the normal validated PR flow, then clean up every leftover artifact of this session (PRs, branches, worktrees, processes).
+**Post-session consolidation and cleanup (MUST).** Once all checks and CI are green and session PRs are merged into `main`: consolidate remaining verified changes via PR, then clean up every leftover artifact of this session (PRs, branches, worktrees, processes).
 
-- **Session scope (NEVER).** Cleanup covers only this session's PRs, branches, worktrees and processes, never other sessions or unrelated work.
-- **No data loss (MUST).** Remove or close nothing until `origin/<default>` holds the verified commits and each local branch, remote branch, worktree and PR is independently verified against its own live SHA with no unmerged work, active process or ignored non-cache files; follow `reference.md` and keep and report anything that refuses or drifts.
+- **Session scope (NEVER).** Clean only this session's artifacts—never other sessions or unrelated work, or active sibling PIDs.
+- **No data loss (MUST).** Remove nothing until `origin/<default>` holds the verified commits and each ref, worktree and PR is independently verified against its own live SHA with zero unmerged work, active process or ignored non-cache files (`reference.md`); keep and report anything that refuses or drifts.
 - Run matching discovered local ds-* skills for lasting lessons; repo-wide reconciliation only for stray work.
-- **Repeat nits:** at close-out, promote any nit class repeated `>= 3` times in `~/.local/state/review-metrics/findings.jsonl` into local lint/format rules or structural tests caught in `implement.sh` before review.
-- **Completed EVID retention:** after a successful merge, `premerge-and-merge.sh` prunes sibling EVIDs over 14 days old whose `PROGRESS.md` ends `STATUS: done`; active, blocked and current EVIDs stay.
+- **Repeat nits:** promote any nit class repeated `>= 3` times in `~/.local/state/review-metrics/findings.jsonl` into local lint/format rules or structural tests caught in `implement.sh`.
+- **Completed EVID retention:** after merge, `premerge-and-merge.sh` prunes sibling EVIDs >14 days old ending `STATUS: done`; active, blocked and current EVIDs stay.
 
 ## 10. Report in a few lines (Strict Brevity, MUST)
 
-Enforce `~/.agents/policies/response-style.md` strictly on every reply (coding and non-coding, all projects; except raw JSON gates):
-- **Fewest words possible:** minimize output tokens and cost; telegraphic, near-caveman brevity in proper English.
-- **Straight-up outcomes:** state **what was done** and **what was not done** (or blocked/remaining, with brief reason) in minimal words.
-- **Bullet structure:** short 1-line `key: value` bullets or compact tables; omit zero/N/A rows; cut filler, fluff, preambles, explanations, recaps, tool narration and emojis unless asked.
+Enforce `~/.agents/policies/response-style.md` strictly (except raw JSON gates):
+- **Fewest words possible:** telegraphic, near-caveman brevity in proper English; cut filler, preambles, recaps, tool narration and emojis.
+- **Straight-up outcomes:** state **done** and **not-done/blocked** (brief reason) in 1-line `key: value` bullets or compact tables; omit zero/N/A rows.
 - **Required fields:** done/not-done, `Path: quick|gated`, tier, triggers, evidence (commands, results, PR/CI links), gate verdicts, implementer route per step, conductor effort, child-thread ids, blocked gates/epochs, open `Shortcuts`, carried `Not checked` items, blockers; Quick adds qualification, checks, PR/CI link, cleanup. Never call unverified work done.

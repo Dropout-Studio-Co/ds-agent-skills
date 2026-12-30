@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "priority-queue-schema.json",
+  "title": "Orchestrator Preemptive Priority Queue State",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "config", "tasks", "history"],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "config": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_slots": { "type": "integer", "minimum": 1, "maximum": 6, "default": 3 },
+        "min_run_sec": { "type": "integer", "minimum": 0, "default": 180 },
+        "grace_progress_pct": { "type": "integer", "minimum": 0, "maximum": 100, "default": 90 },
+        "cooldown_sec": { "type": "integer", "minimum": 0, "default": 300 },
+        "age_boost_sec": { "type": "integer", "minimum": 0, "default": 3600 }
+      }
+    },
+    "tasks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "project_id", "status", "enqueued_at"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "project_id": { "type": "string", "minLength": 1 },
+          "priority": { "type": "string", "enum": ["P0", "P1", "P2", "P3"] },
+          "context_signals": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "production_incident": { "type": "boolean" },
+              "launch_blocker": { "type": "boolean" },
+              "revenue_impact": { "type": "boolean" },
+              "user_facing_bug": { "type": "boolean" },
+              "feature_value": { "type": "string", "enum": ["high", "standard", "low"] },
+              "polish_only": { "type": "boolean" }
+            }
+          },
+          "status": {
+            "type": "string",
+            "enum": ["queued", "running", "paused_by_preemption", "completed", "blocked"]
+          },
+          "enqueued_at": { "type": "string", "minLength": 1 },
+          "started_at": { "type": ["string", "null"] },
+          "progress_pct": { "type": "number", "minimum": 0, "maximum": 100, "default": 0 },
+          "depends_on": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+          "holds_locks": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+          "needs_locks": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+          "preempt_count": { "type": "integer", "minimum": 0, "default": 0 },
+          "last_preempted_at": { "type": ["string", "null"] },
+          "checkpoint": {
+            "oneOf": [
+              { "type": "null" },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["branch", "worktree", "head_sha", "next_step", "saved_at", "preempted_by"],
+                "properties": {
+                  "branch": { "type": "string", "minLength": 1 },
+                  "worktree": { "type": "string", "minLength": 1 },
+                  "head_sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+                  "next_step": { "type": "string", "minLength": 1 },
+                  "saved_at": { "type": "string", "minLength": 1 },
+                  "preempted_by": { "type": "string", "minLength": 1 }
+                }
+              }
+            ]
+          }
+        },
+        "allOf": [
+          {
+            "if": { "properties": { "status": { "const": "paused_by_preemption" } } },
+            "then": { "required": ["checkpoint"], "properties": { "checkpoint": { "type": "object" } } }
+          }
+        ]
+      }
+    },
+    "history": { "type": "array", "maxItems": 200, "items": { "type": "object" } }
+  }
+}
