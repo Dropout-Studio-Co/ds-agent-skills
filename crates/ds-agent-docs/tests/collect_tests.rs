@@ -1344,6 +1344,7 @@ fn evidence_refuses_existing_symlinked_and_worktree_paths() {
         root.join("evidence.json"),
         root.join(".git").join("evidence.json"),
     ];
+    #[cfg(unix)]
     let bridge = fixture.base.join("bridge");
     #[cfg(unix)]
     std::os::unix::fs::symlink(&root, &bridge).expect("bridge symlink");
