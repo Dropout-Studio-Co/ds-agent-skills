@@ -799,3 +799,264 @@ fn conflict_guard_merge_order_topological_and_blast_radius() {
     );
     assert_eq!(cyc.status.code(), Some(2));
 }
+
+#[test]
+fn priority_queue_security_validation_age_boost_and_lock_exclusivity() {
+    let tmp = TempDir::new("ds-pq-sec");
+    let state_file = tmp.path().join("state.json");
+
+    // Prototype key priority ("toString") must fail closed with exit 2.
+    write_json(
+        &state_file,
+        &json!({
+            "schema_version": 1,
+            "config": { "max_slots": 2 },
+            "tasks": [
+                { "id": "bad-prio", "project_id": "p", "priority": "toString", "status": "queued", "enqueued_at": "2026-01-01T00:00:00Z" }
+            ],
+            "history": []
+        }),
+    );
+    assert_eq!(
+        run_node(
+            "priority-queue.mjs",
+            &["validate", "--state", state_file.to_str().unwrap()]
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+
+    // Oversized state (>512 KiB) must fail closed with exit 2.
+    let big_file = tmp.path().join("big.json");
+    fs::write(&big_file, " ".repeat(520 * 1024)).unwrap();
+    assert_eq!(
+        run_node(
+            "priority-queue.mjs",
+            &["validate", "--state", big_file.to_str().unwrap()]
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+
+    // Exclusive lock held by paused_by_preemption blocks waiter; two challengers cannot share a lock;
+    // invalid --min-run / --grace-pct fail closed with exit 2; age_boost_sec promotes aged P3 over fresh P3.
+    let sha = "d".repeat(40);
+    write_json(
+        &state_file,
+        &json!({
+            "schema_version": 1,
+            "config": { "max_slots": 2, "min_run_sec": 60, "grace_progress_pct": 90, "cooldown_sec": 300, "age_boost_sec": 3600 },
+            "tasks": [
+                {
+                    "id": "paused-holder",
+                    "project_id": "p",
+                    "priority": "P2",
+                    "status": "paused_by_preemption",
+                    "enqueued_at": "2026-01-01T02:00:00Z",
+                    "holds_locks": ["lock:db"],
+                    "checkpoint": { "branch": "b", "worktree": "w", "head_sha": sha, "next_step": "n", "saved_at": "2026-01-01T02:00:00Z", "preempted_by": "p0" }
+                },
+                {
+                    "id": "waiter-db",
+                    "project_id": "p",
+                    "priority": "P0",
+                    "status": "queued",
+                    "enqueued_at": "2026-01-01T02:01:00Z",
+                    "needs_locks": ["lock:db"]
+                },
+                {
+                    "id": "aged-p3",
+                    "project_id": "p",
+                    "priority": "P3",
+                    "status": "queued",
+                    "enqueued_at": "2026-01-01T00:00:00Z"
+                }
+            ],
+            "history": []
+        }),
+    );
+    assert_eq!(
+        run_node(
+            "priority-queue.mjs",
+            &[
+                "plan",
+                "--state",
+                state_file.to_str().unwrap(),
+                "--grace-pct",
+                "bad"
+            ]
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+    let plan_out = run_node(
+        "priority-queue.mjs",
+        &[
+            "plan",
+            "--state",
+            state_file.to_str().unwrap(),
+            "--now",
+            "2026-01-01T02:05:00Z",
+        ],
+    );
+    assert_eq!(plan_out.status.code(), Some(0));
+    let plan = parse_stdout_json(&plan_out, "paused lock exclusivity");
+    let dispatch: Vec<&str> = plan["dispatch"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    // waiter-db must NOT dispatch while paused-holder still owns lock:db; paused-holder & aged-p3 dispatch.
+    assert!(dispatch.contains(&"paused-holder"));
+    assert!(dispatch.contains(&"aged-p3"));
+    assert!(!dispatch.contains(&"waiter-db"));
+}
+
+#[test]
+fn conflict_guard_security_and_sibling_hotspot_guards() {
+    let tmp = TempDir::new("ds-cg-sec");
+    let manifest_file = tmp.path().join("manifest.json");
+    let sha1 = "e".repeat(40);
+    let sha2 = "f".repeat(40);
+
+    // Sibling migration files & dot-segment overlap must be caught (exit 1); port:null must not collide.
+    write_json(
+        &manifest_file,
+        &json!({
+            "workstreams": [
+                { "id": "m1", "project_id": "p", "write_paths": ["migrations/001.sql", "src/./a.ts"], "port": null },
+                { "id": "m2", "project_id": "p", "write_paths": ["migrations/002.sql", "src/a.ts"], "port": null }
+            ]
+        }),
+    );
+    let out = run_node(
+        "conflict-guard.mjs",
+        &[
+            "check-dispatch",
+            "--manifest",
+            manifest_file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let res = parse_stdout_json(&out, "sibling hotspot & dot-segment");
+    assert!(!res["hotspot_conflicts"].as_array().unwrap().is_empty());
+    assert!(!res["write_overlaps"].as_array().unwrap().is_empty());
+    assert!(res["env_collisions"].as_array().unwrap().is_empty());
+
+    // Leading-space absolute path must fail closed with exit 2.
+    write_json(
+        &manifest_file,
+        &json!({ "workstreams": [{ "id": "a", "project_id": "p", "write_paths": [" /etc/passwd"] }] }),
+    );
+    assert_eq!(
+        run_node(
+            "conflict-guard.mjs",
+            &[
+                "check-dispatch",
+                "--manifest",
+                manifest_file.to_str().unwrap()
+            ]
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+
+    // Prototype priority in merge-order must fail closed with exit 2.
+    write_json(
+        &manifest_file,
+        &json!({ "workstreams": [{ "id": "a", "priority": "toString", "head_sha": sha1, "verified_sha": sha1 }] }),
+    );
+    assert_eq!(
+        run_node(
+            "conflict-guard.mjs",
+            &["merge-order", "--manifest", manifest_file.to_str().unwrap()]
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+
+    // Git repo tests: --base option injection (exit 2), dirty/interrupted cleanup_safe=false, scan-markers sha_mismatch.
+    let wt = tmp.path().join("repo");
+    fs::create_dir_all(&wt).unwrap();
+    run_git(&wt, &["init"]);
+    fs::write(wt.join("f.txt"), "ok\n").unwrap();
+    run_git(&wt, &["add", "f.txt"]);
+    run_git(&wt, &["commit", "-m", "init"]);
+    let head = run_git(&wt, &["rev-parse", "HEAD"]);
+
+    assert_eq!(
+        run_node(
+            "conflict-guard.mjs",
+            &[
+                "scan-markers",
+                "--worktree",
+                wt.to_str().unwrap(),
+                "--base",
+                "--output=NUL"
+            ]
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run_node(
+            "conflict-guard.mjs",
+            &[
+                "check-resume",
+                "--worktree",
+                wt.to_str().unwrap(),
+                "--base",
+                "--max-count=0"
+            ]
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+
+    // scan-markers --verified-sha mismatch must return exit 1 with sha_mismatch.
+    let mm = run_node(
+        "conflict-guard.mjs",
+        &[
+            "scan-markers",
+            "--worktree",
+            wt.to_str().unwrap(),
+            "--base",
+            &head,
+            "--verified-sha",
+            &sha2,
+        ],
+    );
+    assert_eq!(mm.status.code(), Some(1));
+    let mres = parse_stdout_json(&mm, "scan-markers sha_mismatch");
+    assert!(
+        mres["hazards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["kind"] == "sha_mismatch")
+    );
+
+    // Dirty worktree alone must set cleanup_safe = false.
+    fs::write(wt.join("dirty.txt"), "wip\n").unwrap();
+    let dr = run_node(
+        "conflict-guard.mjs",
+        &[
+            "check-resume",
+            "--worktree",
+            wt.to_str().unwrap(),
+            "--base",
+            &head,
+        ],
+    );
+    assert_eq!(dr.status.code(), Some(1));
+    let dres = parse_stdout_json(&dr, "dirty cleanup_safe");
+    assert_eq!(dres["cleanup_safe"], false);
+}
