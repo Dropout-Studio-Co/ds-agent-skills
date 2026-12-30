@@ -46,7 +46,7 @@ printf '#!/bin/bash\n[ -e "$T/nops" ] && exit 127\nexec "%s" "$@"\n' "$(command 
 chmod +x "$T/bin"/* "$T/oc"/*
 export W=$T/wt; R=$T/repo; git init -q -b main "$R"; mkdir -p "$R/src" "$R/tests"; printf 'a\n' > "$R/src/a.txt"; printf "it('x', () => {})\n" > "$R/tests/a.test.js"; printf '{"dependencies": {"left-pad": "^0.1.0"}, "devDependencies": {}}\n' > "$R/package.json"; printf 'lock\n' > "$R/bun.lock"
 printf '*.ok\nignored.txt\n' > "$R/.gitignore"; git -C "$R" add -A; git -C "$R" -c user.name=t -c user.email=t@e commit -qm base; git -C "$R" worktree add -q --detach "$W"
-mkplan() { local f=plan-$1.json; shift; local fs row kv; printf '{"structured_output": {"gate": "plan", "tier": "medium", "acceptance_criteria": ["ac"], "design": "d-%s", "files": ["src/a.txt", "src/b.txt", "tests/", "docs/", "package.json", "bun.lock", ".github/"], "tests": ["t"]}}\n' "${f%.json}" > "$E/$f"; fs=$(shasum -a 256 "$E/$f" | awk '{print $1}'); row=$(jq -cn --arg route "$PR" --arg model "$PM" --arg effort "$PLANEFF" --arg dk "$PDK" --arg file "$f" --arg fs "$fs" --arg acct "$PA0" '{gate:"plan",status:"ok",route:$route,model:$model,effort:$effort,driver_kind:$dk,provenance_mode:"t3-verified",engine:"t3-delegate",file:$file,file_sha256:$fs,key:$fs,session_id:"child-1",parent_thread_id:"parent-1",account:$acct}')
+mkplan() { local f=plan-$1.json; shift; local fs row kv; printf '{"structured_output": {"gate": "plan", "tier": "medium", "acceptance_criteria": ["ac"], "design": "d-%s", "files": ["src/a.txt", "src/b.txt", "tests/", "docs/", "package.json", ".github/"], "tests": ["t"]}}\n' "${f%.json}" > "$E/$f"; fs=$(shasum -a 256 "$E/$f" | awk '{print $1}'); row=$(jq -cn --arg route "$PR" --arg model "$PM" --arg effort "$PLANEFF" --arg dk "$PDK" --arg file "$f" --arg fs "$fs" --arg acct "$PA0" '{gate:"plan",status:"ok",route:$route,model:$model,effort:$effort,driver_kind:$dk,provenance_mode:"t3-verified",engine:"t3-delegate",file:$file,file_sha256:$fs,key:$fs,session_id:"child-1",parent_thread_id:"parent-1",account:$acct}')
   for kv in "$@"; do row=$(printf '%s' "$row" | jq -c --arg k "${kv%%=*}" --arg v "${kv#*=}" '.[$k]=$v'); done
   printf '%s\n' "$row" >> "$E/gates.log"
 }
@@ -129,7 +129,7 @@ fcase "path outside the plan files" "echo b > other.txt; $RES"
 fcase ".github file matched only by a directory entry" "mkdir -p .github/workflows; echo x > .github/workflows/x.yml; $RES"
 fcase "nested repository under a listed directory" "git init -q tests/sub; echo x > tests/sub/f; $RES"
 fcase "FIFO package.json" "rm package.json; mkfifo package.json; $RES"
-fcase "lockfile change" "echo y >> bun.lock; $RES"
+fcase "lockfile change matched only by directory entry" "mkdir -p docs; echo y > docs/bun.lock; $RES"
 fcase "new devDependency" "printf '{\"devDependencies\": {\"left-pad\": \"1\"}}\n' > package.json; $RES"
 fcase "deleted test file" "rm tests/a.test.js; $RES"
 fcase "added skip marker" "echo \"${SK}ip('y', () => {})\" >> tests/a.test.js; $RES"
