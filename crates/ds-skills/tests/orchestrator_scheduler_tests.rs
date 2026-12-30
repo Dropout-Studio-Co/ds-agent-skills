@@ -914,6 +914,133 @@ fn priority_queue_security_validation_age_boost_and_lock_exclusivity() {
     assert!(dispatch.contains(&"paused-holder"));
     assert!(dispatch.contains(&"aged-p3"));
     assert!(!dispatch.contains(&"waiter-db"));
+    // Empty CLI numeric/timestamp options must fail closed with exit 2.
+    assert_eq!(
+        run_node(
+            "priority-queue.mjs",
+            &[
+                "plan",
+                "--state",
+                state_file.to_str().unwrap(),
+                "--min-run",
+                ""
+            ]
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run_node(
+            "priority-queue.mjs",
+            &[
+                "plan",
+                "--state",
+                state_file.to_str().unwrap(),
+                "--grace-pct",
+                ""
+            ]
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run_node(
+            "priority-queue.mjs",
+            &["plan", "--state", state_file.to_str().unwrap(), "--now", ""]
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+
+    // Excess-slot preemption: max_slots=1 with 2 eligible P3 runners and queued P0+P1 -> P0 wins, never P1.
+    write_json(
+        &state_file,
+        &json!({
+            "schema_version": 1,
+            "config": { "max_slots": 1, "min_run_sec": 60, "grace_progress_pct": 90, "cooldown_sec": 300 },
+            "tasks": [
+                { "id": "r1", "project_id": "p", "priority": "P3", "status": "running", "enqueued_at": "2026-01-01T00:00:00Z", "started_at": "2026-01-01T00:00:00Z", "progress_pct": 10 },
+                { "id": "r2", "project_id": "p", "priority": "P3", "status": "running", "enqueued_at": "2026-01-01T00:00:00Z", "started_at": "2026-01-01T00:00:00Z", "progress_pct": 10 },
+                { "id": "c-p0", "project_id": "p", "priority": "P0", "status": "queued", "enqueued_at": "2026-01-01T00:05:00Z" },
+                { "id": "c-p1", "project_id": "p", "priority": "P1", "status": "queued", "enqueued_at": "2026-01-01T00:05:01Z" }
+            ],
+            "history": []
+        }),
+    );
+    let ex_out = run_node(
+        "priority-queue.mjs",
+        &[
+            "plan",
+            "--state",
+            state_file.to_str().unwrap(),
+            "--now",
+            "2026-01-01T00:10:00Z",
+        ],
+    );
+    assert_eq!(ex_out.status.code(), Some(0));
+    let ex = parse_stdout_json(&ex_out, "excess slot preemption");
+    assert_eq!(ex["dispatch_after_preempt"], json!(["c-p0"]));
+
+    // age_boost_sec promotes aged P3 over fresh P3 when max_slots=1.
+    write_json(
+        &state_file,
+        &json!({
+            "schema_version": 1,
+            "config": { "max_slots": 1, "age_boost_sec": 3600 },
+            "tasks": [
+                { "id": "fresh-p3", "project_id": "p", "priority": "P3", "status": "queued", "enqueued_at": "2026-01-01T02:00:00Z" },
+                { "id": "aged-p3", "project_id": "p", "priority": "P3", "status": "queued", "enqueued_at": "2026-01-01T00:00:00Z" }
+            ],
+            "history": []
+        }),
+    );
+    let age_out = run_node(
+        "priority-queue.mjs",
+        &[
+            "plan",
+            "--state",
+            state_file.to_str().unwrap(),
+            "--now",
+            "2026-01-01T02:05:00Z",
+        ],
+    );
+    assert_eq!(age_out.status.code(), Some(0));
+    assert_eq!(
+        parse_stdout_json(&age_out, "age boost")["dispatch"],
+        json!(["aged-p3"])
+    );
+
+    // Lock-blocked challenger with free_slots > 0 must not emit false held_by_hysteresis.
+    write_json(
+        &state_file,
+        &json!({
+            "schema_version": 1,
+            "config": { "max_slots": 3, "min_run_sec": 180 },
+            "tasks": [
+                { "id": "r1", "project_id": "p", "priority": "P3", "status": "running", "enqueued_at": "2026-01-01T00:00:00Z", "started_at": "2026-01-01T00:09:00Z" },
+                { "id": "q1", "project_id": "p", "priority": "P0", "status": "queued", "enqueued_at": "2026-01-01T00:09:10Z", "needs_locks": ["lock:a"] },
+                { "id": "q2", "project_id": "p", "priority": "P1", "status": "queued", "enqueued_at": "2026-01-01T00:09:20Z", "needs_locks": ["lock:a"] }
+            ],
+            "history": []
+        }),
+    );
+    let lb_out = run_node(
+        "priority-queue.mjs",
+        &[
+            "plan",
+            "--state",
+            state_file.to_str().unwrap(),
+            "--now",
+            "2026-01-01T00:10:00Z",
+        ],
+    );
+    assert_eq!(lb_out.status.code(), Some(0));
+    let lb = parse_stdout_json(&lb_out, "lock-blocked no false hysteresis");
+    assert_eq!(lb["dispatch"], json!(["q1"]));
+    assert!(lb["held_by_hysteresis"].as_array().unwrap().is_empty());
 }
 
 #[test]
@@ -1044,6 +1171,25 @@ fn conflict_guard_security_and_sibling_hotspot_guards() {
             .any(|h| h["kind"] == "sha_mismatch")
     );
 
+    // Non-string device_id must fail closed with exit 2.
+    write_json(
+        &manifest_file,
+        &json!({ "workstreams": [{ "id": "a", "project_id": "p", "device_id": {}, "write_paths": ["src/a.ts"] }] }),
+    );
+    assert_eq!(
+        run_node(
+            "conflict-guard.mjs",
+            &[
+                "check-dispatch",
+                "--manifest",
+                manifest_file.to_str().unwrap()
+            ]
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+
     // Dirty worktree alone must set cleanup_safe = false.
     fs::write(wt.join("dirty.txt"), "wip\n").unwrap();
     let dr = run_node(
@@ -1059,4 +1205,28 @@ fn conflict_guard_security_and_sibling_hotspot_guards() {
     assert_eq!(dr.status.code(), Some(1));
     let dres = parse_stdout_json(&dr, "dirty cleanup_safe");
     assert_eq!(dres["cleanup_safe"], false);
+
+    // Interrupted git op (MERGE_HEAD) on a clean tree must set cleanup_safe = false.
+    fs::remove_file(wt.join("dirty.txt")).unwrap();
+    fs::write(wt.join(".git").join("MERGE_HEAD"), format!("{head}\n")).unwrap();
+    let mh = run_node(
+        "conflict-guard.mjs",
+        &[
+            "check-resume",
+            "--worktree",
+            wt.to_str().unwrap(),
+            "--base",
+            &head,
+        ],
+    );
+    assert_eq!(mh.status.code(), Some(1));
+    let mhres = parse_stdout_json(&mh, "interrupted MERGE_HEAD");
+    assert_eq!(mhres["cleanup_safe"], false);
+    assert!(
+        mhres["hazards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["kind"] == "interrupted_git_op")
+    );
 }

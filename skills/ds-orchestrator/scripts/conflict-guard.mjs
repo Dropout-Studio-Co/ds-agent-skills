@@ -7,6 +7,7 @@ import process from "node:process";
 
 const MAX_BYTES = 512 * 1024, MAX_PID = 2147483647, SHA_RE = /^[0-9a-f]{40}$/, PID_RE = /^[1-9]\d*$/, CTRL_RE = /[\x00-\x1f\x7f]/;
 const RANKS = Object.assign(Object.create(null), { P0: 0, P1: 1, P2: 2, P3: 3 }), MARKER_RE = /^(<{7}|={7}|>{7})(\s|$)/;
+const OPEN_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);
 const HOTSPOT_FILES = [
   /(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|poetry\.lock|uv\.lock|go\.sum)$/,
   /(^|\/)(routes|schema)\.[^/]+$|\.sql$/, /\.(generated|gen)\.[^/]+$/,
@@ -31,8 +32,9 @@ function parseArgs(argv) {
 function readBoundedFile(p, label) {
   let fd;
   try {
-    if (fs.lstatSync(p).isSymbolicLink()) fail(`${label} symlink refused`);
-    fd = fs.openSync(p, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+    const lst = fs.lstatSync(p);
+    if (lst.isSymbolicLink() || !lst.isFile() || lst.size > MAX_BYTES) fail(`${label} must be regular non-symlink <= 512 KiB`);
+    fd = fs.openSync(p, OPEN_FLAGS);
     const st = fs.fstatSync(fd); if (!st.isFile() || st.size > MAX_BYTES) fail(`${label} must be regular file <= 512 KiB`);
     return fs.readFileSync(fd, "utf8");
   } catch (e) { fail(`cannot read ${label}: ${e.message}`); } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} }
@@ -74,7 +76,9 @@ function checkDispatch(manifest) {
     if (!isObj(w) || typeof w.id !== "string" || !w.id || typeof w.project_id !== "string" || !w.project_id || ids.has(w.id)) fail(`invalid or duplicate workstream: ${w?.id}`);
     ids.add(w.id);
     for (const k of ["write_paths", "depends_on"]) if (w[k] !== undefined && !Array.isArray(w[k])) fail(`${w.id}.${k} must be array`);
-    if (w.base_sha != null && !SHA_RE.test(String(w.base_sha))) fail(`invalid base_sha: ${w.id}`);
+    if (w.device_id !== undefined && (typeof w.device_id !== "string" || !w.device_id.trim())) fail(`invalid device_id: ${w.id}`);
+    if (w.db != null && (typeof w.db !== "string" || !w.db.trim())) fail(`invalid db: ${w.id}`);
+    if (w.base_sha != null && (typeof w.base_sha !== "string" || !SHA_RE.test(w.base_sha))) fail(`invalid base_sha: ${w.id}`);
     if (w.port != null && (!Number.isInteger(w.port) || w.port < 1 || w.port > 65535)) fail(`invalid port: ${w.id}`);
     w._paths = (w.write_paths || []).map(normPath); w._hot = [...new Set(w._paths.map((p) => hotspotKey(p, extra)).filter(Boolean))]; w._deps = new Set(w.depends_on || []);
     const dev = w.device_id || "local";
@@ -98,7 +102,7 @@ function checkDispatch(manifest) {
     const ports = new Map(), dbs = new Map(), scratches = [];
     for (const w of list) {
       if (w.port != null) { if (ports.has(w.port)) env_collisions.push({ device_id: dev, kind: "duplicate_port", value: w.port, pair: [ports.get(w.port), w.id] }); else ports.set(w.port, w.id); }
-      if (w.db) { if (dbs.has(w.db)) env_collisions.push({ device_id: dev, kind: "duplicate_db", value: w.db, pair: [dbs.get(w.db), w.id] }); else dbs.set(w.db, w.id); }
+      if (w.db != null) { if (dbs.has(w.db)) env_collisions.push({ device_id: dev, kind: "duplicate_db", value: w.db, pair: [dbs.get(w.db), w.id] }); else dbs.set(w.db, w.id); }
       if (w.scratch_dir) { const sc = normPath(w.scratch_dir); for (const prev of scratches) if (overlap(prev.sc, sc)) env_collisions.push({ device_id: dev, kind: "overlapping_scratch_dir", value: sc, pair: [prev.id, w.id] }); scratches.push({ id: w.id, sc }); }
     }
   }
@@ -157,12 +161,18 @@ function scanMarkers(opts) {
   if (git(wt, ["diff", "--check", "--end-of-options", base, "--"], true) === null) hazards.push({ kind: "git_diff_check_failed" });
   const raw = git(wt, ["diff", "--numstat", "-z", "--no-renames", "--end-of-options", base, "--"]);
   for (const entry of raw.split("\0").filter(Boolean)) {
-    const [a, d, rel] = entry.split("\t"); if (!rel || (a === "-" && d === "-")) continue;
-    const full = path.resolve(top, rel); let st; try { st = fs.lstatSync(full); } catch { continue; }
-    if (st.isSymbolicLink() || !st.isFile()) continue;
-    const real = fs.realpathSync(full); if (real !== top && !real.startsWith(`${top}${path.sep}`)) fail(`path escapes worktree: ${rel}`);
-    if (st.size > MAX_BYTES) { hazards.push({ kind: "oversized_file_skipped", file: rel }); continue; }
-    fs.readFileSync(real, "utf8").split(/\r?\n/).forEach((ln, idx) => { if (MARKER_RE.test(ln)) conflict_markers.push({ file: rel, line: idx + 1 }); });
+    const t1 = entry.indexOf("\t"), t2 = t1 >= 0 ? entry.indexOf("\t", t1 + 1) : -1;
+    if (t1 < 0 || t2 < 0) continue;
+    const a = entry.slice(0, t1), d = entry.slice(t1 + 1, t2), rel = entry.slice(t2 + 1);
+    if (!rel || (a === "-" && d === "-")) continue;
+    const full = path.resolve(top, rel); let fd;
+    try {
+      const lst = fs.lstatSync(full); if (lst.isSymbolicLink() || !lst.isFile()) continue;
+      const real = fs.realpathSync(full); if (real !== top && !real.startsWith(`${top}${path.sep}`)) fail(`path escapes worktree: ${rel}`);
+      fd = fs.openSync(real, OPEN_FLAGS); const st = fs.fstatSync(fd); if (!st.isFile()) continue;
+      if (st.size > MAX_BYTES) { hazards.push({ kind: "oversized_file_skipped", file: rel }); continue; }
+      fs.readFileSync(fd, "utf8").split(/\r?\n/).forEach((ln, idx) => { if (MARKER_RE.test(ln)) conflict_markers.push({ file: rel, line: idx + 1 }); });
+    } catch { continue; } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} }
   }
   emit({ ok: !hazards.length && !conflict_markers.length, head, conflict_markers, hazards }, !hazards.length && !conflict_markers.length ? 0 : 1);
 }

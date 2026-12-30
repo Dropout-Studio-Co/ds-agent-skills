@@ -13,6 +13,7 @@ const fail = (m, c = 2) => { process.stderr.write(`${m}\n`); process.exit(c); };
 const emit = (o, c = 0) => { process.stdout.write(`${JSON.stringify(o)}\n`); process.exit(c); };
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const isFin = (v) => typeof v === "number" && Number.isFinite(v);
+const parseNumOpt = (raw, fb, lbl) => { if (raw === undefined) return fb; if (typeof raw !== "string" || !raw.trim()) fail(`invalid ${lbl}`); return Number(raw); };
 
 function parseArgs(argv) {
   const cmd = argv[0];
@@ -26,7 +27,9 @@ function parseArgs(argv) {
 }
 
 function parseMs(val, label) {
-  const ms = typeof val === "number" ? val : /^-?\d+$/.test(String(val)) ? Number(val) : Date.parse(String(val));
+  if (typeof val !== "number" && typeof val !== "string") fail(`invalid timestamp for ${label}`);
+  if (typeof val === "string" && !val.trim()) fail(`invalid timestamp for ${label}`);
+  const ms = typeof val === "number" ? val : /^-?\d+$/.test(val.trim()) ? Number(val.trim()) : Date.parse(val);
   if (!Number.isFinite(ms) || Math.abs(ms) > MAX_DATE_MS) fail(`invalid timestamp for ${label}`);
   return ms;
 }
@@ -35,8 +38,9 @@ function readSafeJson(filePath) {
   if (!filePath) fail("missing --state");
   let fd;
   try {
-    if (fs.lstatSync(filePath).isSymbolicLink()) fail("state must be regular non-symlink <= 512 KiB");
-    fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+    const lst = fs.lstatSync(filePath);
+    if (lst.isSymbolicLink() || !lst.isFile() || lst.size > MAX_BYTES) fail("state must be regular non-symlink <= 512 KiB");
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
     const st = fs.fstatSync(fd);
     if (!st.isFile() || st.size > MAX_BYTES) fail("state must be regular non-symlink <= 512 KiB");
     return JSON.parse(fs.readFileSync(fd, "utf8"));
@@ -96,10 +100,10 @@ function validateState(s) {
 
 function runPlan(s, opts) {
   const { config, byId } = validateState(s);
-  const nowMs = opts.now ? parseMs(opts.now, "--now") : Date.now();
-  const maxSlots = opts.slots !== undefined ? Number(opts.slots) : config.max_slots;
-  const minRun = opts["min-run"] !== undefined ? Number(opts["min-run"]) : config.min_run_sec;
-  const gracePct = opts["grace-pct"] !== undefined ? Number(opts["grace-pct"]) : config.grace_progress_pct;
+  const nowMs = opts.now !== undefined ? parseMs(opts.now, "--now") : Date.now();
+  const maxSlots = parseNumOpt(opts.slots, config.max_slots, "--slots");
+  const minRun = parseNumOpt(opts["min-run"], config.min_run_sec, "--min-run");
+  const gracePct = parseNumOpt(opts["grace-pct"], config.grace_progress_pct, "--grace-pct");
   if (!Number.isInteger(maxSlots) || maxSlots < 1 || maxSlots > 6 || !isFin(minRun) || minRun < 0 || !isFin(gracePct) || gracePct < 0 || gracePct > 100) fail("invalid plan numeric option");
 
   const base = new Map(), eff = new Map(), boostReason = new Map();
@@ -144,15 +148,19 @@ function runPlan(s, opts) {
   const preemptions = [], dispatch_after_preempt = [], used = new Set(), held_by_hysteresis = [];
   let excess = Math.max(0, running.length - maxSlots);
   for (const c of remaining) {
-    const cr = eff.get(c.id);
-    const victim = eligible.find((v) => !used.has(v.id) && cr < eff.get(v.id) && !(c.needs_locks || []).some((lk) => claimedLocks.has(lk) && claimedLocks.get(lk) !== c.id && claimedLocks.get(lk) !== v.id));
-    if (victim && excess === 0) {
-      used.add(victim.id);
+    if (freeSlots > 0) continue;
+    const cr = eff.get(c.id), cands = eligible.filter((v) => !used.has(v.id) && cr < eff.get(v.id));
+    const need = excess + 1;
+    const lockOk = (vs) => !(c.needs_locks || []).some((lk) => claimedLocks.has(lk) && claimedLocks.get(lk) !== c.id && !vs.some((v) => claimedLocks.get(lk) === v.id));
+    const chosen = cands.length >= need ? cands.slice(0, need) : null;
+    if (chosen && lockOk(chosen)) {
+      for (const v of chosen) { used.add(v.id); preemptions.push({ victim_id: v.id, challenger_id: c.id, victim_priority: NAMES[eff.get(v.id)], challenger_priority: NAMES[cr] }); }
+      excess = 0;
       for (const lk of [...(c.holds_locks || []), ...(c.needs_locks || [])]) claimedLocks.set(lk, c.id);
-      preemptions.push({ victim_id: victim.id, challenger_id: c.id, victim_priority: NAMES[eff.get(victim.id)], challenger_priority: NAMES[cr] });
       dispatch_after_preempt.push(c.id);
-    } else if (victim && excess > 0) { used.add(victim.id); excess--; preemptions.push({ victim_id: victim.id, challenger_id: c.id, victim_priority: NAMES[eff.get(victim.id)], challenger_priority: NAMES[cr] }); }
-    else for (const [id, info] of heldMap) if (cr < eff.get(id) && !held_by_hysteresis.some((h) => h.task_id === id)) held_by_hysteresis.push({ ...info, challenger_id: c.id });
+    } else if (!(c.needs_locks || []).some((lk) => claimedLocks.has(lk) && claimedLocks.get(lk) !== c.id && !heldMap.has(claimedLocks.get(lk)))) {
+      for (const [id, info] of heldMap) if (cr < eff.get(id) && !held_by_hysteresis.some((h) => h.task_id === id)) held_by_hysteresis.push({ ...info, challenger_id: c.id });
+    }
   }
   emit({ ok: true, now: new Date(nowMs).toISOString(), max_slots: maxSlots, running_count: running.length, free_slots: Math.max(0, maxSlots - running.length), effective_priorities: Object.fromEntries(s.tasks.map((t) => [t.id, NAMES[eff.get(t.id)]])), inheritance_boosts, dispatch, preemptions, dispatch_after_preempt, held_by_hysteresis });
 }
@@ -166,7 +174,7 @@ else if (cmd === "checkpoint") {
   if (!t || t.status !== "running") fail("checkpoint requires a running task --id");
   for (const k of ["branch", "worktree", "sha", "next-step", "preempted-by"]) if (!opts[k]) fail(`missing --${k}`);
   if (!SHA_RE.test(opts.sha)) fail("invalid 40-hex --sha");
-  const nowIso = new Date(opts.now ? parseMs(opts.now, "--now") : Date.now()).toISOString();
+  const nowIso = new Date(opts.now !== undefined ? parseMs(opts.now, "--now") : Date.now()).toISOString();
   t.status = "paused_by_preemption"; t.preempt_count = (t.preempt_count || 0) + 1; t.last_preempted_at = nowIso;
   t.checkpoint = { branch: opts.branch, worktree: opts.worktree, head_sha: opts.sha, next_step: opts["next-step"], saved_at: nowIso, preempted_by: opts["preempted-by"] };
   state.history = [...(state.history || []).slice(-199), { event: "checkpoint", task_id: t.id, at: nowIso, preempted_by: opts["preempted-by"] }];
@@ -174,7 +182,7 @@ else if (cmd === "checkpoint") {
 } else if (cmd === "resume") {
   const { byId } = validateState(state), t = byId.get(opts.id);
   if (!t || t.status !== "paused_by_preemption" || !t.checkpoint) fail("resume requires paused_by_preemption task with checkpoint");
-  const nowIso = new Date(opts.now ? parseMs(opts.now, "--now") : Date.now()).toISOString(), checkpoint = { ...t.checkpoint };
+  const nowIso = new Date(opts.now !== undefined ? parseMs(opts.now, "--now") : Date.now()).toISOString(), checkpoint = { ...t.checkpoint };
   t.status = "running"; t.started_at = nowIso;
   state.history = [...(state.history || []).slice(-199), { event: "resume", task_id: t.id, at: nowIso }];
   writeAtomicJson(opts.state, state); emit({ ok: true, id: t.id, status: t.status, started_at: nowIso, checkpoint });
