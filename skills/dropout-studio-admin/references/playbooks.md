@@ -94,18 +94,13 @@ Studio onboarding, referral and chat tools return raw customer emails, phones, n
 2. Use the guarded `completeStarterReview` or `revokeStarterReview` actions for review decisions (preview then execute). Use the unguarded `attestStarterReview`, `measureStarterSupport`, `measureStarterCost` and `attestStarterCourtesy` actions for supporting checks.
 3. Redact customer and applicant PII client-side in reports and re-read after every action.
 
-## 6. Releases and Waitlist
+## 6. Releases
 
 ### Horcrux releases
 
 1. Read with `horcrux_releases_list`.
 2. Create or update with the unguarded non-destructive `horcrux_releases_create` and `horcrux_releases_update`; `publicKey` must match `^[a-z0-9][a-z0-9-]{2,140}$`, `availability` is one of `unavailable`, `preview`, `limited`, `generally_available`, `retired`, and `highlights` has at least one entry of `1..500` characters each. Updates carry the current `revision`.
 3. **Retire (guarded):** read `horcrux_releases_list` immediately before previewing to capture the live `revision`; `loadPreview` echoes caller-supplied `criticalParams` without calling Horcrux. Preview `horcrux_releases_retire` by omitting `confirmationToken` with `id`, `revision` and `reason` (`10..500`); execute with the returned token, then re-read `horcrux_releases_list`.
-
-### Horcrux waitlist
-
-1. Read with `horcrux_waitlist_list`; the list returns raw waitlist rows with `id`, `email`, `source` and `status` (no `fullName`). Export with `horcrux_waitlist_export_csv`, which streams CSV text plus the `/admin/horcrux/waitlist/export` URL. Redact customer PII client-side and keep exported data out of reports and logs.
-2. **Guarded delete with non-accepted guard:** preview `horcrux_waitlist_delete` by omitting `confirmationToken` with `id` (`1..160`); `loadPreview` loads the waitlist row, verifies non-accepted and includes the row (`id`, `email`, `source`, `status`; no `fullName`) in the preview. Only non-accepted rows may be deleted; accepted rows cannot be deleted, so the guard rejects the call and must never be bypassed. Execute with the returned token within `300_000` ms, then re-read.
 
 ## 7. Failure and Edge Recovery
 

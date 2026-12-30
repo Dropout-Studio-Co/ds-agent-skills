@@ -1,15 +1,15 @@
 # Tools and Resources Catalog
 
-Reference for `dropout-studio-admin`. Catalogs the 3 read-only resources, the 15 Studio tools and the 24 Horcrux bridge tools exposed by the admin MCP server. All inputs are validated fail-closed; invalid arguments return a tool result with `isError: true`.
+Reference for `dropout-studio-admin`. Catalogs the 3 read-only resources, the 15 Studio tools and the 21 Horcrux bridge tools exposed by the admin MCP server. All inputs are validated fail-closed; invalid arguments return a tool result with `isError: true`.
 
 ## Shared Conventions
 
 - **Bounds and enums:** bounds are written as `min..max`; examples include `1..300`, `1..100`, `1..160`, `1..1024`, `1..500`, `1..2000`. Strings marked `<=N` accept at most N characters. Optional fields end with `?`. Enum fields accept only the exact string values listed for that field.
 - **Pagination:** list tools accept an opaque `cursor` (1..300 characters, or as noted) and return one page with a next cursor. `page` is an integer `>= 1`; `limit` on `studio_chat_get` is an integer `1..500` (default 500). `studio_onboarding_list` returns 100 rows per page.
-- **Confirmation:** the 9 guarded tools across both families and the 13 guarded `horcrux_operations_action` actions are previewed by calling the tool with its critical parameters and **omit `confirmationToken`**; the server runs `loadPreview` and returns `requiresConfirmation: true`, `tool`, `preview`, `confirmationToken`, `expiresAt` (Unix epoch milliseconds integer), `confirmationAccepted: false`. Execute within `300_000` ms with identical critical parameters, the same `X-Admin-Operator`, and `confirmationToken`. There is no `preview` parameter. See `references/connection-and-auth.md` for the full protocol and all 8 failure reasons.
-- **`loadPreview` live-reload split:** 5 guarded tools load live state in `loadPreview`: `studio_onboarding_delete` (loads submission, asset keys and proposal key), `studio_referral_delete` (loads the referral row), `studio_chat_delete` (loads conversation title and `messageCount`), `horcrux_billing_decide_claim` (loads the live claim and `banglaQr.destination` at both preview and execute) and `horcrux_waitlist_delete` (loads the waitlist row and verifies non-accepted). The other 4 guarded tools (`horcrux_store_move_to_starter`, `horcrux_feedback_merge`, `horcrux_operations_action`, `horcrux_releases_retire`) echo caller-supplied `criticalParams` in `loadPreview` without calling Horcrux, so read live state beforehand (`horcrux_store_get`, `horcrux_feedback_list`, `horcrux_operations_get`, `horcrux_releases_list`) to obtain current revisions, transition analysis and detect drift.
+- **Confirmation:** the 8 guarded tools across both families and the 13 guarded `horcrux_operations_action` actions are previewed by calling the tool with its critical parameters and **omit `confirmationToken`**; the server runs `loadPreview` and returns `requiresConfirmation: true`, `tool`, `preview`, `confirmationToken`, `expiresAt` (Unix epoch milliseconds integer), `confirmationAccepted: false`. Execute within `300_000` ms with identical critical parameters, the same `X-Admin-Operator`, and `confirmationToken`. There is no `preview` parameter. See `references/connection-and-auth.md` for the full protocol and all 8 failure reasons.
+- **`loadPreview` live-reload split:** 4 guarded tools load live state in `loadPreview`: `studio_onboarding_delete` (loads submission, asset keys and proposal key), `studio_referral_delete` (loads the referral row), `studio_chat_delete` (loads conversation title and `messageCount`) and `horcrux_billing_decide_claim` (loads the live claim and `banglaQr.destination` at both preview and execute). The other 4 guarded tools (`horcrux_store_move_to_starter`, `horcrux_feedback_merge`, `horcrux_operations_action`, `horcrux_releases_retire`) echo caller-supplied `criticalParams` in `loadPreview` without calling Horcrux, so read live state beforehand (`horcrux_store_get`, `horcrux_feedback_list`, `horcrux_operations_get`, `horcrux_releases_list`) to obtain current revisions, transition analysis and detect drift.
 - **Revisions:** mutating Horcrux tools and `horcrux_operations_action` carry the current record `revision` (integer `>= 1`), `requestRevision` (`int >= 0` for feedback publication/merge), `workingSetRevision` (`string 1..160` for store working sets) or `expectedRevision` (`int >= 1` for incident and storefront recovery actions). A stale revision fails; re-read the record before retrying. Studio tools address records by `id`/`key` without a revision field.
-- **Redaction:** server-side redaction applies only to referral payout fields (`bkashPhone`, `bankAccountNumber`, `bankBeneficiaryName`, `bankName`, `bankDistrict`, `bankBranch`, `wiseTag`) via `redactReferralRow` in `studio_referral_list` and `studio_referral_get` when `includePayoutDetails` is not `true`; `studio_referral_export_csv` requires the literal boolean `includePayoutDetails: true`. Studio onboarding, referral and chat tools return raw customer emails, phones, names, submissions and chat messages from D1, and delete previews carry the loaded row (`studio_referral_delete` includes `email`/`fullName`; `horcrux_waitlist_delete` includes `id`, `email`, `source` and `status`); redact customer PII client-side before writing reports or logs. Secret values and credentials are never returned; asset metadata, attachment metadata and exports return protected or encoded URLs, never raw binary or secret content.
+- **Redaction:** server-side redaction applies only to referral payout fields (`bkashPhone`, `bankAccountNumber`, `bankBeneficiaryName`, `bankName`, `bankDistrict`, `bankBranch`, `wiseTag`) via `redactReferralRow` in `studio_referral_list` and `studio_referral_get` when `includePayoutDetails` is not `true`; `studio_referral_export_csv` requires the literal boolean `includePayoutDetails: true`. Studio onboarding, referral and chat tools return raw customer emails, phones, names, submissions and chat messages from D1, and delete previews carry the loaded row (`studio_referral_delete` includes `email`/`fullName`); redact customer PII client-side before writing reports or logs. Secret values and credentials are never returned; asset metadata, attachment metadata and exports return protected or encoded URLs, never raw binary or secret content.
 - **Horcrux re-authentication:** any Horcrux bridge tool may return `{ "requiresReauth": true, "returnTo": "/admin/horcrux/..." }` when recent-auth has expired. Stop, ask the operator to re-authorize at `returnTo`, wait for confirmation, then retry once.
 
 ## Resources (3, read-only)
@@ -90,11 +90,11 @@ Call with the critical parameters and omit `confirmationToken` to preview; repea
 - **Input:** `{ id: string (1..100), confirmationToken?: string }`.
 - **Behavior:** guarded deletion of a chat conversation. `loadPreview` loads the conversation title and `messageCount`. **Redaction:** preview carries raw conversation metadata; redact client-side before reports.
 
-## Horcrux Bridge Tools (24 total: 18 unguarded, 6 guarded)
+## Horcrux Bridge Tools (21 total: 16 unguarded, 5 guarded)
 
 Bridge note: any Horcrux bridge tool may return `{ "requiresReauth": true, "returnTo": "/admin/horcrux/..." }` if recent-auth expired. Stop, ask the operator to re-authorize, then retry once. Redaction rules apply to every output.
 
-### Unguarded Horcrux tools (18)
+### Unguarded Horcrux tools (16)
 
 #### `horcrux_shell_get`
 - **Input:** `{}`.
@@ -160,15 +160,7 @@ Bridge note: any Horcrux bridge tool may return `{ "requiresReauth": true, "retu
 - **Input:** `{ id: string (1..160), revision: int >=1, releasedOn: string (1..40), availability: "unavailable" | "preview" | "limited" | "generally_available" | "retired", title: string (3..160), summary: string (10..2000), highlights: string[] (min 1, each 1..500), category: string (1..80), maturity: string (1..80), evidenceReference: string (1..500), statusNote: string (1..500), published?: boolean, reason: string (10..500) }`.
 - **Behavior:** non-destructive release update guarded by `revision`.
 
-#### `horcrux_waitlist_list`
-- **Input:** `{}`.
-- **Behavior:** read-only waitlist list. **Redaction:** returns raw waitlist rows with `id`, `email`, `source` and `status` (no `fullName`); redact customer PII client-side.
-
-#### `horcrux_waitlist_export_csv`
-- **Input:** `{}`.
-- **Behavior:** read-only; streams CSV text plus the `/admin/horcrux/waitlist/export` URL. **Redaction:** export output contains raw customer PII and stays out of reports and logs; redact client-side.
-
-### Guarded Horcrux tools (6)
+### Guarded Horcrux tools (5)
 
 Call with the critical parameters and omit `confirmationToken` to preview; repeat with `confirmationToken` to execute.
 
@@ -191,10 +183,6 @@ Call with the critical parameters and omit `confirmationToken` to preview; repea
 #### `horcrux_releases_retire`
 - **Input:** `{ id: string (1..160), revision: int >=1, reason: string (10..500), confirmationToken?: string }`.
 - **Behavior:** guarded release retirement guarded by `revision`. `loadPreview` echoes caller-supplied `criticalParams` without calling Horcrux, so read `horcrux_releases_list` beforehand to confirm the live revision.
-
-#### `horcrux_waitlist_delete`
-- **Input:** `{ id: string (1..160), confirmationToken?: string }`.
-- **Behavior:** guarded deletion of non-accepted waitlist rows only; accepted rows cannot be deleted (the guard rejects the call and must never be bypassed). `loadPreview` loads the waitlist row and verifies non-accepted; the preview includes the row (`id`, `email`, `source`, `status`; no `fullName`). **Redaction:** redact customer PII client-side.
 
 ### `horcrux_operations_action` actions (23 total: 13 guarded, 10 unguarded)
 
@@ -250,6 +238,6 @@ Omit `confirmationToken` to preview, then repeat with the same `action` and acti
 
 ## Guarded Surface Summary
 
-- **9 guarded tools across both families:** `studio_onboarding_delete`, `studio_referral_delete`, `studio_chat_delete`, `horcrux_store_move_to_starter`, `horcrux_billing_decide_claim`, `horcrux_feedback_merge`, `horcrux_operations_action`, `horcrux_releases_retire`, `horcrux_waitlist_delete`.
+- **8 guarded tools across both families:** `studio_onboarding_delete`, `studio_referral_delete`, `studio_chat_delete`, `horcrux_store_move_to_starter`, `horcrux_billing_decide_claim`, `horcrux_feedback_merge`, `horcrux_operations_action`, `horcrux_releases_retire`.
 - **13 guarded `horcrux_operations_action` actions and 10 unguarded `horcrux_operations_action` actions** as listed above.
-- Total catalog: 3 resources, 15 Studio tools (12 unguarded + 3 guarded) and 24 Horcrux bridge tools (18 unguarded + 6 guarded), for 39 tools.
+- Total catalog: 3 resources, 15 Studio tools (12 unguarded + 3 guarded) and 21 Horcrux bridge tools (16 unguarded + 5 guarded), for 36 tools.
