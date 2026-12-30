@@ -703,7 +703,6 @@ fn check(implementers: &[routing::Implementer], evid: &Path) -> u8 {
             let acct = row.get("account").and_then(Value::as_str).unwrap_or("");
             if acct.is_empty()
                 || acct == "-"
-                || acct == implementer.driver_kind
                 || acct
                     .chars()
                     .any(|letter| pytext::py_isspace(letter) || (letter as u32) < 32)
@@ -7274,6 +7273,69 @@ mod tests {
             1,
             "child == parent on 3rd-tier row is rejected"
         );
+        let mut ag_primary_acct = ag_ok.clone();
+        ag_primary_acct["account"] = Value::String("antigravity".into());
+        assert_eq!(
+            check_rows(
+                &setup,
+                &[
+                    impl_row(primary, "unavailable", Some("s"), Some(1), Some("p")),
+                    impl_row(fallback, "unavailable", Some("s"), Some(1), Some("p")),
+                    ag_primary_acct,
+                ]
+            ),
+            0,
+            "primary antigravity providerInstanceId matching driver_kind is accepted"
+        );
+        let mut ag_missing_acct = ag_ok.clone();
+        ag_missing_acct.as_object_mut().unwrap().remove("account");
+        assert_eq!(
+            check_rows(
+                &setup,
+                &[
+                    impl_row(primary, "unavailable", Some("s"), Some(1), Some("p")),
+                    impl_row(fallback, "unavailable", Some("s"), Some(1), Some("p")),
+                    ag_missing_acct,
+                ]
+            ),
+            1,
+            "missing account on 3rd-tier row is rejected"
+        );
+        let mut ag_null_acct = ag_ok.clone();
+        ag_null_acct["account"] = Value::Null;
+        assert_eq!(
+            check_rows(
+                &setup,
+                &[
+                    impl_row(primary, "unavailable", Some("s"), Some(1), Some("p")),
+                    impl_row(fallback, "unavailable", Some("s"), Some(1), Some("p")),
+                    ag_null_acct,
+                ]
+            ),
+            1,
+            "null account on 3rd-tier row is rejected"
+        );
+        for (bad_acct, label) in [
+            ("", "empty"),
+            ("-", "dash"),
+            ("antigravity 1", "whitespace"),
+            ("antigravity\n", "control character"),
+        ] {
+            let mut ag_bad_acct = ag_ok.clone();
+            ag_bad_acct["account"] = Value::String(bad_acct.into());
+            assert_eq!(
+                check_rows(
+                    &setup,
+                    &[
+                        impl_row(primary, "unavailable", Some("s"), Some(1), Some("p")),
+                        impl_row(fallback, "unavailable", Some("s"), Some(1), Some("p")),
+                        ag_bad_acct,
+                    ]
+                ),
+                1,
+                "{label} account on 3rd-tier row is rejected"
+            );
+        }
     }
 
     #[test]

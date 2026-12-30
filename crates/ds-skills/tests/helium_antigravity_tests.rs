@@ -515,3 +515,102 @@ fn record_child_exits_3_when_all_live_antigravity_accounts_exhausted() {
         );
     }
 }
+
+#[test]
+fn record_child_and_check_accept_primary_antigravity_account_and_reject_non_live() {
+    let env = Env::new("primary-acct");
+    write_exec(
+        &env.acp,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+a=("$@")
+[ "${a[0]:-}" = "acp-mcp-call" ] && a=("${a[@]:1}")
+tool="${a[0]:-}"
+case "$tool" in
+  orchestrator_capabilities)
+    printf '{"structuredContent":{"providers":['
+    printf '{"providerInstanceId":"antigravity","driverKind":"antigravity","canRunChildTask":true,"models":[{"id":"gemini-helium"}]}'
+    printf ']}}\n'
+    ;;
+  t3_thread_configure)
+    printf '{"structuredContent":{"modelSelection":{"instanceId":"%s","model":"%s","options":[{"id":"%s","value":"%s"}]}}}\n' \
+      "${FAKE_INST:-antigravity}" "${FAKE_MODEL:-gemini-helium}" "${FAKE_OPT:-thought_level}" "${FAKE_EFF:-high}"
+    ;;
+  t3_thread_read)
+    printf '{"structuredContent":{"thread":{"threadId":"%s","status":"completed","latestRunId":"r1","parentThreadId":"%s","providerInstanceId":"%s","model":"%s","usage":{"inputTokens":120,"outputTokens":45,"costUsd":0}},"recentRuns":[{"runId":"r1","status":"completed","providerInstanceId":"%s","model":"%s","executedModel":"%s","options":{"%s":"%s"}}]}}\n' \
+      "${FAKE_THREAD:-c-primary-1}" "${FAKE_PARENT:-parent-1}" "${FAKE_INST:-antigravity}" "${FAKE_MODEL:-gemini-helium}" \
+      "${FAKE_INST:-antigravity}" "${FAKE_MODEL:-gemini-helium}" "${FAKE_EXEC:-gemini-helium-high}" "${FAKE_OPT:-thought_level}" "${FAKE_EFF:-high}"
+    ;;
+  *)
+    printf '{"structuredContent":{}}\n'
+    ;;
+esac
+"#,
+    );
+    env.log_both_opencode_unavailable();
+    env.write_child_changes();
+
+    // Non-live account is still rejected with exit 2.
+    let bad = env.run_impl(
+        &[
+            "--record-child",
+            "medium",
+            "--child-thread",
+            "c-bad-live",
+            "--parent-thread",
+            "parent-1",
+            "--base",
+            &env.base_sha,
+        ],
+        &[
+            ("FAKE_THREAD", "c-bad-live"),
+            ("FAKE_INST", "unknown-acct-404"),
+        ],
+    );
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("not a live antigravity instance"),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+
+    // Primary account matching driver_kind ("antigravity") succeeds and passes --check.
+    let ok = env.run_impl(
+        &[
+            "--record-child",
+            "medium",
+            "--child-thread",
+            "c-primary-1",
+            "--parent-thread",
+            "parent-1",
+            "--base",
+            &env.base_sha,
+        ],
+        &[
+            ("FAKE_THREAD", "c-primary-1"),
+            ("FAKE_INST", "antigravity"),
+            ("FAKE_EXEC", "gemini-helium-high"),
+        ],
+    );
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let log = fs::read_to_string(env.evid.join("impl.log")).unwrap();
+    assert!(log.contains("\"route\": \"helium_antigravity\""));
+    assert!(log.contains("\"account\": \"antigravity\""));
+    assert!(log.contains("\"provenance_mode\": \"t3-verified\""));
+    assert!(log.contains("\"status\": \"done\""));
+
+    let chk = env.run_impl(&["--check"], &[]);
+    assert_eq!(
+        chk.status.code(),
+        Some(0),
+        "check failed: {}\n{}",
+        String::from_utf8_lossy(&chk.stdout),
+        String::from_utf8_lossy(&chk.stderr)
+    );
+}
