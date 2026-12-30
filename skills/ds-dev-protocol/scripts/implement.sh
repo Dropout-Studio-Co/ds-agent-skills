@@ -27,13 +27,9 @@ main() {
 if [ "${1:-}" = --help ]; then usage; exit 0; fi
 [ -n "${EVID:-}" ] || die "EVID is unset"; [ -d "$EVID" ] || die "EVID is not a directory: $EVID"
 EVID=$(cd "$EVID" && pwd -P)
-if [ "${1:-}" = --check ]; then [ $# -eq 1 ] || die "--check takes no other arguments"; if py check "$EVID"; then exit 0; else exit 1; fi; fi
-if [ "${1:-}" = --status ]; then [ $# -eq 1 ] || die "--status takes no other arguments"; cd / || exit 2
-  st=$(py pidfile status "$EVID"); rc=$?; printf '%s\n' "$st"; case $rc in 0|3) exit 0 ;; 1) exit 1 ;; *) exit 2 ;; esac; fi
-if [ "${1:-}" = --attach ]; then [ $# -eq 1 ] || die "--attach takes no other arguments"; cd / || exit 2
-  st=$(py pidfile status "$EVID"); rc=$?; [ "$rc" != 2 ] || die "invalid impl.pid: $st"
-  if [ "$rc" = 0 ]; then IFS=$'\t' read -r _ apid _ <<< "$st"; while kill -0 "$apid" 2>/dev/null; do sleep 1; done; fi
-  py pidfile outcome "$EVID"; exit $?; fi
+if [ "${1:-}" = --check ]; then [ $# -eq 1 ] || die "--check takes no other arguments"; py check "$EVID" && exit 0 || exit 1; fi
+if [ "${1:-}" = --status ]; then [ $# -eq 1 ] || die "--status takes no other arguments"; cd / || exit 2; st=$(py pidfile status "$EVID"); rc=$?; printf '%s\n' "$st"; case $rc in 0|3) exit 0 ;; 1) exit 1 ;; *) exit 2 ;; esac; fi
+if [ "${1:-}" = --attach ]; then [ $# -eq 1 ] || die "--attach takes no other arguments"; cd / || exit 2; st=$(py pidfile status "$EVID"); rc=$?; [ "$rc" != 2 ] || die "invalid impl.pid: $st"; if [ "$rc" = 0 ]; then IFS=$'\t' read -r _ apid _ <<< "$st"; while kill -0 "$apid" 2>/dev/null; do sleep 1; done; fi; py pidfile outcome "$EVID"; exit $?; fi
 if [ "${1:-}" = --record-child ]; then shift; py record-child "$EVID" "$@"; exit $?; fi
 mode=run; tier=-; boot=""; hasboot=0; step=main; notes=-; audit_base=""; extra_notes=""; detach=0; ignore_cd=0; child_args=()
 if [ "${1:-}" = --discard ]; then mode=discard; child_args+=("$1"); shift
@@ -76,16 +72,12 @@ discard() { reap || tainted; rm -rf "$WT/.impl"
   git -C "$WT" checkout -q -f --detach "$BASE" || tainted "restore to BASE failed"; git -C "$WT" clean -ffdxq
   [ "$(git -C "$WT" rev-parse HEAD)" = "$BASE" ] && [ -z "$(git -C "$WT" status --porcelain --untracked-files=all)" ] || tainted "restore to BASE failed"
   bootstrap; }
-if [ "$mode" = discard ]; then discard; brc=$?; py pidfile clear "$EVID" >/dev/null || die "cannot clear impl.pid"; py row "$EVID" "$step" 0 "" "" "" "" "" discarded "--discard" "" 0 0 0
-  printf 'implement.sh: worktree reset to HEAD\n'; exit $((brc ? 1 : 0)); fi
+if [ "$mode" = discard ]; then discard; brc=$?; py pidfile clear "$EVID" >/dev/null || die "cannot clear impl.pid"; py row "$EVID" "$step" 0 "" "" "" "" "" discarded "--discard" "" 0 0 0; printf 'implement.sh: worktree reset to HEAD\n'; exit $((brc ? 1 : 0)); fi
 routing_tsv=$(ds_skills routing --skill-dir "$SKILL" impl-tsv) || die "invalid routing.json: run ds-skills routing --skill-dir $SKILL check"
 ROUTES=(); OCCFGS=(); HAS_T3_FB=0
-while IFS= read -r line; do [ -n "$line" ] || continue
-  IFS=$'\t' read -r r_rt _ r_m r_mid r_e r_pin _ r_mc <<< "$line"
+while IFS= read -r line; do [ -n "$line" ] || continue; IFS=$'\t' read -r r_rt _ r_m r_mid r_e r_pin _ r_mc <<< "$line"
   [ -n "$r_rt" ] && [ -n "$r_m" ] && [ -n "$r_pin" ] && [ -n "$r_mc" ] || die "invalid routing.json: impl-tsv printed an incomplete implementer route"
-  if [ "$r_m" != "$r_mid" ]; then
-    OCCFG=$(ds_skills routing --skill-dir "$SKILL" opencode-config "$r_rt") || die "invalid opencode/opencode.json for route $r_rt"
-    [ -n "$OCCFG" ] || die "invalid opencode/opencode.json: the config is empty"; ROUTES+=("$line"); OCCFGS+=("$OCCFG")
+  if [ "$r_m" != "$r_mid" ]; then OCCFG=$(ds_skills routing --skill-dir "$SKILL" opencode-config "$r_rt") || die "invalid opencode/opencode.json for route $r_rt"; [ -n "$OCCFG" ] || die "invalid opencode/opencode.json: the config is empty"; ROUTES+=("$line"); OCCFGS+=("$OCCFG")
   else HAS_T3_FB=1; fi
 done <<< "$routing_tsv"
 [ ${#ROUTES[@]} -gt 0 ] || die "invalid routing.json: impl-tsv printed no implementer route"
@@ -155,10 +147,14 @@ cost_halt() { unavail "$RT" "$DSM" "$RE"; [ "${1:-}" = patch ] && { patch_out "$
 resdone() { [ -f "$WT/.impl/result.json" ] && [ ! -L "$WT/.impl/result.json" ]; }
 samehead() { [ "$(git -C "$WT" rev-parse HEAD)" = "$BASE" ]; }
 leaked() { local out rc; out=$(py leak "$EVID/impl-$tag-${EP}$1.events"); rc=$?; [ "$rc" != 6 ] || { TAINT=1; exit 6; }; [ "$rc" = 0 ] && [ "$out" = - ] && return 1; return 0; }
+pool() { command -v python3 >/dev/null 2>&1 && python3 -B "$SKILL/scripts/opencode-account-pool.py" "$@"; }
+try_google_retry() { [ "$idx" -gt 0 ] || return 1; local cls; cls=$(pool classify-error "$WHY" 2>/dev/null) || return 1
+  if [ "$cls" = burst-429 ] && [ "$BURST" = 0 ]; then BURST=1; sleep "${IMPL_BURST_BACKOFF:-2}"; return 0; fi
+  if [ "$cls" = quota-exhausted ] && [ "$ROT" -lt 10 ] && pool rotate-google --reason "$WHY" >/dev/null 2>&1; then ROT=$((ROT + 1)); return 0; fi; return 1; }
 TRIED=""
 for idx in "${!ROUTES[@]}"; do
   IFS=$'\t' read -r RT _ DSM _ RE PINNED _ MAXCOST <<< "${ROUTES[$idx]}"
-  RM=$DSM; OCCFG=${OCCFGS[$idx]}; T0=$SECONDS; TMO=$DEADLINE
+  RM=$DSM; OCCFG=${OCCFGS[$idx]}; T0=$SECONDS; TMO=$DEADLINE; BURST=0; ROT=0
   if [ "$idx" = 0 ]; then EP=""; else EP="$RT-"; fi
   if [ "$ignore_cd" = 0 ]; then cdrc=0; cdout=$(py cooldown check "impl:$RT") || cdrc=$?
     [ "$cdrc" != 6 ] || { TAINT=1; exit 6; }
@@ -166,10 +162,13 @@ for idx in "${!ROUTES[@]}"; do
       WHY="cooldown until ${cd_reset:-unknown}: ${cd_why:-quota}"; SID=-; TIN=0; TOUT=0; COST=0
       unavail "$RT" "$DSM" "$RE"; TRIED="${TRIED:+$TRIED, }$PINNED (reset ${cd_reset:-unknown})"; continue; fi
     [ "$cdrc" = 0 ] || die "cooldown check failed: $cdout"; fi
+  if [ "$idx" = 0 ]; then grc=0; ginfo=$(pool go-usage 2>/dev/null) || grc=$?
+    if [ "$grc" = 3 ]; then WHY="go-usage: ${ginfo:-rate-limited}"; SID=-; TIN=0; TOUT=0; COST=0; unavail "$RT" "$DSM" "$RE"; record_cd; continue; fi; fi
+  while :; do
   [ ! -L "$WT/.impl" ] && [ -f "$WT/.impl/brief.md" ] && [ ! -L "$WT/.impl/brief.md" ] || mkimpl
   ds probe implementer-probe "Reply with OK only."
-  if [ "$KIND" != ok ]; then [ "$KIND" != timeout ] || WHY="probe $WHY"; case $WHY in cost:*|dsclass\ *) cost_halt ;; esac; unavail "$RT" "$DSM" "$RE"
-    record_cd; continue; fi
+  if [ "$KIND" != ok ]; then [ "$KIND" != timeout ] || WHY="probe $WHY"; case $WHY in cost:*|dsclass\ *) cost_halt ;; esac
+    if try_google_retry; then continue; fi; unavail "$RT" "$DSM" "$RE"; record_cd; break; fi
   ds main implementer "Implement the attached brief exactly. Write .impl/result.json last, then stop." -f "$WT/.impl/brief.md"
   if [ "$KIND" = timeout ]; then outcome "$RT" "$DSM" "$RE" "$WHY"; fi
   if [ "$KIND" = unavailable ]; then case $WHY in cost:*|dsclass\ *) cost_halt patch ;; esac; fi
@@ -178,8 +177,9 @@ for idx in "${!ROUTES[@]}"; do
       REM=$((DEADLINE - (SECONDS - T0)))
       if [ "$SID" != - ] && [ "$TIN" -lt 250000 ] && [ "$REM" -gt 0 ]; then
         TMO=$REM; ds resume implementer "Resume and finish the brief. Write .impl/result.json last, then stop." --session "$SID"; TMO=$DEADLINE
-        if [ "$KIND" = unavailable ]; then case $WHY in cost:*|dsclass\ *) cost_halt patch ;; esac; unavail "$RT" "$DSM" "$RE"; record_cd
-          patch_out "$RT"; discard || { [ $((idx + 1)) -lt ${#ROUTES[@]} ] && exit 1; }; continue; fi
+        if [ "$KIND" = unavailable ]; then case $WHY in cost:*|dsclass\ *) cost_halt patch ;; esac
+          if try_google_retry; then patch_out "$RT"; discard || exit 1; continue; fi; unavail "$RT" "$DSM" "$RE"; record_cd
+          patch_out "$RT"; discard || { [ $((idx + 1)) -lt ${#ROUTES[@]} ] && exit 1; }; break; fi
         if [ "$KIND" = timeout ]; then outcome "$RT" "$DSM" "$RE" "$WHY"; fi
         if [ "$KIND" = ok ] && resdone && ! leaked resume; then outcome "$RT" "$DSM" "$RE" -; fi
         if [ "$LE" = 1 ] || leaked resume; then RSN="tool-call delimiter leak"; else RSN="premature turn termination"; fi
@@ -188,8 +188,9 @@ for idx in "${!ROUTES[@]}"; do
     fi
     outcome "$RT" "$DSM" "$RE" -
   fi
-  unavail "$RT" "$DSM" "$RE"; record_cd
-  patch_out "$RT"; discard || { [ $((idx + 1)) -lt ${#ROUTES[@]} ] && exit 1; }
+  if try_google_retry; then patch_out "$RT"; discard || exit 1; continue; fi
+  unavail "$RT" "$DSM" "$RE"; record_cd; patch_out "$RT"; discard || { [ $((idx + 1)) -lt ${#ROUTES[@]} ] && exit 1; }; break
+  done
 done
 if [ "$HAS_T3_FB" = 1 ]; then printf '%s\n' "$BASE" > "$EVID/impl-$tag-base.sha"; py fallback-handoff "$EVID" "$step" "$round" "$tier" "$brief" || true; fi
 printf 'implement.sh: all implementer routes are unavailable (%s); log blocked external in PROGRESS.md, finish unaffected work, stop\n' "$TRIED" >&2; exit 3

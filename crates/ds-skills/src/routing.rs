@@ -1207,11 +1207,6 @@ pub fn describe(cfg: &Value) -> Result<String, String> {
     let conductor = conductor(cfg)?;
     let implementer = implementer(cfg)?;
     let planner = required_text(gate_route(cfg, "plan")?, "label")?;
-    let who = if planner == conductor.label {
-        conductor.label.clone()
-    } else {
-        format!("{} and {planner}", conductor.label)
-    };
     let reviewer = required_text(gate_route(cfg, "review")?, "label")?;
     let ui = cfg
         .get("ui_gates")
@@ -1249,15 +1244,37 @@ pub fn describe(cfg: &Value) -> Result<String, String> {
     } else {
         "implement.sh, no model fallback".to_string()
     };
+    let plan_eff = effort_text(gate_spec(cfg, "plan")?, tiers("plan"), true)?;
+    let review_eff = effort_text(gate_spec(cfg, "review")?, tiers("review"), true)?;
+    let sec_eff = effort_text(gate_spec(cfg, "security")?, tiers("security"), true)?;
+    let epoch_eff = effort_text(gate_spec(cfg, "epoch")?, tiers("epoch"), true)?;
+    let roles_summary = if planner == conductor.label && reviewer == conductor.label {
+        format!(
+            "{} conducts ({} always), plans ({plan_eff}); {} {} implementer ({implementer_fallback}); {reviewer} review/security/epoch ({review_eff}, {sec_eff}, {epoch_eff})",
+            conductor.label,
+            capitalize(&conductor.effort),
+            implementer.label,
+            implementer.effort,
+        )
+    } else if planner == reviewer {
+        format!(
+            "{} conducts ({} always); {planner} plans ({plan_eff}), review/security/epoch ({review_eff}, {sec_eff}, {epoch_eff}); {} {} implementer ({implementer_fallback})",
+            conductor.label,
+            capitalize(&conductor.effort),
+            implementer.label,
+            implementer.effort,
+        )
+    } else {
+        format!(
+            "{} conducts ({} always); {planner} plans ({plan_eff}); {} {} implementer ({implementer_fallback}); {reviewer} review/security/epoch ({review_eff}, {sec_eff}, {epoch_eff})",
+            conductor.label,
+            capitalize(&conductor.effort),
+            implementer.label,
+            implementer.effort,
+        )
+    };
     Ok(format!(
-        "ds-dev-protocol: Always on by default: all work, every harness, model, AI agent & T3 Code; opt-out: explicit, session-only, never global. {who} conducts ({} always), plans ({}); {} {} implementer ({implementer_fallback}); {reviewer} review/security/epoch ({}, {}, {}); UI {} (plan {}, review {}){}.",
-        capitalize(&conductor.effort),
-        effort_text(gate_spec(cfg, "plan")?, tiers("plan"), true)?,
-        implementer.label,
-        implementer.effort,
-        effort_text(gate_spec(cfg, "review")?, tiers("review"), true)?,
-        effort_text(gate_spec(cfg, "security")?, tiers("security"), true)?,
-        effort_text(gate_spec(cfg, "epoch")?, tiers("epoch"), true)?,
+        "ds-dev-protocol: Always on by default: all work, every harness, model, AI agent & T3 Code; opt-out: explicit, session-only, never global. {roles_summary}; UI {} (plan {}, review {}){}.",
         chain.join(">"),
         ui_summary(ui_specs(ui, "plan")?)?,
         ui_summary(ui_specs(ui, "review")?)?,
@@ -1512,7 +1529,10 @@ pub fn render_block(cfg: &Value) -> Result<String, String> {
             )
         },
         String::new(),
-        "- **Provider affinity & exhaustion failover:** use only live `orchestrator_capabilities` `providerInstanceId` serial IDs (no names/emails). Pin gates to the active `driver_kind` (no matching route: use the role's `routing.json` chain). Never switch on transient errors, safety refusals, or role transitions. On `usage_limit`, `task_cancel` and re-dispatch within the tier; only full live current-tier exhaustion unlocks the next tier, with no oscillation back. Exhausted: log `blocked` (exit 3), record `STATUS: blocked external — <model> quota exhausted; waiting for reset` + `Routes tried:`, stop.".to_string(),
+        format!(
+            "- **Parent-vs-child priority & exhaustion failover:** use only live `orchestrator_capabilities` `providerInstanceId` serial IDs (no names/emails). Conductor stays pinned to `{}`; child gates run their `routing.json` chain priority-first (no parent `driver_kind` pin). Never switch on transient errors, safety refusals, or role transitions. On `usage_limit`, `task_cancel` and re-dispatch within the tier; only full live current-tier exhaustion unlocks the next tier, with no oscillation back. Exhausted: log `blocked` (exit 3), record `STATUS: blocked external — <model> quota exhausted; waiting for reset` + `Routes tried:`, stop.",
+            conductor.driver_kind
+        ),
         format!(
             "- **Start check (MUST):** session must be {} at `{}` in T3 Code; any other model or effort stops{}. {} never conducts: runs only its brief, no gate, premerge, git mutation or PR.",
             conductor.label, conductor.effort, start_fallback, non_conductor
@@ -1945,8 +1965,8 @@ mod tests {
             for &gate in gates {
                 let s = cfg[section][gate].as_array().unwrap();
                 assert_eq!(s.len(), 2);
-                assert_eq!(s[0]["route"], "neon");
-                assert_eq!(s[1]["route"], "neon_opencode");
+                assert_eq!(s[0]["route"], "neon_opencode");
+                assert_eq!(s[1]["route"], "neon");
                 assert_eq!(s[0]["efforts"], s[1]["efforts"]);
                 let (a, b) = (s[0].get("trigger_effort"), s[1].get("trigger_effort"));
                 assert_eq!(a, b);
@@ -1955,7 +1975,7 @@ mod tests {
         let neon = r#"{"label":"Gemini 4 Neon","provider":"google-antigravity","model":"gemini-4-neon","option_key":"thought_level","driver_kind":"antigravity","executed_model_suffix":"-{effort}"}"#;
         assert_eq!(cfg["routes"]["neon"], v(neon));
         let loaded = with_cfg(&single_gates()).unwrap();
-        assert_eq!(loaded["gates"]["plan"]["route"], "neon");
+        assert_eq!(loaded["gates"]["plan"]["route"], "neon_opencode");
         let mut pending = production();
         pending["routes"]["pt"] = pending_route();
         pending["gates"]["plan"][1]["route"] = "pt".into();
@@ -1966,7 +1986,7 @@ mod tests {
     fn load_rejects_malformed_gate_chains_and_role_fallbacks() {
         let cases: &[fn(&mut Value)] = &[
             |c| c["gates"]["plan"] = json!([]),
-            |c| c["gates"]["review"][1]["route"] = json!("neon"),
+            |c| c["gates"]["review"][1]["route"] = json!("neon_opencode"),
             |c| {
                 let raw = r#"[{"route":"pt","efforts":{"high":"medium"},"trigger_effort":"high"},{"route":"neon","efforts":{"high":"medium"},"trigger_effort":"high"}]"#;
                 c["routes"]["pt"] = pending_route();
@@ -2012,21 +2032,21 @@ mod tests {
         };
         assert_eq!(
             fields(&plan[0]),
-            "google-antigravity,neon,gemini-4-neon,thought_level,antigravity"
+            "google-ai-plan,neon_opencode,google-ai-plan/gemini-4-neon,variant,opencode"
         );
         assert_eq!(
             fields(&plan[1]),
-            "google-ai-plan,neon_opencode,google-ai-plan/gemini-4-neon,variant,opencode"
+            "google-antigravity,neon,gemini-4-neon,thought_level,antigravity"
         );
         assert_eq!(gate_contracts(&cfg, "plan", true).unwrap(), plan);
         for gate in ["review", "security", "epoch"] {
-            assert_eq!(routes_for(&cfg, gate, false), vec!["neon", "neon_opencode"]);
+            assert_eq!(routes_for(&cfg, gate, false), vec!["neon_opencode", "neon"]);
         }
         for (gate, ui, route, want) in [
-            ("plan", false, Some("neon_opencode"), "neon_opencode"),
-            ("plan", false, None, "neon"),
-            ("review", true, Some("neon_opencode"), "neon_opencode"),
-            ("review", true, None, "neon"),
+            ("plan", false, Some("neon"), "neon"),
+            ("plan", false, None, "neon_opencode"),
+            ("review", true, Some("neon"), "neon"),
+            ("review", true, None, "neon_opencode"),
         ] {
             let spec = spec_for(&cfg, gate, ui, route).unwrap();
             assert_eq!(spec["route"], want);
@@ -2054,9 +2074,16 @@ mod tests {
 
         let single = single_gates();
         assert_eq!(routes_for(&single, "plan", false).len(), 1);
-        let spec = spec_for(&single, "plan", false, Some("neon")).unwrap();
-        assert_eq!(spec["route"], "neon");
-        let effort = effort_for(&single, "epoch", "high", false, false, Some("neon"));
+        let spec = spec_for(&single, "plan", false, Some("neon_opencode")).unwrap();
+        assert_eq!(spec["route"], "neon_opencode");
+        let effort = effort_for(
+            &single,
+            "epoch",
+            "high",
+            false,
+            false,
+            Some("neon_opencode"),
+        );
         assert_eq!(effort, Ok("high".to_string()));
     }
 
@@ -2118,13 +2145,13 @@ mod tests {
         let cfg = production();
         let description = describe(&cfg).unwrap();
         assert!(description.chars().count() <= MAX_DESC);
-        assert!(description.contains("UI neon>neon_opencode"));
-        assert!(description.contains("fallback neon_opencode"));
+        assert!(description.contains("UI neon_opencode>neon"));
+        assert!(description.contains("fallback neon."));
         let rendered = render_skill(&text, &cfg).unwrap();
         assert!(rendered.len() <= MAX_SKILL);
         let block = render_block(&cfg).unwrap();
         assert!(block.starts_with(START));
-        assert!(block.contains("Provider affinity & exhaustion failover"));
+        assert!(block.contains("Parent-vs-child priority & exhaustion failover"));
         assert!(block.contains("no oscillation"));
         assert!(block.contains("transient errors"));
         assert!(block.contains("2-tier chain"));
@@ -2151,13 +2178,17 @@ mod tests {
         alt["routes"]["alt_review"] = v(review);
         alt["routes"]["alt_code"] = v(code);
         alt["conductor"]["fallbacks"] = json!(["alt_code"]);
+        alt["gates"]["plan"][0]["route"] = "neon".into();
+        alt["gates"]["plan"][1]["route"] = "alt_code".into();
         let review_gate = r#"[{"route":"alt_review","efforts":{"low":"medium","medium":"medium","high":"medium"},"trigger_effort":"high"}]"#;
         let sec_gate = r#"[{"route":"alt_review","efforts":{"high":"medium"},"trigger_effort":"high"},{"route":"alt_code","efforts":{"high":"medium"},"trigger_effort":"high"}]"#;
         let epoch_gate = r#"[{"route":"alt_review","efforts":{"medium":"high","high":"high"}}]"#;
         alt["gates"]["review"] = v(review_gate);
         alt["gates"]["security"] = v(sec_gate);
         alt["gates"]["epoch"] = v(epoch_gate);
+        alt["ui_gates"]["plan"][0]["route"] = "neon".into();
         alt["ui_gates"]["plan"][1]["route"] = "alt_code".into();
+        alt["ui_gates"]["review"][0]["route"] = "neon".into();
         alt["ui_gates"]["review"][1]["route"] = "alt_code".into();
         let description = describe(&alt).unwrap();
         assert!(description.chars().count() <= MAX_DESC);

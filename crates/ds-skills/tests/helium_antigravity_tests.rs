@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! End-to-end tests for the 3rd-tier `helium_antigravity` implementer fallback:
 //! - `implement.sh` emits `FALLBACK_DELEGATE` when both `opencode` routes are unavailable
 //! - `implement.sh --record-child` enforces exhaustion-only ordering, multi-account

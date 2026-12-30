@@ -1444,6 +1444,7 @@ fn untried_earlier_tiers(
 /// Returns the non-empty `driverKind` registered for `instance_id` in
 /// `caps.providers`, without requiring `canRunChildTask: true` (the parent
 /// thread already runs on that instance). Malformed entries are skipped.
+#[allow(dead_code)]
 fn provider_driver_kind(caps: &Value, instance_id: &str) -> Option<String> {
     if instance_id.is_empty() {
         return None;
@@ -1475,6 +1476,7 @@ fn provider_driver_kind(caps: &Value, instance_id: &str) -> Option<String> {
 /// `driverKind`. Returns `None` on a cross-thread or non-string non-null
 /// `caps.parentThreadId`, an absent/unknown instance, or an unmatched
 /// `driverKind`.
+#[allow(dead_code)]
 fn parent_affinity_tier(
     contracts: &[routing::Contract],
     caps: &Value,
@@ -1533,18 +1535,17 @@ fn evid_pinned_tier(contracts: &[routing::Contract], rows: &[Value]) -> Option<u
     max_idx
 }
 
-/// Minimum allowed tier index combining active-provider affinity and EVID-wide
-/// monotonic non-oscillation.
+/// Minimum allowed tier index from EVID-wide monotonic non-oscillation.
+/// Child gates follow their `routing.json` chain priority-first without pinning
+/// to the parent conductor's `driver_kind`.
 fn pinned_tier(
     contracts: &[routing::Contract],
-    caps: &Value,
+    _caps: &Value,
     rows: &[Value],
-    parent_instance: Option<&str>,
-    expected_parent_thread: Option<&str>,
+    _parent_instance: Option<&str>,
+    _expected_parent_thread: Option<&str>,
 ) -> usize {
-    parent_affinity_tier(contracts, caps, parent_instance, expected_parent_thread)
-        .unwrap_or(0)
-        .max(evid_pinned_tier(contracts, rows).unwrap_or(0))
+    evid_pinned_tier(contracts, rows).unwrap_or(0)
 }
 
 /// Every effort an active route of `gate` may verify for `tier` (in contract
@@ -5665,9 +5666,11 @@ mod tests {
             pinned_tier(&cs, &caps_primary, &rows_route, None, Some("p1")),
             1
         );
+        // Parent instance no longer overrides child gate priority; only EVID-wide
+        // monotonic ok rows pin subsequent gates.
         assert_eq!(
             pinned_tier(&cs, &caps_primary, &rows, Some("oc-a"), Some("p1")),
-            1
+            0
         );
         assert_eq!(pinned_tier(&cs, &caps_primary, &rows, None, Some("p1")), 0);
         // Cross-thread mismatch still preserves evid_pinned_tier.
