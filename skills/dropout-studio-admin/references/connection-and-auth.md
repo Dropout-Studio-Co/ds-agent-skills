@@ -86,7 +86,7 @@ Every HTTP response carries `Cache-Control: private, no-store` and `Mcp-Protocol
 
 ## 7. Confirmation-Token Protocol
 
-Applies to the 9 guarded tools across both families and the 13 guarded `horcrux_operations_action` actions. Guarded tools have **no `preview` parameter**. Unguarded read tools and the 10 unguarded operations actions do not accept a confirmation token.
+Applies to the 8 guarded tools across both families and the 13 guarded `horcrux_operations_action` actions. Guarded tools have **no `preview` parameter**. Unguarded read tools and the 10 unguarded operations actions do not accept a confirmation token.
 
 ### Preview and execute
 
@@ -113,7 +113,7 @@ Applies to the 9 guarded tools across both families and the 13 guarded `horcrux_
 
 ### loadPreview live-reload split
 
-- **5 guarded tools load live state in `loadPreview`:** `studio_onboarding_delete` (loads submission, asset keys and proposal key), `studio_referral_delete` (loads the referral row), `studio_chat_delete` (loads conversation title and `messageCount`), `horcrux_billing_decide_claim` (loads the live claim and `banglaQr.destination` at both preview and execute) and `horcrux_waitlist_delete` (loads the waitlist row and verifies non-accepted).
+- **4 guarded tools load live state in `loadPreview`:** `studio_onboarding_delete` (loads submission, asset keys and proposal key), `studio_referral_delete` (loads the referral row), `studio_chat_delete` (loads conversation title and `messageCount`) and `horcrux_billing_decide_claim` (loads the live claim and `banglaQr.destination` at both preview and execute).
 - **4 guarded tools echo caller-supplied `criticalParams` in `loadPreview` without calling Horcrux:** `horcrux_store_move_to_starter`, `horcrux_feedback_merge`, `horcrux_operations_action` and `horcrux_releases_retire`. Read live state beforehand (`horcrux_store_get`, `horcrux_feedback_list`, `horcrux_operations_get`, `horcrux_releases_list`) to obtain current revisions/transition analysis and detect drift.
 
 ### Failure reasons and recovery
@@ -134,7 +134,7 @@ For `horcrux_operations_action`, `payload.tool` is the constant `"horcrux_operat
 ### Guarded surface summary
 
 - **3 guarded Studio tools:** `studio_onboarding_delete`, `studio_referral_delete`, `studio_chat_delete`.
-- **6 guarded Horcrux bridge tools:** `horcrux_store_move_to_starter`, `horcrux_billing_decide_claim`, `horcrux_feedback_merge`, `horcrux_operations_action`, `horcrux_releases_retire`, `horcrux_waitlist_delete`.
+- **5 guarded Horcrux bridge tools:** `horcrux_store_move_to_starter`, `horcrux_billing_decide_claim`, `horcrux_feedback_merge`, `horcrux_operations_action`, `horcrux_releases_retire`.
 - **13 guarded `horcrux_operations_action` actions:** `revokeStarterReview`, `completeStarterReview`, `quarantineCustomStorefront`, `revokeCustomStorefront`, `recoverCustomStorefrontRevocation`, `recoverCustomStorefrontQuarantine`, `createCompliance`, `declareIncident`, `publishIncident`, `containIncident`, `recoverIncident`, `reopenIncident`, `decideCompliance`.
 - **10 unguarded `horcrux_operations_action` actions:** `attestStarterReview`, `measureStarterSupport`, `measureStarterCost`, `attestStarterCourtesy`, `intakeCustomStorefrontVulnerability`, `transitionCustomStorefrontVulnerability`, `runCustomStorefrontRecoveryDrill`, `runStorefrontSandboxProof`, `runStorefrontSandboxAttestation`, `retryProvisioning`.
 
