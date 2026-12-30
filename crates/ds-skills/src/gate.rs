@@ -49,7 +49,7 @@ const ERR_KEYS: [&str; 13] = [
     "details",
     "finishReason",
 ];
-const USAGE_PAT: [&str; 5] = [
+pub(crate) const USAGE_PAT: [&str; 5] = [
     "usage_limit",
     "rate_limit",
     "rate limit",
@@ -149,7 +149,7 @@ fn atomic_write_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 /// Python truthiness of a JSON value.
-fn truthy(value: &Value) -> bool {
+pub(crate) fn truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
         Value::Bool(flag) => *flag,
@@ -181,7 +181,7 @@ fn rank(value: &str) -> Option<u8> {
         .map(|(_, order)| *order)
 }
 
-fn status_is(value: &Value, wanted: &[&str]) -> bool {
+pub(crate) fn status_is(value: &Value, wanted: &[&str]) -> bool {
     value.as_str().is_some_and(|text| wanted.contains(&text))
 }
 
@@ -425,7 +425,7 @@ impl Log {
 /// would hang `gate.sh` instead of reporting the verification as unavailable.
 /// At the deadline the child is killed and both readers are abandoned, so the
 /// call fails closed.
-fn t3(tool: &str, payload: &Value) -> Option<Value> {
+pub(crate) fn t3(tool: &str, payload: &Value) -> Option<Value> {
     let node = std::env::var("T3_ACP_MCP_NODE").unwrap_or_default();
     let node = pytext::py_strip(&node).to_string();
     if node.is_empty() {
@@ -711,28 +711,28 @@ fn output_of(read: &Value, thread: &str) -> Option<Value> {
 }
 
 /// One `recentRuns` observation the gate checks for agreement.
-struct Observed {
-    model: String,
-    executed: String,
-    instance: String,
-    effort: String,
-    prior_fail: bool,
+pub(crate) struct Observed {
+    pub(crate) model: String,
+    pub(crate) executed: String,
+    pub(crate) instance: String,
+    pub(crate) effort: String,
+    pub(crate) prior_fail: bool,
 }
 
 /// The child thread state a gate verifies.
-struct ThreadInfo {
-    status: Value,
-    parent: Value,
-    instance: Value,
-    model: Value,
-    run_status: Value,
-    usage: Map<String, Value>,
-    options: Map<String, Value>,
-    seen: Vec<Observed>,
-    meta: String,
-    notice: String,
-    refusal: bool,
-    status_429: bool,
+pub(crate) struct ThreadInfo {
+    pub(crate) status: Value,
+    pub(crate) parent: Value,
+    pub(crate) instance: Value,
+    pub(crate) model: Value,
+    pub(crate) run_status: Value,
+    pub(crate) usage: Map<String, Value>,
+    pub(crate) options: Map<String, Value>,
+    pub(crate) seen: Vec<Observed>,
+    pub(crate) meta: String,
+    pub(crate) notice: String,
+    pub(crate) refusal: bool,
+    pub(crate) status_429: bool,
 }
 
 fn id_of(node: &Value) -> Option<Value> {
@@ -795,7 +795,7 @@ fn has_code_429(value: &Value) -> bool {
 }
 
 /// `thread_info(read, cfg, option_keys)`.
-fn thread_info(read: &Value, cfg: &Value, keys: &[String]) -> ThreadInfo {
+pub(crate) fn thread_info(read: &Value, cfg: &Value, keys: &[String]) -> ThreadInfo {
     let thread = match read.get("thread") {
         Some(value) if value.is_object() => value.clone(),
         _ => read.clone(),
@@ -1001,7 +1001,7 @@ fn thread_info(read: &Value, cfg: &Value, keys: &[String]) -> ThreadInfo {
 
 /// `live_instances(caps, driver_kind, model)`: enabled instances that run the
 /// exact model on the route's driver kind.
-fn live_instances(caps: &Value, driver_kind: &str, model: &str) -> Vec<String> {
+pub(crate) fn live_instances(caps: &Value, driver_kind: &str, model: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     let providers = caps
         .get("providers")

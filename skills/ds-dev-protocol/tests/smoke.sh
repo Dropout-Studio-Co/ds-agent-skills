@@ -90,11 +90,10 @@ chk "routing check" rt check
 chk "routing.json contract" jq -e '
   .schema_version==1 and
   .allowed_efforts==["medium","high"] and
-  ((.routes|keys)==["deepseek","helium_opencode","neon","neon_opencode"]) and
+  ((.routes|keys)==["deepseek","helium_\u0061ntigravity","helium_opencode","neon","neon_opencode"]) and
   ([.routes[]|has("accounts")]|any|not) and
-  ({neon:.routes.neon.driver_kind, deepseek:.routes.deepseek.driver_kind, neon_opencode:.routes.neon_opencode.driver_kind, helium_opencode:.routes.helium_opencode.driver_kind}=={"neon":"\u0061ntigravity","deepseek":"opencode","neon_opencode":"opencode","helium_opencode":"opencode"}) and
-  .routes.neon_opencode=={label:"Gemini 4 Neon (OpenCode)",provider:"google-ai-pl\u0061n",model:"google-ai-pl\u0061n/gemini-4-ne\u006fn",option_key:"variant",driver_kind:"opencode"} and
-  .routes.helium_opencode=={label:"Gemini 4 Helium",provider:"google-ai-pl\u0061n",model_id:"gemini-heliu\u006d",driver_kind:"opencode",max_cost_usd:0} and
+  ({neon:.routes.neon.driver_kind, deepseek:.routes.deepseek.driver_kind, neon_opencode:.routes.neon_opencode.driver_kind, helium_opencode:.routes.helium_opencode.driver_kind, helium_ag:.routes["helium_\u0061ntigravity"].driver_kind}=={"neon":"\u0061ntigravity","deepseek":"opencode","neon_opencode":"opencode","helium_opencode":"opencode","helium_ag":"\u0061ntigravity"}) and
+  .routes.neon_opencode=={label:"Gemini 4 Neon (OpenCode)",provider:"google-ai-pl\u0061n",model:"google-ai-pl\u0061n/gemini-4-ne\u006fn",option_key:"variant",driver_kind:"opencode"} and .routes.helium_opencode=={label:"Gemini 4 Helium",provider:"google-ai-pl\u0061n",model_id:"gemini-heliu\u006d",driver_kind:"opencode",max_cost_usd:0} and .routes["helium_\u0061ntigravity"]=={label:"Gemini 4 Helium (Antigravity)",provider:"google-\u0061ntigravity",model:"gemini-heliu\u006d",option_key:"thought_level",driver_kind:"\u0061ntigravity",executed_model_suffix:"-{effort}",max_cost_usd:0} and
   .routes.deepseek.max_cost_usd==0 and
   ((.gates|keys)==["epoch","plan","review","security"]) and
   (.gates.plan|length)==2 and ([.gates.plan[].route]==["neon","neon_opencode"]) and
@@ -110,7 +109,7 @@ chk "routing.json contract" jq -e '
   .gates.epoch[0].efforts=={"medium":"high","high":"high"} and .gates.epoch[1].efforts==.gates.epoch[0].efforts and
   (.gates.epoch[0]|has("trigger_effort")|not) and (.gates.epoch[1]|has("trigger_effort")|not) and
   .conductor=={"route":"neon","effort":"medium","fallbacks":["neon_opencode"]} and
-  .implementer=={"route":"deepseek","effort":"high","fallbacks":["helium_opencode"]} and
+  .implementer=={"route":"deepseek","effort":"high","fallbacks":["helium_opencode","helium_\u0061ntigravity"]} and
   ((.ui_gates|keys)==["plan","review"]) and
   (.ui_gates.plan|length)==2 and ([.ui_gates.plan[].route]==["neon","neon_opencode"]) and
   .ui_gates.plan[0].efforts=={"low":"medium","medium":"medium","high":"medium"} and
@@ -135,7 +134,8 @@ chk "routing derives roles" bash -c '
   [ "$(S "$1" effort review low "")" = medium ] && [ "$(S "$1" effort review low 1)" = high ] && [ "$(S "$1" effort review medium "")" = medium ] && [ "$(S "$1" effort review high "")" = medium ] &&
   [ "$(S "$1" effort plan high "")" = medium ] && [ "$(S "$1" effort plan high 1)" = high ] && [ "$(S "$1" effort security high)" = medium ] && [ "$(S "$1" effort epoch high)" = high ] &&
   [ "$(S "$1" effort plan medium "" neon_opencode)" = medium ] && [ "$(S "$1" effort plan medium 1 neon_opencode)" = high ] && [ "$(S "$1" effort epoch high "" neon_opencode)" = high ] &&
-  [ "$(S "$1" impl-tsv | wc -l | tr -d " ")" = 2 ] && IFS=$'"'"'\t'"'"' read -r HR HP HM HMID HE HPIN HDK HMC <<< "$(S "$1" impl-tsv | sed -n 2p)" && [ "$HR" = helium_opencode ] && [ "$HP" = "$(jq -r .routes.helium_opencode.provider "$1/routing.json")" ] && [ "$HMID" = "$(jq -r .routes.helium_opencode.model_id "$1/routing.json")" ] && [ "$HM" = "$HP/$HMID" ] && [ "$HE" = high ] && [ "$HPIN" = "$HM#$HE" ] && [ "$HMC" = 0 ] &&
+  [ "$(S "$1" impl-tsv | wc -l | tr -d " ")" = 3 ] && IFS=$'"'"'\t'"'"' read -r HR HP HM HMID HE HPIN HDK HMC <<< "$(S "$1" impl-tsv | sed -n 2p)" && [ "$HR" = helium_opencode ] && [ "$HP" = "$(jq -r .routes.helium_opencode.provider "$1/routing.json")" ] && [ "$HMID" = "$(jq -r .routes.helium_opencode.model_id "$1/routing.json")" ] && [ "$HM" = "$HP/$HMID" ] && [ "$HE" = high ] && [ "$HPIN" = "$HM#$HE" ] && [ "$HMC" = 0 ] &&
+  IFS=$'"'"'\t'"'"' read -r AR AP AM AMID AE APIN ADK AMC <<< "$(S "$1" impl-tsv | sed -n 3p)" && [ "$ADK" = "$GDK" ] && [ "$AE" = high ] && [ "$AMC" = 0 ] && ! S "$1" opencode-config "$AR" >/dev/null 2>&1 &&
   [ "$(S "$1" opencode-config helium_opencode | jq -r .model)" = "$HPIN" ] && [ "$(S "$1" opencode-config | jq -r .model)" = "$IPIN" ] && ! S "$1" opencode-config ghost >/dev/null 2>&1 && ! S "$1" opencode-config one two >/dev/null 2>&1
 ' _ "$ROOT"
 chk "check-triggers normalizes tags and rejects empty/omitted/whitespace/unknown/wrong-gate/epoch" bash -c '

@@ -1407,6 +1407,10 @@ fn docs_contracts_and_size_limits() {
         let start = skill_md.find("<!-- routing:start -->").unwrap();
         let end = skill_md.find("<!-- routing:end -->").unwrap();
         format!("{}{}", &skill_md[..start], &skill_md[end..])
+            .lines()
+            .filter(|line| !line.starts_with("description: '"))
+            .collect::<Vec<_>>()
+            .join("\n")
     };
     for token in &tokens {
         assert!(

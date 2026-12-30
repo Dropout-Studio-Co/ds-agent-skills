@@ -6,6 +6,7 @@ usage() { cat <<'EOF'
 usage: EVID=<dir> implement.sh <low|medium|high> --bootstrap <cmd|none> [--step NAME] [--notes FILE] [--ignore-cooldowns] [--detach]
        EVID=<dir> implement.sh --audit <low|medium|high> --bootstrap <cmd|none> [--base REF] [--notes FILE] [--ignore-cooldowns] [--detach]
        EVID=<dir> implement.sh --discard --bootstrap <cmd|none>   (reset a worktree a killed run left behind)
+       EVID=<dir> implement.sh --record-child <low|medium|high> --child-thread <id> --parent-thread <id> [--step NAME] [--route ROUTE]
        EVID=<dir> implement.sh --check                             (validate EVID/impl.log uses pinned implementer routes)
        EVID=<dir> implement.sh --status                            (read-only status from EVID/impl.pid)
        EVID=<dir> implement.sh --attach                            (read-only wait and outcome replay)
@@ -33,6 +34,7 @@ if [ "${1:-}" = --attach ]; then [ $# -eq 1 ] || die "--attach takes no other ar
   st=$(py pidfile status "$EVID"); rc=$?; [ "$rc" != 2 ] || die "invalid impl.pid: $st"
   if [ "$rc" = 0 ]; then IFS=$'\t' read -r _ apid _ <<< "$st"; while kill -0 "$apid" 2>/dev/null; do sleep 1; done; fi
   py pidfile outcome "$EVID"; exit $?; fi
+if [ "${1:-}" = --record-child ]; then shift; py record-child "$EVID" "$@"; exit $?; fi
 mode=run; tier=-; boot=""; hasboot=0; step=main; notes=-; audit_base=""; extra_notes=""; detach=0; ignore_cd=0; child_args=()
 if [ "${1:-}" = --discard ]; then mode=discard; child_args+=("$1"); shift
 elif [ "${1:-}" = --audit ]; then mode=audit; step=pre-gate-audit; child_args+=("$1"); shift; [ $# -ge 1 ] || { usage >&2; exit 2; }; tier=$1; child_args+=("$1"); shift; case $tier in low|medium|high) ;; *) die "bad tier: $tier" ;; esac
@@ -77,16 +79,16 @@ discard() { reap || tainted; rm -rf "$WT/.impl"
 if [ "$mode" = discard ]; then discard; brc=$?; py pidfile clear "$EVID" >/dev/null || die "cannot clear impl.pid"; py row "$EVID" "$step" 0 "" "" "" "" "" discarded "--discard" "" 0 0 0
   printf 'implement.sh: worktree reset to HEAD\n'; exit $((brc ? 1 : 0)); fi
 routing_tsv=$(ds_skills routing --skill-dir "$SKILL" impl-tsv) || die "invalid routing.json: run ds-skills routing --skill-dir $SKILL check"
-ROUTES=(); OCCFGS=()
-while IFS= read -r line; do [ -n "$line" ] || continue; ROUTES+=("$line"); done <<< "$routing_tsv"
-[ ${#ROUTES[@]} -gt 0 ] || die "invalid routing.json: impl-tsv printed no implementer route"
-for line in "${ROUTES[@]}"; do
-  IFS=$'\t' read -r r_rt _ r_m _ r_e r_pin _ r_mc <<< "$line"
+ROUTES=(); OCCFGS=(); HAS_T3_FB=0
+while IFS= read -r line; do [ -n "$line" ] || continue
+  IFS=$'\t' read -r r_rt _ r_m r_mid r_e r_pin _ r_mc <<< "$line"
   [ -n "$r_rt" ] && [ -n "$r_m" ] && [ -n "$r_pin" ] && [ -n "$r_mc" ] || die "invalid routing.json: impl-tsv printed an incomplete implementer route"
-  OCCFG=$(ds_skills routing --skill-dir "$SKILL" opencode-config "$r_rt") || die "invalid opencode/opencode.json for route $r_rt"
-  [ -n "$OCCFG" ] || die "invalid opencode/opencode.json: the config is empty"
-  OCCFGS+=("$OCCFG")
-done
+  if [ "$r_m" != "$r_mid" ]; then
+    OCCFG=$(ds_skills routing --skill-dir "$SKILL" opencode-config "$r_rt") || die "invalid opencode/opencode.json for route $r_rt"
+    [ -n "$OCCFG" ] || die "invalid opencode/opencode.json: the config is empty"; ROUTES+=("$line"); OCCFGS+=("$OCCFG")
+  else HAS_T3_FB=1; fi
+done <<< "$routing_tsv"
+[ ${#ROUTES[@]} -gt 0 ] || die "invalid routing.json: impl-tsv printed no implementer route"
 RT=""; RM=""; RE=""; DSM=""; PINNED=""; MAXCOST=""; OCCFG=""
 [ -z "$(git status --porcelain --untracked-files=all)" ] || die "worktree is not clean; commit or discard changes first"
 [ ! -e "$WT/.impl" ] && [ ! -L "$WT/.impl" ] || die "$WT/.impl exists; run implement.sh --discard first"
@@ -108,9 +110,7 @@ if [ "$detach" = 1 ]; then dlog=$EVID/impl-detached.log; [ ! -L "$dlog" ] && { [
     sleep 0.1; i=$((i + 1)); done
   printf 'implement.sh: timed out waiting for %s/impl.pid\n' "$EVID" >&2; exit 1; fi
 tag=$step-r$round-${ps:0:8}; BASE=$(git rev-parse HEAD)
-if [ "$mode" = audit ]; then audit_notes=$EVID/audit-notes-$step.md; audit_args=(audit-notes --evid "$EVID" --worktree "$WT" --out "$audit_notes")
-  [ -z "$audit_base" ] || audit_args+=(--base "$audit_base"); [ -z "$extra_notes" ] || audit_args+=(--notes "$extra_notes")
-  py "${audit_args[@]}" || die "cannot build audit notes"; notes=$audit_notes; fi
+if [ "$mode" = audit ]; then audit_notes=$EVID/audit-notes-$step.md; audit_args=(audit-notes --evid "$EVID" --worktree "$WT" --out "$audit_notes"); [ -z "$audit_base" ] || audit_args+=(--base "$audit_base"); [ -z "$extra_notes" ] || audit_args+=(--notes "$extra_notes"); py "${audit_args[@]}" || die "cannot build audit notes"; notes=$audit_notes; fi
 py row "$EVID" "$step" "$round" "$ps" "$tier" "" "" "" start "" "" 0 0 0 || die "cannot append the start row to $EVID/impl.log"
 py pidfile write "$EVID" "$$" "$mypgid" "$step" "$round" "$WT" "${IMPL_DETACHED_LOG:--}" || die "cannot write $EVID/impl.pid"
 RUN=$(mktemp -d "${TMPDIR:-/tmp}/implement.XXXXXX"); RUN=$(cd "$RUN" && pwd -P); mkdir -p "$RUN/x"; SENTINEL=$RUN/reap-sentinel; : > "$SENTINEL"
@@ -191,6 +191,7 @@ for idx in "${!ROUTES[@]}"; do
   unavail "$RT" "$DSM" "$RE"; record_cd
   patch_out "$RT"; discard || { [ $((idx + 1)) -lt ${#ROUTES[@]} ] && exit 1; }
 done
+if [ "$HAS_T3_FB" = 1 ]; then printf '%s\n' "$BASE" > "$EVID/impl-$tag-base.sha"; py fallback-handoff "$EVID" "$step" "$round" "$tier" "$brief" || true; fi
 printf 'implement.sh: all implementer routes are unavailable (%s); log blocked external in PROGRESS.md, finish unaffected work, stop\n' "$TRIED" >&2; exit 3
 }
 main "$@"

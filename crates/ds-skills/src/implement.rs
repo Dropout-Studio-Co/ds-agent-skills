@@ -485,6 +485,9 @@ struct RowFields {
     input_tokens: String,
     output_tokens: String,
     cost_usd: String,
+    account: Option<String>,
+    provenance_mode: Option<String>,
+    parent_thread_id: Option<String>,
 }
 
 impl RowFields {
@@ -561,8 +564,19 @@ fn log_row(
     );
     row.insert(
         "account".into(),
-        Value::String(implementer.driver_kind.clone()),
+        Value::String(
+            fields
+                .account
+                .clone()
+                .unwrap_or_else(|| implementer.driver_kind.clone()),
+        ),
     );
+    if let Some(mode) = &fields.provenance_mode {
+        row.insert("provenance_mode".into(), Value::String(mode.clone()));
+    }
+    if let Some(parent) = &fields.parent_thread_id {
+        row.insert("parent_thread_id".into(), Value::String(parent.clone()));
+    }
     let rendered = pyjson::dumps(&Value::Object(row), &DumpOpts::default());
     let log = evid.join("impl.log");
     let mut file = fs::OpenOptions::new()
@@ -669,6 +683,50 @@ fn check(implementers: &[routing::Implementer], evid: &Path) -> u8 {
             ));
             valid = false;
         }
+        if !implementer.option_key.is_empty() {
+            if let Some(dk) = row.get("driver_kind")
+                && dk.as_str() != Some(implementer.driver_kind.as_str())
+            {
+                bad.push(format!(
+                    "impl.log line {number}: {} driver_kind mismatch",
+                    implementer.route
+                ));
+                valid = false;
+            }
+            if row.get("provenance_mode").and_then(Value::as_str) != Some("t3-verified") {
+                bad.push(format!(
+                    "impl.log line {number}: {} row requires provenance_mode t3-verified",
+                    implementer.route
+                ));
+                valid = false;
+            }
+            let acct = row.get("account").and_then(Value::as_str).unwrap_or("");
+            if acct.is_empty()
+                || acct == "-"
+                || acct == implementer.driver_kind
+                || acct
+                    .chars()
+                    .any(|letter| pytext::py_isspace(letter) || (letter as u32) < 32)
+            {
+                bad.push(format!(
+                    "impl.log line {number}: {} row needs a live account providerInstanceId",
+                    implementer.route
+                ));
+                valid = false;
+            }
+            let sid = row.get("session_id").and_then(Value::as_str).unwrap_or("");
+            let parent = row
+                .get("parent_thread_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if sid.is_empty() || sid == "-" || parent.is_empty() || sid == parent {
+                bad.push(format!(
+                    "impl.log line {number}: {} row needs distinct non-empty session_id and parent_thread_id",
+                    implementer.route
+                ));
+                valid = false;
+            }
+        }
         let key = (
             row.get("step")
                 .and_then(Value::as_str)
@@ -743,14 +801,13 @@ fn active_authorized_epoch(evid: &Path, log: &[Value]) -> bool {
     })
 }
 
-fn plan_command(setup: &Setup, evid: &Path, step: &str, tier: Option<&str>) -> u8 {
-    let log = match dict_rows(&evid.join("gates.log")) {
-        Ok(rows) => rows,
-        Err(problem) => {
-            eprintln!("implement_lib.py: {problem}");
-            return 1;
-        }
-    };
+fn plan_resolve(
+    setup: &Setup,
+    evid: &Path,
+    step: &str,
+    tier: Option<&str>,
+) -> Result<(PathBuf, String, usize, usize), String> {
+    let log = dict_rows(&evid.join("gates.log"))?;
     let plans: Vec<&Value> = log
         .iter()
         .filter(|row| {
@@ -760,54 +817,37 @@ fn plan_command(setup: &Setup, evid: &Path, step: &str, tier: Option<&str>) -> u
         .collect();
     let Some(plan) = plans.last() else {
         if plans.is_empty() && tier == Some("low") && !active_authorized_epoch(evid, &log) {
-            let brief = match validate_low_brief(evid, true) {
-                Ok(brief) => brief,
-                Err(problem) => {
-                    eprintln!("implement_lib.py: {problem}");
-                    return 1;
-                }
-            };
-            let counted = match dict_rows(&evid.join("impl.log")) {
-                Ok(rows) => rows,
-                Err(problem) => {
-                    eprintln!("implement_lib.py: {problem}");
-                    return 1;
-                }
-            }
-            .iter()
-            .filter(|row| {
-                row.get("step").and_then(Value::as_str) == Some(step)
-                    && row.get("plan_sha256").and_then(Value::as_str) == Some(brief.sha256.as_str())
-                    && row
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .is_some_and(|status| matches!(status, "done" | "failed" | "escalate"))
-            })
-            .count();
-            println!(
-                "{}\t{}\t{}\t{counted}",
-                brief.path.display(),
-                brief.sha256,
-                counted + 1
-            );
-            return 0;
+            let brief = validate_low_brief(evid, true)?;
+            let counted = dict_rows(&evid.join("impl.log"))?
+                .iter()
+                .filter(|row| {
+                    row.get("step").and_then(Value::as_str) == Some(step)
+                        && row.get("plan_sha256").and_then(Value::as_str)
+                            == Some(brief.sha256.as_str())
+                        && row
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .is_some_and(|status| matches!(status, "done" | "failed" | "escalate"))
+                })
+                .count();
+            return Ok((brief.path, brief.sha256, counted + 1, counted));
         }
-        return 1;
+        return Err("no logged planner plan in gates.log".to_string());
     };
     let ui = match plan.get("ui") {
         None => false,
         Some(Value::Bool(flag)) => *flag,
-        Some(_) => return 1,
+        Some(_) => return Err("plan row has invalid ui flag".to_string()),
     };
     let Some(account) = plan.get("account").and_then(Value::as_str) else {
-        return 1;
+        return Err("plan row has no account".to_string());
     };
     if pytext::py_strip(account).is_empty()
         || account
             .chars()
             .any(|letter| pytext::py_isspace(letter) || (letter as u32) < 32)
     {
-        return 1;
+        return Err("plan row has invalid account".to_string());
     }
     let contracts = routing::gate_contracts(&setup.cfg, "plan", ui).unwrap_or_default();
     let hit = contracts.iter().find(|contract| {
@@ -835,7 +875,7 @@ fn plan_command(setup: &Setup, evid: &Path, step: &str, tier: Option<&str>) -> u
     let verified = plan.get("provenance_mode").and_then(Value::as_str) == Some("t3-verified")
         && plan.get("engine").and_then(Value::as_str) == Some("t3-delegate");
     if hit.is_none() || !effort_allowed || !verified || !driver_ok {
-        return 1;
+        return Err("plan row failed provenance verification".to_string());
     }
     let file = evid.join(file_name_of(plan));
     let digest = sha(&file);
@@ -843,27 +883,33 @@ fn plan_command(setup: &Setup, evid: &Path, step: &str, tier: Option<&str>) -> u
         || plan.get("file_sha256").and_then(Value::as_str) != Some(digest.as_str())
         || plan_document(&file).is_none()
     {
-        return 1;
+        return Err("plan file missing or digest mismatch".to_string());
     }
-    let counted = match dict_rows(&evid.join("impl.log")) {
-        Ok(rows) => rows,
+    let counted = dict_rows(&evid.join("impl.log"))?
+        .iter()
+        .filter(|row| {
+            row.get("step").and_then(Value::as_str) == Some(step)
+                && row.get("plan_sha256").and_then(Value::as_str) == Some(digest.as_str())
+                && row
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|status| matches!(status, "done" | "failed" | "escalate"))
+        })
+        .count();
+    Ok((file, digest, counted + 1, counted))
+}
+
+fn plan_command(setup: &Setup, evid: &Path, step: &str, tier: Option<&str>) -> u8 {
+    match plan_resolve(setup, evid, step, tier) {
+        Ok((file, digest, round, counted)) => {
+            println!("{}\t{digest}\t{round}\t{counted}", file.display());
+            0
+        }
         Err(problem) => {
             eprintln!("implement_lib.py: {problem}");
-            return 1;
+            1
         }
     }
-    .iter()
-    .filter(|row| {
-        row.get("step").and_then(Value::as_str) == Some(step)
-            && row.get("plan_sha256").and_then(Value::as_str) == Some(digest.as_str())
-            && row
-                .get("status")
-                .and_then(Value::as_str)
-                .is_some_and(|status| matches!(status, "done" | "failed" | "escalate"))
-    })
-    .count();
-    println!("{}\t{digest}\t{}\t{counted}", file.display(), counted + 1);
-    0
 }
 
 fn bullet_list(value: Option<&Value>) -> String {
@@ -2447,66 +2493,68 @@ fn added(
         .join("\n"))
 }
 
-fn final_command(setup: &Setup, argv: &[String]) -> u8 {
-    let Some(
-        [
-            ev,
-            wt,
-            plan_path,
-            tag,
-            step,
-            round,
-            plan_sha,
-            tier,
-            route,
-            model,
-            effort,
-            session,
-            tin,
-            tout,
-            cost,
-            forced,
-            base,
-        ],
-    ) = argv.get(..17)
-    else {
-        eprintln!(
-            "implement_lib.py: final needs EVID WT PLAN TAG STEP ROUND PS TIER ROUTE MODEL EFFORT SID TIN TOUT COST FORCED BASE"
-        );
-        return 2;
-    };
-    let evid = PathBuf::from(ev);
-    let worktree = PathBuf::from(wt);
+struct FinalParams<'a> {
+    evid: &'a Path,
+    worktree: &'a Path,
+    plan_path: &'a Path,
+    tag: &'a str,
+    step: &'a str,
+    round: &'a str,
+    plan_sha: &'a str,
+    tier: &'a str,
+    route: &'a str,
+    model: &'a str,
+    effort: &'a str,
+    session: &'a str,
+    tin: &'a str,
+    tout: &'a str,
+    cost: &'a str,
+    forced: &'a str,
+    base: &'a str,
+    account: Option<String>,
+    provenance_mode: Option<String>,
+    parent_thread_id: Option<String>,
+}
+
+fn run_final_checks(
+    setup: &Setup,
+    params: &FinalParams<'_>,
+) -> Result<(String, String), (u8, String)> {
+    let evid = params.evid;
+    let worktree = params.worktree;
+    let plan_path = params.plan_path;
+    let tag = params.tag;
+    let step = params.step;
+    let round = params.round;
+    let plan_sha = params.plan_sha;
+    let tier = params.tier;
+    let route = params.route;
+    let model = params.model;
+    let effort = params.effort;
+    let session = params.session;
+    let tin = params.tin;
+    let tout = params.tout;
+    let cost = params.cost;
+    let forced = params.forced;
+    let base = params.base;
     if route.is_empty() {
-        eprintln!("implement_lib.py: final: route is empty");
-        return 2;
+        return Err((2, "implement_lib.py: final: route is empty".to_string()));
     }
-    let implementer = match setup.route(Some(route.as_str())) {
-        Ok(implementer) => implementer,
-        Err(problem) => {
-            eprintln!("implement_lib.py: final: {problem}");
-            return 2;
-        }
-    };
+    let implementer = setup
+        .route(Some(route))
+        .map_err(|problem| (2, format!("implement_lib.py: final: {problem}")))?;
     let regular = |path: &Path| -> Option<bool> {
         fs::symlink_metadata(path)
             .ok()
             .map(|meta| meta.file_type().is_file())
     };
 
-    let plan = match plan_required(Path::new(plan_path)) {
-        Ok(plan) => plan,
-        Err(problem) => {
-            // Python's `plan(pf)` raises here, so the round is exit 1: an
-            // unreadable plan is never an empty allow-list.
-            eprintln!("implement_lib.py: {problem}");
-            return 1;
-        }
-    };
+    let plan =
+        plan_required(plan_path).map_err(|problem| (1, format!("implement_lib.py: {problem}")))?;
     let allow = plan_allow(&plan);
 
     let status_bytes = git_in(
-        &worktree,
+        worktree,
         &[
             std::ffi::OsStr::new("status"),
             std::ffi::OsStr::new("--porcelain=v1"),
@@ -2544,7 +2592,7 @@ fn final_command(setup: &Setup, argv: &[String]) -> u8 {
     let mut why = if forced == "-" {
         String::new()
     } else {
-        forced.clone()
+        forced.to_string()
     };
     if why.is_empty()
         && let Some(path) = &unreadable_path
@@ -2553,14 +2601,14 @@ fn final_command(setup: &Setup, argv: &[String]) -> u8 {
     }
     if why.is_empty()
         && utf8_text(&git_in(
-            &worktree,
+            worktree,
             &[
                 std::ffi::OsStr::new("rev-parse"),
                 std::ffi::OsStr::new("HEAD"),
             ],
         ))
         .trim()
-            != base.as_str()
+            != base
     {
         why = "HEAD moved: the implementer changed git history".to_string();
     }
@@ -2627,17 +2675,17 @@ fn final_command(setup: &Setup, argv: &[String]) -> u8 {
             if !is_package_manifest(path) {
                 continue;
             }
-            match manifest_violation(&worktree, status, path, &regular) {
+            match manifest_violation(worktree, status, path, &regular) {
                 Ok(None) => {}
                 Ok(Some(problem)) => {
                     why = problem;
                     break;
                 }
                 Err(()) => {
-                    // Python's `open(...).read()` raises here and the round
-                    // fails; an empty document would pass the dependency guard.
-                    eprintln!("implement_lib.py: final: PermissionError: cannot read {path}");
-                    return 1;
+                    return Err((
+                        1,
+                        format!("implement_lib.py: final: PermissionError: cannot read {path}"),
+                    ));
                 }
             }
         }
@@ -2664,13 +2712,13 @@ fn final_command(setup: &Setup, argv: &[String]) -> u8 {
             if status.contains('D') || !is_test_path(path) {
                 continue;
             }
-            let text = match added(status, path, &worktree, &regular) {
+            let text = match added(status, path, worktree, &regular) {
                 Ok(text) => text,
                 Err(()) => {
-                    // Python's `open(...).read()` raises: an unreadable test file
-                    // is not "no skip marker", the round fails.
-                    eprintln!("implement_lib.py: final: PermissionError: cannot read {path}");
-                    return 1;
+                    return Err((
+                        1,
+                        format!("implement_lib.py: final: PermissionError: cannot read {path}"),
+                    ));
                 }
             };
             if has_skip_marker(&text) {
@@ -2698,13 +2746,12 @@ fn final_command(setup: &Setup, argv: &[String]) -> u8 {
         why = "not_checked in .impl/result.json is not a list".to_string();
     }
     let sanity = if why.is_empty() {
-        match run_sanity(&worktree, base) {
-            Ok(report) => report,
-            Err(problem) => {
-                eprintln!("implement_lib.py: final: sanity check failed: {problem}");
-                return 1;
-            }
-        }
+        run_sanity(worktree, base).map_err(|problem| {
+            (
+                1,
+                format!("implement_lib.py: final: sanity check failed: {problem}"),
+            )
+        })?
     } else {
         SanityReport::default()
     };
@@ -2716,8 +2763,6 @@ fn final_command(setup: &Setup, argv: &[String]) -> u8 {
     } else {
         "failed".to_string()
     };
-    // A failed copy or write loses evidence, which Python treats as a hard
-    // failure; the round must not report `done` with an empty audit trail.
     for (source, destination) in [
         (&result_path, &result_copy),
         (&escalation_path, &escalation_copy),
@@ -2725,12 +2770,14 @@ fn final_command(setup: &Setup, argv: &[String]) -> u8 {
         if regular(source) == Some(true)
             && let Err(error) = fs::copy(source, destination)
         {
-            eprintln!(
-                "implement_lib.py: final: cannot copy {} to {}: {error}",
-                source.display(),
-                destination.display()
-            );
-            return 1;
+            return Err((
+                1,
+                format!(
+                    "implement_lib.py: final: cannot copy {} to {}: {error}",
+                    source.display(),
+                    destination.display()
+                ),
+            ));
         }
     }
     let mut files: Vec<String> = changes.iter().map(|(_, path)| path.clone()).collect();
@@ -2745,24 +2792,28 @@ fn final_command(setup: &Setup, argv: &[String]) -> u8 {
         Value::Array(Vec::new())
     };
 
+    let account_val = params
+        .account
+        .clone()
+        .unwrap_or_else(|| implementer.driver_kind.clone());
     let mut document = Map::new();
-    document.insert("step".into(), Value::String(step.clone()));
-    document.insert("round".into(), Value::String(round.clone()));
-    document.insert("plan_sha256".into(), Value::String(plan_sha.clone()));
-    document.insert("tier".into(), Value::String(tier.clone()));
-    document.insert("route".into(), Value::String(route.clone()));
-    document.insert("model".into(), Value::String(model.clone()));
-    document.insert("effort".into(), Value::String(effort.clone()));
+    document.insert("step".into(), Value::String(step.to_string()));
+    document.insert("round".into(), Value::String(round.to_string()));
+    document.insert("plan_sha256".into(), Value::String(plan_sha.to_string()));
+    document.insert("tier".into(), Value::String(tier.to_string()));
+    document.insert("route".into(), Value::String(route.to_string()));
+    document.insert("model".into(), Value::String(model.to_string()));
+    document.insert("effort".into(), Value::String(effort.to_string()));
     document.insert("status".into(), Value::String(state.clone()));
     document.insert("reason".into(), Value::String(why.clone()));
-    document.insert("session_id".into(), Value::String(session.clone()));
+    document.insert("session_id".into(), Value::String(session.to_string()));
     document.insert(
         "files".into(),
         Value::Array(files.iter().cloned().map(Value::String).collect()),
     );
-    document.insert("input_tokens".into(), Value::String(tin.clone()));
-    document.insert("output_tokens".into(), Value::String(tout.clone()));
-    document.insert("cost_usd".into(), Value::String(cost.clone()));
+    document.insert("input_tokens".into(), Value::String(tin.to_string()));
+    document.insert("output_tokens".into(), Value::String(tout.to_string()));
+    document.insert("cost_usd".into(), Value::String(cost.to_string()));
     document.insert(
         "provider".into(),
         Value::String(implementer.provider.clone()),
@@ -2771,10 +2822,13 @@ fn final_command(setup: &Setup, argv: &[String]) -> u8 {
         "driver_kind".into(),
         Value::String(implementer.driver_kind.clone()),
     );
-    document.insert(
-        "account".into(),
-        Value::String(implementer.driver_kind.clone()),
-    );
+    document.insert("account".into(), Value::String(account_val));
+    if let Some(mode) = &params.provenance_mode {
+        document.insert("provenance_mode".into(), Value::String(mode.clone()));
+    }
+    if let Some(parent) = &params.parent_thread_id {
+        document.insert("parent_thread_id".into(), Value::String(parent.clone()));
+    }
     if !sanity.warnings.is_empty() {
         document.insert(
             "sanity_warnings".into(),
@@ -2800,40 +2854,779 @@ fn final_command(setup: &Setup, argv: &[String]) -> u8 {
     );
     let report = evid.join(format!("impl-{tag}.json"));
     if let Err(error) = fs::write(&report, rendered) {
-        eprintln!(
-            "implement_lib.py: final: cannot write {}: {error}",
-            report.display()
-        );
-        return 1;
+        return Err((
+            1,
+            format!(
+                "implement_lib.py: final: cannot write {}: {error}",
+                report.display()
+            ),
+        ));
     }
 
     let fields = RowFields {
-        step: step.clone(),
-        round: round.clone(),
-        plan_sha256: plan_sha.clone(),
-        tier: tier.clone(),
-        route: route.clone(),
-        model: model.clone(),
-        effort: effort.clone(),
+        step: step.to_string(),
+        round: round.to_string(),
+        plan_sha256: plan_sha.to_string(),
+        tier: tier.to_string(),
+        route: route.to_string(),
+        model: model.to_string(),
+        effort: effort.to_string(),
         status: state.clone(),
         reason: why.clone(),
-        session_id: session.clone(),
+        session_id: session.to_string(),
         files: files.iter().cloned().map(Value::String).collect(),
-        input_tokens: tin.clone(),
-        output_tokens: tout.clone(),
-        cost_usd: cost.clone(),
+        input_tokens: tin.to_string(),
+        output_tokens: tout.to_string(),
+        cost_usd: cost.to_string(),
+        account: params.account.clone(),
+        provenance_mode: params.provenance_mode.clone(),
+        parent_thread_id: params.parent_thread_id.clone(),
     };
-    if let Err(problem) = log_row(&evid, &fields, implementer) {
-        eprintln!("implement_lib.py: final: {problem}");
-        return 1;
+    if let Err(problem) = log_row(evid, &fields, implementer) {
+        return Err((1, format!("implement_lib.py: final: {problem}")));
     }
 
     let summary = one(&why);
-    println!(
-        "{state}\t{}",
-        if summary.is_empty() { "-" } else { &summary }
+    Ok((
+        state,
+        if summary.is_empty() {
+            "-".to_string()
+        } else {
+            summary
+        },
+    ))
+}
+
+fn final_command(setup: &Setup, argv: &[String]) -> u8 {
+    let Some(
+        [
+            ev,
+            wt,
+            plan_path,
+            tag,
+            step,
+            round,
+            plan_sha,
+            tier,
+            route,
+            model,
+            effort,
+            session,
+            tin,
+            tout,
+            cost,
+            forced,
+            base,
+        ],
+    ) = argv.get(..17)
+    else {
+        eprintln!(
+            "implement_lib.py: final needs EVID WT PLAN TAG STEP ROUND PS TIER ROUTE MODEL EFFORT SID TIN TOUT COST FORCED BASE"
+        );
+        return 2;
+    };
+    let params = FinalParams {
+        evid: Path::new(ev),
+        worktree: Path::new(wt),
+        plan_path: Path::new(plan_path),
+        tag,
+        step,
+        round,
+        plan_sha,
+        tier,
+        route,
+        model,
+        effort,
+        session,
+        tin,
+        tout,
+        cost,
+        forced,
+        base,
+        account: None,
+        provenance_mode: None,
+        parent_thread_id: None,
+    };
+    match run_final_checks(setup, &params) {
+        Ok((state, summary)) => {
+            println!("{state}\t{summary}");
+            0
+        }
+        Err((code, message)) => {
+            eprintln!("{message}");
+            code
+        }
+    }
+}
+
+fn fallback_handoff_command(setup: &Setup, argv: &[String]) -> u8 {
+    let Some([evid, step, round, tier, brief]) = argv.get(..5) else {
+        eprintln!("implement_lib.py: fallback-handoff needs EVID STEP ROUND TIER BRIEF");
+        return 2;
+    };
+    let t3_routes: Vec<&routing::Implementer> = setup
+        .implementers
+        .iter()
+        .filter(|imp| !imp.option_key.is_empty())
+        .collect();
+    if t3_routes.is_empty() {
+        return 1;
+    }
+    for imp in &t3_routes {
+        println!(
+            "FALLBACK_DELEGATE route={} driver_kind={} model={} option_key={} effort={} brief={} step={} round={} tier={} record_cmd=\"EVID={} implement.sh --record-child {} --child-thread <id> --parent-thread <id> --step {}\"",
+            imp.route,
+            imp.driver_kind,
+            imp.model,
+            imp.option_key,
+            imp.effort,
+            brief,
+            step,
+            round,
+            tier,
+            evid,
+            tier,
+            step,
+        );
+    }
+    let first = t3_routes[0];
+    eprintln!(
+        "implement.sh: all opencode routes unavailable; dispatch {} via T3 delegate_task (role=implementation, driverKind={}, providerInstanceId=<any live account from orchestrator_capabilities>, model={}, options={{{}:{}}}; rotate accounts on usage_limit), brief={}, then run: EVID={} implement.sh --record-child {} --child-thread <id> --parent-thread <id> --step {}",
+        first.route,
+        first.driver_kind,
+        first.model,
+        first.option_key,
+        first.effort,
+        brief,
+        evid,
+        tier,
+        step,
     );
     0
+}
+
+fn save_discarded_patch(worktree: &Path, base: &str, out: &Path) {
+    let mut patch = git_in(
+        worktree,
+        &[
+            std::ffi::OsStr::new("status"),
+            std::ffi::OsStr::new("--porcelain"),
+            std::ffi::OsStr::new("--untracked-files=all"),
+        ],
+    );
+    patch.extend_from_slice(&git_in(
+        worktree,
+        &[
+            std::ffi::OsStr::new("diff"),
+            std::ffi::OsStr::new("--binary"),
+            std::ffi::OsStr::new(base),
+        ],
+    ));
+    let _ = fs::write(out, patch);
+}
+
+fn reset_worktree_to_base(worktree: &Path, base: &str, bootstrap: &str, evid: &Path) -> bool {
+    let _ = fs::remove_dir_all(worktree.join(".impl"));
+    let ok = Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(["reset", "--hard", "-q"])
+        .status()
+        .is_ok_and(|s| s.success())
+        && Command::new("git")
+            .arg("-C")
+            .arg(worktree)
+            .args(["checkout", "-q", "-f", "--detach", base])
+            .status()
+            .is_ok_and(|s| s.success())
+        && Command::new("git")
+            .arg("-C")
+            .arg(worktree)
+            .args(["clean", "-ffdxq"])
+            .status()
+            .is_ok_and(|s| s.success());
+    if !ok {
+        return false;
+    }
+    if bootstrap != "none" {
+        let log = evid.join("impl-bootstrap.log");
+        if let Ok(file) = fs::OpenOptions::new().create(true).append(true).open(&log) {
+            let err_file = file.try_clone().ok();
+            let mut cmd = Command::new("bash");
+            cmd.args(["-c", bootstrap])
+                .current_dir(worktree)
+                .stdout(file);
+            if let Some(ef) = err_file {
+                cmd.stderr(ef);
+            }
+            return cmd.status().is_ok_and(|s| s.success());
+        }
+        return false;
+    }
+    true
+}
+
+fn record_child_command(setup: &Setup, argv: &[String]) -> u8 {
+    macro_rules! die {
+        ($($arg:tt)*) => {{
+            eprintln!("implement.sh: record-child: {}", format!($($arg)*));
+            return 2;
+        }};
+    }
+    let Some([evid_raw, tier]) = argv.get(..2) else {
+        die!(
+            "usage: EVID=<dir> implement.sh --record-child <low|medium|high> --child-thread <id> --parent-thread <id> [--step NAME] [--route ROUTE] [--base SHA] [--bootstrap CMD]"
+        );
+    };
+    if !matches!(tier.as_str(), "low" | "medium" | "high") {
+        die!("bad tier: {tier}");
+    }
+    let mut child_thread: Option<String> = None;
+    let mut parent_thread: Option<String> = None;
+    let mut step: Option<String> = None;
+    let mut route_arg: Option<String> = None;
+    let mut base_arg: Option<String> = None;
+    let mut bootstrap_arg: Option<String> = None;
+    let mut index = 2usize;
+    while index < argv.len() {
+        let argument = argv[index].clone();
+        let (name, inline) = match argument.split_once('=') {
+            Some((name, value)) => (name.to_string(), Some(value.to_string())),
+            None => (argument.clone(), None),
+        };
+        let slot: &mut Option<String> = match name.as_str() {
+            "--child-thread" => &mut child_thread,
+            "--parent-thread" => &mut parent_thread,
+            "--step" => &mut step,
+            "--route" => &mut route_arg,
+            "--base" => &mut base_arg,
+            "--bootstrap" => &mut bootstrap_arg,
+            other => die!("unknown argument: {other}"),
+        };
+        let value = match flag_value(argv, &mut index, &name, &inline) {
+            Ok(value) => value,
+            Err(problem) => die!("{problem}"),
+        };
+        if let Err(problem) = set_once(slot, &name, value) {
+            die!("{problem}");
+        }
+        index += 1;
+    }
+    let Some(child_thread) = child_thread else {
+        die!("--child-thread is required");
+    };
+    let Some(parent_thread) = parent_thread else {
+        die!("--parent-thread is required");
+    };
+    if child_thread == parent_thread {
+        die!("child thread id equals the parent thread id");
+    }
+    let step = step.unwrap_or_else(|| "main".to_string());
+    if step.is_empty()
+        || !step
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        die!("bad step name: {step}");
+    }
+    let bootstrap = bootstrap_arg.unwrap_or_else(|| "none".to_string());
+    let evid = PathBuf::from(evid_raw);
+    if !evid.is_dir() {
+        die!("EVID is not a directory: {evid_raw}");
+    }
+    // Validate linked git worktree at cwd.
+    let cwd = match std::env::current_dir() {
+        Ok(dir) => crate::task_protocol::realpath(&dir),
+        Err(error) => die!("cannot read cwd: {error}"),
+    };
+    let wt_raw = utf8_text(&git_in(
+        &cwd,
+        &[
+            std::ffi::OsStr::new("rev-parse"),
+            std::ffi::OsStr::new("--show-toplevel"),
+        ],
+    ));
+    let wt_str = wt_raw.trim();
+    if wt_str.is_empty() {
+        die!("not inside a git worktree");
+    }
+    let wt = crate::task_protocol::realpath(Path::new(wt_str));
+    if cwd != wt {
+        die!("run from the worktree root: {}", wt.display());
+    }
+    let gd_raw = utf8_text(&git_in(
+        &wt,
+        &[
+            std::ffi::OsStr::new("rev-parse"),
+            std::ffi::OsStr::new("--path-format=absolute"),
+            std::ffi::OsStr::new("--git-dir"),
+        ],
+    ));
+    let gc_raw = utf8_text(&git_in(
+        &wt,
+        &[
+            std::ffi::OsStr::new("rev-parse"),
+            std::ffi::OsStr::new("--path-format=absolute"),
+            std::ffi::OsStr::new("--git-common-dir"),
+        ],
+    ));
+    let gd = crate::task_protocol::realpath(Path::new(gd_raw.trim()));
+    let gc = crate::task_protocol::realpath(Path::new(gc_raw.trim()));
+    if gd_raw.trim().is_empty() || gc_raw.trim().is_empty() || gd == gc {
+        die!("not a linked worktree (create one with git worktree add --detach)");
+    }
+    // Resolve target T3 implementer route.
+    let (tier_idx, imp) = match &route_arg {
+        Some(name) => {
+            let Some((idx, route)) = setup
+                .implementers
+                .iter()
+                .enumerate()
+                .find(|(_, candidate)| candidate.route == *name)
+            else {
+                die!(
+                    "route {} is not a configured implementer route",
+                    pytext::py_repr_str(name)
+                );
+            };
+            if route.option_key.is_empty() || idx == 0 {
+                die!("route {} is not a T3 delegate implementer fallback", name);
+            }
+            (idx, route)
+        }
+        None => {
+            let Some((idx, route)) = setup
+                .implementers
+                .iter()
+                .enumerate()
+                .find(|(idx, candidate)| *idx > 0 && !candidate.option_key.is_empty())
+            else {
+                die!("no T3 delegate implementer fallback route is configured in routing.json");
+            };
+            (idx, route)
+        }
+    };
+
+    // Resolve active plan and round.
+    let (pf, ps, round, counted) = match plan_resolve(setup, &evid, &step, Some(tier)) {
+        Ok(info) => info,
+        Err(problem) => die!("{problem}"),
+    };
+    if counted >= 3 {
+        eprintln!(
+            "implement.sh: 3 rounds for step {step} on this plan; re-plan through gate.sh plan"
+        );
+        return 4;
+    }
+    let ps_short = &ps[..ps.len().min(8)];
+    let tag = format!("{step}-r{round}-{ps_short}");
+    let base_file = evid.join(format!("impl-{tag}-base.sha"));
+    let base = match base_arg {
+        Some(b) => b,
+        None => {
+            if regular_non_symlink(&base_file)
+                && let Some(text) = pytext::read_text(&base_file)
+                && !text.trim().is_empty()
+            {
+                text.trim().to_string()
+            } else {
+                utf8_text(&git_in(
+                    &wt,
+                    &[
+                        std::ffi::OsStr::new("rev-parse"),
+                        std::ffi::OsStr::new("HEAD"),
+                    ],
+                ))
+                .trim()
+                .to_string()
+            }
+        }
+    };
+    if base.is_empty() {
+        die!("cannot determine BASE commit");
+    }
+
+    // Exhaustion-only & replay check against EVID/impl.log.
+    let log_rows = match rows(&evid.join("impl.log")) {
+        Ok(r) => r,
+        Err(problem) => die!("cannot read impl.log: {problem}"),
+    };
+    let round_of = |row: &Value| -> i64 {
+        match row.get("round") {
+            Some(Value::Number(number)) => number.as_i64().unwrap_or(0),
+            _ => 0,
+        }
+    };
+    let target_key = (step.clone(), round as i64, ps.clone());
+    let mut unavailable_tiers: BTreeSet<usize> = BTreeSet::new();
+    let mut tried_accounts: BTreeSet<String> = BTreeSet::new();
+    for entry in &log_rows {
+        let Some(row) = entry.as_ref().filter(|v| v.is_object()) else {
+            continue;
+        };
+        if row.get("session_id").and_then(Value::as_str) == Some(child_thread.as_str()) {
+            die!("child thread id {child_thread} was already recorded in impl.log");
+        }
+        let route_val = row.get("route");
+        let status_str = row.get("status").and_then(Value::as_str).unwrap_or("");
+        let empty_route = match route_val {
+            None | Some(Value::Null) => true,
+            Some(Value::String(s)) => s.is_empty(),
+            _ => false,
+        };
+        if empty_route && matches!(status_str, "start" | "discarded") {
+            unavailable_tiers.clear();
+            tried_accounts.clear();
+            continue;
+        }
+        let row_key = (
+            row.get("step")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            round_of(row),
+            row.get("plan_sha256")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        );
+        if row_key != target_key || status_str != "unavailable" {
+            continue;
+        }
+        let Some(rname) = route_val.and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some((idx, candidate)) = setup
+            .implementers
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.route == rname)
+            && row.get("model").and_then(Value::as_str) == Some(candidate.model.as_str())
+            && row.get("effort").and_then(Value::as_str) == Some(candidate.effort.as_str())
+        {
+            let justified = idx == 0 || (0..idx).all(|e| unavailable_tiers.contains(&e));
+            if justified {
+                unavailable_tiers.insert(idx);
+                if idx == tier_idx
+                    && let Some(acct) = row.get("account").and_then(Value::as_str)
+                    && !acct.is_empty()
+                {
+                    tried_accounts.insert(acct.to_string());
+                }
+            }
+        }
+    }
+    for (earlier, candidate) in setup.implementers.iter().enumerate().take(tier_idx) {
+        if !unavailable_tiers.contains(&earlier) {
+            die!(
+                "exhaustion-only failover: earlier implementer route {} has not logged unavailable for ({step}, round {round})",
+                candidate.route
+            );
+        }
+    }
+
+    // T3 MCP provenance verification (reusing gate.rs helpers).
+    let mut read_payload = Map::new();
+    read_payload.insert("threadId".into(), Value::String(child_thread.clone()));
+    read_payload.insert("view".into(), Value::String("activity".into()));
+    read_payload.insert("maxCharsPerItem".into(), Value::from(20_000));
+    let read = crate::gate::t3("t3_thread_read", &Value::Object(read_payload));
+    let mut configure_payload = Map::new();
+    configure_payload.insert("threadId".into(), Value::String(child_thread.clone()));
+    let cfg = crate::gate::t3("t3_thread_configure", &Value::Object(configure_payload));
+    let caps = crate::gate::t3("orchestrator_capabilities", &Value::Object(Map::new()));
+    let (Some(read), Some(cfg)) = (read, cfg) else {
+        die!("T3 MCP verification unavailable (t3_thread_read/t3_thread_configure)");
+    };
+    let Some(caps) = caps.filter(|v| v.get("providers").is_some_and(Value::is_array)) else {
+        die!("T3 MCP verification unavailable (orchestrator_capabilities)");
+    };
+    let option_keys = routing::option_keys(&setup.cfg);
+    let info = crate::gate::thread_info(&read, &cfg, &option_keys);
+    let parent_actual = info.parent.as_str().unwrap_or("");
+    if parent_actual.is_empty() || parent_actual != parent_thread {
+        die!(
+            "child thread parent {} does not match --parent-thread",
+            pytext::py_repr(&info.parent)
+        );
+    }
+    if info.refusal {
+        eprintln!(
+            "implement.sh: record-child: safety refusal on {}",
+            imp.route
+        );
+        return 3;
+    }
+    let live = crate::gate::live_instances(&caps, &imp.driver_kind, &imp.model);
+    let model_text = info.model.as_str().unwrap_or("");
+    let instance_text = info.instance.as_str().unwrap_or("");
+
+    // Multi-account usage_limit failover across ALL live instances of imp.driver_kind.
+    if info.status_429
+        || crate::gate::USAGE_PAT
+            .iter()
+            .any(|pat| info.meta.contains(pat) || info.notice.contains(pat))
+    {
+        if !instance_text.is_empty()
+            && live.iter().any(|a| a == instance_text)
+            && model_text == imp.model
+        {
+            crate::cooldown::set_best_effort(
+                &crate::cooldown::gate_key(&imp.driver_kind, &imp.model, instance_text),
+                "usage_limit",
+                Some(&format!("{} {}", info.meta, info.notice)),
+            );
+        }
+        let unavail_fields = RowFields {
+            step: step.clone(),
+            round: round.to_string(),
+            plan_sha256: ps.clone(),
+            tier: tier.clone(),
+            route: imp.route.clone(),
+            model: imp.model.clone(),
+            effort: imp.effort.clone(),
+            status: "unavailable".to_string(),
+            reason: "usage_limit".to_string(),
+            session_id: child_thread.clone(),
+            files: Vec::new(),
+            input_tokens: "0".to_string(),
+            output_tokens: "0".to_string(),
+            cost_usd: "0".to_string(),
+            account: Some(if instance_text.is_empty() {
+                "unknown".to_string()
+            } else {
+                instance_text.to_string()
+            }),
+            provenance_mode: Some("t3-verified".to_string()),
+            parent_thread_id: Some(parent_thread.clone()),
+        };
+        if let Err(problem) = log_row(&evid, &unavail_fields, imp) {
+            eprintln!("implement.sh: record-child: {problem}");
+            return 1;
+        }
+        tried_accounts.insert(instance_text.to_string());
+        let next = live.iter().find(|account| {
+            if tried_accounts.contains(account.as_str()) {
+                return false;
+            }
+            let cd_key = crate::cooldown::gate_key(&imp.driver_kind, &imp.model, account);
+            !matches!(crate::cooldown::check(&cd_key, false), Ok(Some(_)))
+        });
+        if let Some(next_account) = next {
+            eprintln!(
+                "implement.sh: usage limit on {}; retry {} on {} {}",
+                if instance_text.is_empty() {
+                    "unknown"
+                } else {
+                    instance_text
+                },
+                imp.route,
+                next_account,
+                imp.model
+            );
+            return 2;
+        }
+        eprintln!(
+            "implement.sh: {} quota exhausted on every live {} instance",
+            imp.model, imp.driver_kind
+        );
+        return 3;
+    }
+
+    if info.status.as_str() != Some("completed") {
+        die!(
+            "child thread status is {}, not completed",
+            pytext::py_repr(&info.status)
+        );
+    }
+    if crate::gate::truthy(&info.run_status)
+        && !crate::gate::status_is(
+            &info.run_status,
+            &["completed", "succeeded", "success", "done"],
+        )
+    {
+        die!(
+            "latest run status is {}, not completed",
+            pytext::py_repr(&info.run_status)
+        );
+    }
+    if !live.iter().any(|account| account == instance_text) {
+        die!(
+            "child account {} is not a live {} instance",
+            pytext::py_repr(&info.instance),
+            imp.driver_kind
+        );
+    }
+    if model_text != imp.model {
+        die!(
+            "child model is {}, expected {}",
+            pytext::py_repr(&info.model),
+            imp.model
+        );
+    }
+    let chosen = info
+        .options
+        .get(&imp.option_key)
+        .filter(|v| crate::gate::truthy(v))
+        .cloned()
+        .unwrap_or_else(|| Value::String(String::new()));
+    if chosen.as_str().unwrap_or("") != imp.effort {
+        die!(
+            "child {} is {}, expected {}",
+            imp.option_key,
+            pytext::py_repr(&chosen),
+            imp.effort
+        );
+    }
+    let suffix_model = if imp.executed_model_suffix.is_empty() {
+        imp.model.clone()
+    } else {
+        format!(
+            "{}{}",
+            imp.model,
+            imp.executed_model_suffix.replace("{effort}", &imp.effort)
+        )
+    };
+    for seen in &info.seen {
+        if !seen.model.is_empty() && seen.model != imp.model {
+            die!(
+                "observed model is {}, expected {}",
+                pytext::py_repr_str(&seen.model),
+                imp.model
+            );
+        }
+        if !seen.executed.is_empty() {
+            let allowed = if imp.executed_model_suffix.is_empty() {
+                vec![imp.model.as_str()]
+            } else {
+                vec![imp.model.as_str(), suffix_model.as_str()]
+            };
+            if !allowed.contains(&seen.executed.as_str()) {
+                die!(
+                    "observed executed model is {}, expected {}",
+                    pytext::py_repr_str(&seen.executed),
+                    suffix_model
+                );
+            }
+        }
+        if !seen.effort.is_empty() && seen.effort != imp.effort {
+            die!(
+                "observed {} is {}, expected {}",
+                imp.option_key,
+                pytext::py_repr_str(&seen.effort),
+                imp.effort
+            );
+        }
+        if !seen.instance.is_empty()
+            && (!live.iter().any(|account| account == &seen.instance)
+                || (!seen.prior_fail && seen.instance != instance_text))
+        {
+            die!(
+                "observed account {} disagrees with the modelSelection instance {}",
+                pytext::py_repr_str(&seen.instance),
+                pytext::py_repr(&info.instance)
+            );
+        }
+    }
+
+    let tin = integer(num_value(
+        info.usage
+            .get("inputTokens")
+            .or_else(|| info.usage.get("input")),
+    ))
+    .unwrap_or(0)
+    .to_string();
+    let tout = integer(num_value(
+        info.usage
+            .get("outputTokens")
+            .or_else(|| info.usage.get("output")),
+    ))
+    .unwrap_or(0)
+    .to_string();
+    let cost_val = num_value(info.usage.get("costUsd").or_else(|| info.usage.get("cost")));
+    let max_cost = imp.max_cost_usd.as_f64().unwrap_or(0.0);
+    if !cost_val.is_finite() || cost_val < 0.0 || cost_val > max_cost {
+        eprintln!(
+            "implement.sh: route {} hit its cost cap of {} USD ({})",
+            imp.route,
+            imp.max_cost_text(),
+            pytext::py_float(cost_val)
+        );
+        return 3;
+    }
+    let cost = pytext::py_float(cost_val);
+
+    let round_str = round.to_string();
+    let params = FinalParams {
+        evid: &evid,
+        worktree: &wt,
+        plan_path: &pf,
+        tag: &tag,
+        step: &step,
+        round: &round_str,
+        plan_sha: &ps,
+        tier,
+        route: &imp.route,
+        model: &imp.model,
+        effort: &imp.effort,
+        session: &child_thread,
+        tin: &tin,
+        tout: &tout,
+        cost: &cost,
+        forced: "-",
+        base: &base,
+        account: Some(instance_text.to_string()),
+        provenance_mode: Some("t3-verified".to_string()),
+        parent_thread_id: Some(parent_thread),
+    };
+    let (state, summary) = match run_final_checks(setup, &params) {
+        Ok(res) => res,
+        Err((code, message)) => {
+            eprintln!("{message}");
+            return code;
+        }
+    };
+    println!(
+        "implement {} round {} route={} status={} reason={}",
+        step, round, imp.route, state, summary
+    );
+    match state.as_str() {
+        "done" => {
+            let _ = fs::remove_dir_all(wt.join(".impl"));
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(&wt)
+                .args(["clean", "-ffdXq"])
+                .status();
+            let _ = fs::remove_file(&base_file);
+            println!(
+                "implement.sh: done. Conductor: read the full diff (git status; git diff HEAD) before running anything from it, then re-run the bootstrap."
+            );
+            0
+        }
+        "escalate" => {
+            save_discarded_patch(
+                &wt,
+                &base,
+                &evid.join(format!("impl-{tag}-{}-discarded.patch", imp.route)),
+            );
+            let _ = reset_worktree_to_base(&wt, &base, &bootstrap, &evid);
+            println!(
+                "implement.sh: escalated; read {}",
+                evid.join(format!("escalation-{tag}.md")).display()
+            );
+            5
+        }
+        _ => {
+            save_discarded_patch(
+                &wt,
+                &base,
+                &evid.join(format!("impl-{tag}-{}-discarded.patch", imp.route)),
+            );
+            let _ = reset_worktree_to_base(&wt, &base, &bootstrap, &evid);
+            1
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4329,6 +5122,8 @@ pub fn cli(skill_dir: &Path, args: &[String]) -> u8 {
         }
         "pids" | "reap" => pids_or_reap(command, rest),
         "final" => final_command(&setup, rest),
+        "fallback-handoff" => fallback_handoff_command(&setup, rest),
+        "record-child" => record_child_command(&setup, rest),
         "sanity" => sanity_command(rest),
         "audit-notes" => audit_notes_command(rest),
         "cooldown" => cooldown_command(rest),
@@ -6335,7 +7130,7 @@ mod tests {
             ),
             1
         );
-        let mut chain = setup.implementers.clone();
+        let mut chain = setup.implementers[..2].to_vec();
         let mut third = fallback.clone();
         third.route = "third".into();
         third.provider = "third".into();
@@ -6400,6 +7195,84 @@ mod tests {
             ),
             1,
             "a discarded row clears prior fallback justification"
+        );
+        // 3rd-tier T3-delegate fallback (`helium_antigravity`): requires both earlier
+        // tiers unavailable AND t3-verified provenance + live account + distinct parent.
+        let ag = &setup.implementers[2];
+        assert_eq!(ag.route, "helium_antigravity");
+        let mut ag_ok = impl_row(ag, "done", Some("s"), Some(1), Some("p"));
+        ag_ok["provenance_mode"] = Value::String("t3-verified".into());
+        ag_ok["account"] = Value::String("antigravity-acct-7".into());
+        ag_ok["session_id"] = Value::String("child-7".into());
+        ag_ok["parent_thread_id"] = Value::String("parent-1".into());
+        ag_ok["driver_kind"] = Value::String("antigravity".into());
+        assert_eq!(
+            check_rows(
+                &setup,
+                &[
+                    impl_row(primary, "unavailable", Some("s"), Some(1), Some("p")),
+                    impl_row(fallback, "unavailable", Some("s"), Some(1), Some("p")),
+                    ag_ok.clone(),
+                ]
+            ),
+            0,
+            "3rd-tier antigravity fallback passes when both earlier tiers unavailable and t3-verified"
+        );
+        assert_eq!(
+            check_rows(
+                &setup,
+                &[
+                    impl_row(primary, "unavailable", Some("s"), Some(1), Some("p")),
+                    ag_ok.clone(),
+                ]
+            ),
+            1,
+            "3rd-tier antigravity fallback fails when 2nd tier not unavailable"
+        );
+        let mut ag_unverified = ag_ok.clone();
+        ag_unverified
+            .as_object_mut()
+            .unwrap()
+            .remove("provenance_mode");
+        assert_eq!(
+            check_rows(
+                &setup,
+                &[
+                    impl_row(primary, "unavailable", Some("s"), Some(1), Some("p")),
+                    impl_row(fallback, "unavailable", Some("s"), Some(1), Some("p")),
+                    ag_unverified,
+                ]
+            ),
+            1,
+            "unverified 3rd-tier row is rejected"
+        );
+        let mut ag_bad_effort = ag_ok.clone();
+        ag_bad_effort["effort"] = Value::String("medium".into());
+        assert_eq!(
+            check_rows(
+                &setup,
+                &[
+                    impl_row(primary, "unavailable", Some("s"), Some(1), Some("p")),
+                    impl_row(fallback, "unavailable", Some("s"), Some(1), Some("p")),
+                    ag_bad_effort,
+                ]
+            ),
+            1,
+            "wrong effort on 3rd-tier row is rejected"
+        );
+        let mut ag_same_thread = ag_ok.clone();
+        ag_same_thread["parent_thread_id"] = Value::String("child-7".into());
+        assert_eq!(
+            check_rows(
+                &setup,
+                &[
+                    impl_row(primary, "unavailable", Some("s"), Some(1), Some("p")),
+                    impl_row(fallback, "unavailable", Some("s"), Some(1), Some("p")),
+                    ag_same_thread,
+                ]
+            ),
+            1,
+            "child == parent on 3rd-tier row is rejected"
         );
     }
 
