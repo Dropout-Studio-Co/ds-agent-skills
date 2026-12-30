@@ -4820,6 +4820,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn staged_symlink_manifest_is_not_a_regular_file() {
         let dir = std::env::temp_dir().join(format!("ds-manifest-link-{}", std::process::id()));
@@ -4914,6 +4915,7 @@ mod tests {
             fs::write(&full, text).expect("write");
         }
 
+        #[cfg(unix)]
         fn symlink(&self, path: &str, target: &str) {
             let full = self.dir.join(path);
             fs::create_dir_all(full.parent().expect("parent")).expect("parent dir");
@@ -4935,6 +4937,7 @@ mod tests {
             .to_string()
         }
 
+        #[cfg(unix)]
         fn code(&self) -> String {
             let status = self.status();
             status.get(..2).expect("status code").to_string()
@@ -4956,6 +4959,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn staged_symlink_manifest_at_a_literal_bracketed_path_is_rejected() {
         let repo = ManifestSandbox::new("bracket-link");
@@ -5114,6 +5118,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn pathspec_magic_and_wildcard_manifest_paths_are_matched_literally() {
         let magic = ManifestSandbox::new("pathspec-magic");
@@ -5388,17 +5393,20 @@ mod tests {
         ];
         assert_eq!(pids_or_reap("reap", &argv), 1, "missing sentinel");
 
-        let target = dir.join("target");
-        fs::write(&target, b"x").expect("sentinel target");
-        let link = dir.join("link");
-        std::os::unix::fs::symlink(&target, &link).expect("sentinel symlink");
-        let argv = vec![
-            dir.to_string_lossy().into_owned(),
-            pid.clone(),
-            "--sentinel".into(),
-            link.to_string_lossy().into_owned(),
-        ];
-        assert_eq!(pids_or_reap("reap", &argv), 1, "symlink sentinel");
+        #[cfg(unix)]
+        {
+            let target = dir.join("target");
+            fs::write(&target, b"x").expect("sentinel target");
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&target, &link).expect("sentinel symlink");
+            let argv = vec![
+                dir.to_string_lossy().into_owned(),
+                pid.clone(),
+                "--sentinel".into(),
+                link.to_string_lossy().into_owned(),
+            ];
+            assert_eq!(pids_or_reap("reap", &argv), 1, "symlink sentinel");
+        }
 
         let argv = vec![
             dir.to_string_lossy().into_owned(),
@@ -5700,12 +5708,15 @@ mod tests {
         assert!(validate_low_brief(&dir, true).is_err());
         assert!(validate_low_brief(&dir, false).is_ok());
 
-        fs::write(dir.join("facts.md"), "facts\n").unwrap();
-        let target = dir.join("real-brief.json");
-        fs::copy(dir.join("brief-low.json"), &target).unwrap();
-        fs::remove_file(dir.join("brief-low.json")).unwrap();
-        std::os::unix::fs::symlink(&target, dir.join("brief-low.json")).unwrap();
-        assert!(validate_low_brief(&dir, true).is_err());
+        #[cfg(unix)]
+        {
+            fs::write(dir.join("facts.md"), "facts\n").unwrap();
+            let target = dir.join("real-brief.json");
+            fs::copy(dir.join("brief-low.json"), &target).unwrap();
+            fs::remove_file(dir.join("brief-low.json")).unwrap();
+            std::os::unix::fs::symlink(&target, dir.join("brief-low.json")).unwrap();
+            assert!(validate_low_brief(&dir, true).is_err());
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
