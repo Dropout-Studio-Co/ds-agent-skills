@@ -2402,6 +2402,23 @@ fn orchestrator_skill_contract() {
         );
     }
 
+    // Update-triggered T3 Code drain mode & post-restart resume contract.
+    for required in [
+        "update-triggered t3 code drain mode",
+        "drain mode",
+        "app-update.yml",
+        "pingdotgg/t3code",
+        "schedule_task",
+        "bindtocurrentthread: true",
+        "sha256sums",
+        "remote machines first",
+    ] {
+        assert!(
+            lower.contains(required),
+            "ds-orchestrator must define T3 update drain-mode term: {required}"
+        );
+    }
+
     // AGENTS.md Layout registration.
     let agents_text = read(&repo.join("AGENTS.md"));
     let layout = agents_text
