@@ -249,6 +249,10 @@ fn implement_sh_emits_fallback_delegate_when_opencode_routes_unavailable() {
         &fake_bin.join("opencode"),
         "#!/usr/bin/env bash\necho '{\"type\":\"error\",\"error\":{\"type\":\"provider.go-limit\",\"message\":\"quota exhausted\"}}'\nexit 1\n",
     );
+    write_exec(
+        &fake_bin.join("timeout"),
+        "#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in -k|--kill-after) shift 2 ;; -*) shift ;; *) shift; break ;; esac; done\nexec \"$@\"\n",
+    );
     let path_env = format!(
         "{}:{}",
         fake_bin.display(),
