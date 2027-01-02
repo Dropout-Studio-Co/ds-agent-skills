@@ -279,7 +279,7 @@ gate.
   switching, selecting, or enforcing alternatives. Only when `ds-dev-protocol` is explicitly invoked
   alongside `ds-consolidate` do its model-routing and execution rules take precedence for the
   applicable tasks.
-- `reused` means the same candidate was already reviewed/planned: don't repeat it. Never review your
+- `reused` means the same candidate was already reviewed/planned: do not repeat it. Never review your
   own work in the authoring context to satisfy a required review; if no fresh independent context
   is available, record `unavailable` and apply BLOCKER.
 - Implementation, merging, conflict resolution, fixes, and cleanup stay in this session. Concurrency

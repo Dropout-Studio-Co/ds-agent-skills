@@ -101,8 +101,8 @@ skills/ds-ui-overhaul/             SKILL.md, task-profile.json, references/ (pla
 skills/ds-media-cleanup/           SKILL.md, references/ (naming-and-jargon.md)
 skills/ds-storage-audit/           SKILL.md, references/ (os-locations.md, safety-classification.md),
                           scripts/ (t3-active-exclusions.py), tests/ (test_t3_active_exclusions.py)
-skills/ds-orchestrator/            SKILL.md, scripts/ (host-pressure.sh, priority-queue.mjs, conflict-guard.mjs,
-                          rollover-manager.mjs),
+skills/ds-orchestrator/            SKILL.md, scripts/ (host-pressure.sh, device-router.mjs, priority-queue.mjs, conflict-guard.mjs,
+                          rollover-hook.mjs, rollover-manager.mjs),
                           references/ (t3-primitives-and-templates.md, integration-and-verification.md,
                           compounding-intelligence.md, priority-queue-schema.json,
                           rollover-state-schema.json, thread-rollover.md)
@@ -116,7 +116,7 @@ crates/ds-skills/                Cargo.toml, Cargo.lock, src/ (main.rs, lib.rs, 
                           depup.rs, depup/, gate.rs, implement.rs, premerge.rs, evals.rs,
                           conductor.rs, cooldown.rs),
                           tests/ (pyjson_tests.rs, evals_tests.rs,
-                          skill_contracts.rs, orchestrator_scheduler_tests.rs, orchestrator_rollover_tests.rs, task_protocol_tests.rs, review_task_tests.rs,
+                          skill_contracts.rs, orchestrator_scheduler_tests.rs, orchestrator_rollover_tests.rs, orchestrator_device_router_tests.rs, task_protocol_tests.rs, review_task_tests.rs,
                           helium_antigravity_tests.rs, protocol_12_upgrades_tests.rs,
                           neon_quota_levers_tests.rs, neon_quota_levers_v2_gate_tests.rs,
                           neon_quota_levers_v2_conductor_tests.rs, fixtures/,

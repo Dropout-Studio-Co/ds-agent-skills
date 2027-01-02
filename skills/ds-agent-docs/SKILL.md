@@ -133,7 +133,7 @@ zero remaining `P1` findings, import errors, and hygiene hits.
 
 ## 5. Report Results
 
-Deliver one concise final report summarizing what was audited, changed, and verified:
+Deliver one concise final report in strict ASD-STE100 (active voice, zero contractions, minimum words) summarizing what was audited, changed, and verified:
 
 - **Session summary:** sessions analysed (count and date range), evidence path and format drift.
 - **Context load & docs health:** always-loaded agent tokens versus the budget, oversized agent

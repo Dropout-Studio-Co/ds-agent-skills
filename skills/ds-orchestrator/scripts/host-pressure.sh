@@ -41,6 +41,8 @@ swap_used_mb=$(pick_val "" "${HOST_PRESSURE_MOCK_SWAP_USED_MB:-}" swap_used_mb)
 thermal_limit=$(pick_val "" "${HOST_PRESSURE_MOCK_THERMAL_LIMIT:-}" thermal_limit)
 heavy_procs=$(pick_val "" "${HOST_PRESSURE_MOCK_HEAVY_PROCS:-}" heavy_procs)
 ram_gb=$(pick_val "" "${HOST_PRESSURE_MOCK_RAM_GB:-}" ram_gb)
+disk_free_gb=$(pick_val "" "${HOST_PRESSURE_MOCK_DISK_FREE_GB:-}" disk_free_gb); disk_busy_pct=$(pick_val "" "${HOST_PRESSURE_MOCK_DISK_BUSY_PCT:-}" disk_busy_pct)
+disk_queue_len=$(pick_val "" "${HOST_PRESSURE_MOCK_DISK_QUEUE_LEN:-}" disk_queue_len); cpu_pct=$(pick_val "" "${HOST_PRESSURE_MOCK_CPU_PCT:-}" cpu_pct); free_ram_gb=$(pick_val "" "${HOST_PRESSURE_MOCK_FREE_RAM_GB:-}" free_ram_gb)
 
 if [ -z "$prev_state" ] && [ -n "$state_file" ] && [ -r "$state_file" ]; then
   prev_state=$(tr -d '[:space:]' < "$state_file")
@@ -50,7 +52,7 @@ active_local="${active_local:-0}"
 os_name=$(uname -s 2>/dev/null || printf 'unknown')
 
 need_probe=0
-for v in "$mem_free_pct" "$swap_used_mb" "$thermal_limit" "$ram_gb"; do [ -z "$v" ] && need_probe=1; done
+for v in "$mem_free_pct" "$swap_used_mb" "$thermal_limit" "$ram_gb" "$disk_free_gb"; do [ -z "$v" ] && need_probe=1; done
 if [ -z "$load_ratio" ] && { [ -z "$load_1m" ] || [ -z "$ncpu" ]; }; then need_probe=1; fi
 
 if [ "$need_probe" -eq 1 ]; then
@@ -79,6 +81,7 @@ if [ "$need_probe" -eq 1 ]; then
       if [ -z "$thermal_limit" ]; then
         thermal_limit=$(pmset -g therm 2>/dev/null | awk -F= '/CPU_Speed_Limit/ {gsub(/[^0-9]/,"",$2); print $2; exit}' || true)
       fi
+      [ -z "$disk_free_gb" ] && disk_free_gb=$(df -Pk . 2>/dev/null | awk 'NR==2{printf "%.1f", $4/1048576}' || true)
       ;;
     Linux)
       [ -z "$ncpu" ] && ncpu=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || printf '4')
@@ -92,13 +95,14 @@ EOF
         [ -z "$mem_free_pct" ] && mem_free_pct="$_free"
         [ -z "$swap_used_mb" ] && swap_used_mb="$_swap"
       fi
+      [ -z "$disk_free_gb" ] && disk_free_gb=$(df -Pk . 2>/dev/null | awk 'NR==2{printf "%.1f", $4/1048576}' || true)
       ;;
     MINGW*|MSYS*|CYGWIN*)
       [ -z "$ncpu" ] && ncpu="${NUMBER_OF_PROCESSORS:-4}"
       if command -v powershell.exe >/dev/null 2>&1; then
-        ps_out=$(powershell.exe -NoProfile -Command '$o=Get-CimInstance Win32_OperatingSystem;$c=(Get-CimInstance Win32_Processor|Measure-Object -Property LoadPercentage -Average).Average;$q=(Get-CimInstance Win32_PerfFormattedData_PerfOS_System -ErrorAction SilentlyContinue).ProcessorQueueLength;$p=(Get-CimInstance Win32_PageFileUsage|Measure-Object -Property CurrentUsage -Sum).Sum;$n=[int]$env:NUMBER_OF_PROCESSORS;if($n -le 0){$n=4};$r=[math]::Round($o.TotalVisibleMemorySize/1048576);$f=if($o.TotalVisibleMemorySize -gt 0){[math]::Floor(($o.FreePhysicalMemory*100)/$o.TotalVisibleMemorySize)}else{50};$l=if($null -ne $c){[math]::Round(($c/100.0)+(([double]$q)/$n),2)}else{0.25};$s=if($null -ne $p){[int]$p}else{0};$hp=0;if("'"$heavy_procs"'" -eq ""){$pat="(^|[/\\ \t])(workerd|vitest|playwright|chromium|cargo|rustc|vite|esbuild|lighthouse|tsc|svelte-check)(\.exe|\.cmd|\.js)?([ \t]|$)|--headless";$hp=(Get-CimInstance Win32_Process|Where-Object{($_.Name+" "+$_.CommandLine) -match $pat -and ($_.CommandLine -notmatch "host-pressure")}|Measure-Object).Count};Write-Output "$r $f $l $s $hp"' 2>/dev/null | tr -d '\r' | tail -n 1 || true)
+        ps_out=$(powershell.exe -NoProfile -Command '$o=Get-CimInstance Win32_OperatingSystem;$c=(Get-CimInstance Win32_Processor|Measure-Object -Property LoadPercentage -Average).Average;$q=(Get-CimInstance Win32_PerfFormattedData_PerfOS_System -ErrorAction SilentlyContinue).ProcessorQueueLength;$p=(Get-CimInstance Win32_PageFileUsage|Measure-Object -Property CurrentUsage -Sum).Sum;$dr=Get-PSDrive C -ErrorAction SilentlyContinue;$df=if($dr){[math]::Round($dr.Free/1GB,1)}else{-1};$io=Get-CimInstance Win32_PerfFormattedData_PerfDisk_LogicalDisk -ErrorAction SilentlyContinue|Where-Object{$_.Name -eq "C:"}|Select-Object -First 1;$db=if($io){[int]$io.PercentDiskTime}else{-1};$dq=if($io){[int]$io.CurrentDiskQueueLength}else{-1};$n=[int]$env:NUMBER_OF_PROCESSORS;if($n -le 0){$n=4};$r=[math]::Round($o.TotalVisibleMemorySize/1048576);$fr=[math]::Round($o.FreePhysicalMemory/1048576,1);$f=if($o.TotalVisibleMemorySize -gt 0){[math]::Floor(($o.FreePhysicalMemory*100)/$o.TotalVisibleMemorySize)}else{50};$cp=if($null -ne $c){[int][math]::Round($c)}else{-1};$l=if($null -ne $c){[math]::Round(($c/100.0)+(([double]$q)/$n),2)}else{0.25};$s=if($null -ne $p){[int]$p}else{0};$hp=0;if("'"$heavy_procs"'" -eq ""){$pat="(^|[/\\ \t])(workerd|vitest|playwright|chromium|cargo|rustc|vite|esbuild|lighthouse|tsc|svelte-check)(\.exe|\.cmd|\.js)?([ \t]|$)|--headless";$hp=(Get-CimInstance Win32_Process|Where-Object{($_.Name+" "+$_.CommandLine) -match $pat -and ($_.CommandLine -notmatch "host-pressure")}|Measure-Object).Count};Write-Output "$r $f $l $s $hp $df $db $dq $cp $fr"' 2>/dev/null | tr -d '\r' | tail -n 1 || true)
         if [ -n "$ps_out" ]; then
-          read -r _ram _free _lr _sw _hp <<EOF
+          read -r _ram _free _lr _sw _hp _df _db _dq _cp _fr <<EOF
 $ps_out
 EOF
           [ -z "$ram_gb" ] && ram_gb="$_ram"
@@ -106,6 +110,8 @@ EOF
           if [ -z "$load_ratio" ] && [ -z "$load_1m" ]; then load_ratio="$_lr"; fi
           [ -z "$swap_used_mb" ] && swap_used_mb="$_sw"
           [ -z "$heavy_procs" ] && heavy_procs="${_hp:-0}"
+          [ -z "$disk_free_gb" ] && disk_free_gb="${_df:--1}"; [ -z "$disk_busy_pct" ] && disk_busy_pct="${_db:--1}"
+          [ -z "$disk_queue_len" ] && disk_queue_len="${_dq:--1}"; [ -z "$cpu_pct" ] && cpu_pct="${_cp:--1}"; [ -z "$free_ram_gb" ] && free_ram_gb="${_fr:--1}"
         fi
       fi
       ;;
@@ -119,21 +125,28 @@ fi
 
 ram_gb="${ram_gb:-16}"; mem_free_pct="${mem_free_pct:-50}"; swap_used_mb="${swap_used_mb:-0}"
 thermal_limit="${thermal_limit:-100}"; heavy_procs="${heavy_procs:-0}"
+disk_free_gb="${disk_free_gb:--1}"; disk_busy_pct="${disk_busy_pct:--1}"; disk_queue_len="${disk_queue_len:--1}"
+cpu_pct="${cpu_pct:--1}"; free_ram_gb="${free_ram_gb:--1}"
 if [ -z "$load_ratio" ]; then
   load_ratio=$(awk -v l="${load_1m:-0}" -v n="${ncpu:-4}" 'BEGIN{l+=0; n+=0; if (n<=0) n=4; printf "%.2f", l/n}')
 fi
 
 result=$(awk -v lr="$load_ratio" -v mf="$mem_free_pct" -v sw="$swap_used_mb" \
-  -v th="$thermal_limit" -v hp="$heavy_procs" -v al="$active_local" \
-  -v rg="$ram_gb" -v prev="$prev_state" '
+  -v th="$thermal_limit" -v hp="$heavy_procs" -v al="$active_local" -v rg="$ram_gb" \
+  -v df="$disk_free_gb" -v db="$disk_busy_pct" -v dq="$disk_queue_len" -v cp="$cpu_pct" -v fr="$free_ram_gb" -v prev="$prev_state" '
   function add(r) { reasons = (reasons == "" ? "\"" r "\"" : reasons ",\"" r "\"") }
   BEGIN {
-    lr+=0; mf+=0; sw+=0; th+=0; hp+=0; al+=0; rg+=0; reasons=""; red=0; yel=0
-    if (lr >= 1.15) { red=1; add("load_ratio>=1.15") }
-    if (mf < 15)    { red=1; add("mem_free_pct<15") }
+    lr+=0; mf+=0; sw+=0; th+=0; hp+=0; al+=0; rg+=0; df+=0; db+=0; dq+=0; cp+=0; fr+=0; reasons=""; red=0; yel=0
+    if (fr < 0 && rg > 0 && mf >= 0) fr = (rg * mf) / 100.0
+    dio=(db<0 && dq<0 ? "UNKNOWN" : (db>=85 || dq>=5 ? "RED" : (db>=65 || dq>=3 ? "YELLOW" : "GREEN")))
+    dpr=(df>=0 && df<30 ? "true" : "false"); dfl=(df>=0 && df<15 ? "true" : "false")
+    if (lr >= 1.15 || cp >= 85) { red=1; add(cp>=85 ? "cpu_pct>=85" : "load_ratio>=1.15") }
+    if (mf < 15 || (fr>=0 && fr<4 && rg>=16)) { red=1; add(mf<15 ? "mem_free_pct<15" : "free_ram_gb<4") }
     if (sw >= 6144) { red=1; add("swap_used_mb>=6144") }
     if (th < 75)    { red=1; add("thermal_limit<75") }
     if (al >= 4)    { red=1; add("active_local>=4") }
+    if (dfl=="true"){ red=1; add("disk_free_gb<15") }
+    if (dio=="RED") { red=1; add("disk_io_saturated") }
     if (lr >= 0.70) { yel=1; if (!red) add("load_ratio>=0.70") }
     if (mf < 25)    { yel=1; if (!red) add("mem_free_pct<25") }
     if (sw >= 2048) { yel=1; if (!red) add("swap_used_mb>=2048") }
@@ -141,6 +154,7 @@ result=$(awk -v lr="$load_ratio" -v mf="$mem_free_pct" -v sw="$swap_used_mb" \
     if (rg <= 16 && al >= 2) { yel=1; if (!red) add("ram<=16gb_active_local>=2") }
     if (rg > 16 && al >= 3)  { yel=1; if (!red) add("ram>16gb_active_local>=3") }
     if (hp >= 4)    { yel=1; if (!red) add("heavy_procs>=4") }
+    if (dio=="YELLOW") { yel=1; if (!red) add("disk_io_elevated") }
     if (red) { state="RED" }
     else if (prev == "RED") {
       if (lr <= 0.90 && mf >= 20 && sw < 4096 && th >= 80) { state="YELLOW"; if (reasons == "") add("recovered_from_red") }
@@ -151,8 +165,8 @@ result=$(awk -v lr="$load_ratio" -v mf="$mem_free_pct" -v sw="$swap_used_mb" \
       else { state="YELLOW"; add("hysteresis_hold_yellow") }
     } else { state="GREEN" }
     action = (state == "RED" ? "freeze_local" : (state == "YELLOW" ? "offload_remote" : "balanced"))
-    printf "{\"state\":\"%s\",\"action\":\"%s\",\"load_ratio\":%.2f,\"mem_free_pct\":%d,\"swap_used_mb\":%d,\"thermal_limit\":%d,\"heavy_procs\":%d,\"active_local\":%d,\"ram_gb\":%d,\"reasons\":[%s]}\n", \
-      state, action, lr, mf, sw, th, hp, al, rg, reasons
+    printf "{\"state\":\"%s\",\"action\":\"%s\",\"load_ratio\":%.2f,\"cpu_pct\":%d,\"mem_free_pct\":%d,\"free_ram_gb\":%.1f,\"swap_used_mb\":%d,\"thermal_limit\":%d,\"heavy_procs\":%d,\"active_local\":%d,\"ram_gb\":%d,\"disk_free_gb\":%.1f,\"disk_busy_pct\":%d,\"disk_queue_len\":%d,\"disk_io_state\":\"%s\",\"disk_prune_required\":%s,\"disk_floor_blocked\":%s,\"reasons\":[%s]}\n", \
+      state, action, lr, cp, mf, fr, sw, th, hp, al, rg, df, db, dq, dio, dpr, dfl, reasons
   }')
 
 if [ -n "$state_file" ]; then

@@ -40,7 +40,7 @@ Run **Pass A** and **Pass B** every time.
 
 ## 4. Present the Plain-Language Report
 
-Render one plain-language report with zero raw command output or jargon:
+Render one plain-language report in strict ASD-STE100 (active voice, zero contractions, minimum words) with zero raw command output or jargon:
 
 1. **Opening context:** total reclaimable space, free and total space per audited local volume, and explicit confirmation that nothing was deleted (inspection only).
 2. **One numbered (ordered) list:** sequential 1-based items (`1.`, `2.`, `3.`, ...), merging all volumes on multi-volume audits, each a single-line entry:

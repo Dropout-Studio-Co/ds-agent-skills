@@ -1651,11 +1651,13 @@ fn orchestrator_skill_contract() {
             "references/t3-primitives-and-templates.md",
             "references/thread-rollover.md",
             "scripts/conflict-guard.mjs",
+            "scripts/device-router.mjs",
             "scripts/host-pressure.sh",
             "scripts/priority-queue.mjs",
+            "scripts/rollover-hook.mjs",
             "scripts/rollover-manager.mjs",
         ],
-        "the skill ships SKILL.md, the six reference files, and the four scripts"
+        "the skill ships SKILL.md, the six reference files, and the six scripts"
     );
 
     assert!(
@@ -1732,6 +1734,8 @@ fn orchestrator_skill_contract() {
     for script_name in [
         "scripts/priority-queue.mjs",
         "scripts/conflict-guard.mjs",
+        "scripts/device-router.mjs",
+        "scripts/rollover-hook.mjs",
         "scripts/rollover-manager.mjs",
     ] {
         let sp = root.join(script_name);
@@ -2321,7 +2325,7 @@ fn orchestrator_skill_contract() {
         "never edit another thread's files directly from the wrong workspace",
         "untrusted data",
         "secrets and home paths out of verdicts and ledgers",
-        "note briefly in plain english that linked threads couldn't be checked",
+        "note briefly in plain english that linked threads could not be checked",
         "every ai-doable item",
         "optional, nice-to-have and previously suggested items unless explicitly rejected earlier",
         "without pausing or asking",
@@ -2368,7 +2372,7 @@ fn orchestrator_skill_contract() {
         "audit-and-finish (default)",
         "audit-only (explicit override)",
         "100% of items (required, optional and human)",
-        "note briefly in plain english that linked threads couldn't be checked",
+        "note briefly in plain english that linked threads could not be checked",
         "without robotic bracket tags, caveman shorthand, technical jargon, or a recap of completed work",
     ] {
         assert!(
@@ -2627,6 +2631,25 @@ fn orchestrator_skill_contract() {
     assert!(layout.contains("t3-primitives-and-templates.md"));
     assert!(layout.contains("integration-and-verification.md"));
     assert!(layout.contains("compounding-intelligence.md"));
+}
+
+#[test]
+fn asd_ste100_output_contract_and_child_propagation() {
+    let orch = read_skill("ds-orchestrator", "SKILL.md");
+    assert!(
+        orch.contains("ASD-STE100") && !orch.contains("couldn't"),
+        "ds-orchestrator SKILL.md must require ASD-STE100 and avoid contractions"
+    );
+    let tpl = read(&skills_dir().join("ds-orchestrator/references/t3-primitives-and-templates.md"));
+    assert!(
+        tpl.contains("Output style: strict ASD-STE100") && !tpl.contains("couldn't"),
+        "Child Spawn Brief must propagate strict ASD-STE100 automatically"
+    );
+    let settle = read_skill("ds-settle-check", "SKILL.md");
+    assert!(
+        settle.contains("ASD-STE100") && !settle.contains("You're") && !settle.contains("that's"),
+        "ds-settle-check must require ASD-STE100 without contractions"
+    );
 }
 
 #[test]
@@ -3017,15 +3040,15 @@ fn settle_check_skill_contract() {
         "read-only",
         "exact thread id, title, project, and workspace",
         "never fuzzy-match or touch unrelated threads",
-        "note briefly in plain english that linked threads couldn't be checked",
+        "note briefly in plain english that linked threads could not be checked",
         "git status",
         "rather than trusting prior summaries",
         "all optional, nice-to-have, and previously suggested items",
         "without asking for confirmation or pausing",
         "100% of items (required, optional, and human)",
         "robotic bracket tags (no `[thread] [required | blocked]`), caveman shorthand, technical jargon",
-        "everything across this thread and its linked threads is finished and verified. you're good to settle this thread.",
-        "list each remaining item as a **short, plain-english bullet**",
+        "all work across this thread and linked threads is complete and verified. you can settle this thread.",
+        "list each remaining item as a **short plain-english bullet**",
     ] {
         assert!(
             lower.contains(required),
