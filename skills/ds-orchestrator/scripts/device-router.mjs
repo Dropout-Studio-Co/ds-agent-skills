@@ -2,7 +2,8 @@
 import fs from "node:fs";
 import path from "node:path";
 
-const PRE_PRUNE_GB = 30, FLOOR_GB = 15, LOCAL_CAP = 2, BASE_CAP = 2, MAX_CAP = 3;
+const PRE_PRUNE_GB = 30, FLOOR_GB = 15, LOCAL_CAP = 2, REMOTE_MIN = 1, REMOTE_MAX = 4, UNKNOWN_CAP = 2;
+const CPU_CEIL = 85, RAM_FLOOR_GB = 4, DEFAULT_COOLDOWN_SEC = 15;
 const UI_RE = /\b(ui|browser|playwright|visual|lighthouse|screenshot|css|a11y|responsive|frontend)\b/i;
 const arg = (a, f, d = "") => { const i = a.indexOf(f); return i >= 0 && i + 1 < a.length ? a[i + 1] : d; };
 const readJson = (r) => !r ? {} : (r.trim()[0] === "{" || r.trim()[0] === "[" ? JSON.parse(r) : JSON.parse(fs.readFileSync(r, "utf8")));
@@ -18,13 +19,6 @@ function loadMetrics(p) {
   if (!p || !fs.existsSync(p)) return { schema_version: 1, runs: [] };
   try { const d = JSON.parse(fs.readFileSync(p, "utf8")); return { schema_version: 1, runs: Array.isArray(d.runs) ? d.runs : [] }; }
   catch { return { schema_version: 1, runs: [] }; }
-}
-
-function median(ns) {
-  const s = ns.filter((n) => typeof n === "number" && Number.isFinite(n)).sort((a, b) => a - b);
-  if (!s.length) return 0;
-  const m = Math.floor(s.length / 2);
-  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 }
 
 function segmentStats(runs, hostId) {
@@ -43,22 +37,37 @@ function segmentStats(runs, hostId) {
   }]));
 }
 
-function evaluateCap(metrics, hostId) {
-  const runs = (metrics.runs || []).filter((r) => r.host_id === hostId && (r.task_class || "bulk_backend") === "bulk_backend");
-  const basePre = median(runs.filter((r) => Number(r.concurrent_writers || 1) === 1 && r.pre_push_test_sec > 0).map((r) => Number(r.pre_push_test_sec)));
-  const recent = runs.filter((r) => Number(r.concurrent_writers || 1) >= 2).slice(-5);
-  const regressed = recent.some((r) => Boolean(r.io_failure) || Number(r.disk_busy_pct ?? -1) >= 85 || Number(r.disk_queue_len ?? -1) > 4 || (basePre > 0 && Number(r.pre_push_test_sec || 0) > basePre * 1.25));
-  const verified = recent.filter((r) => {
-    const b = Number(r.disk_busy_pct ?? -1), q = Number(r.disk_queue_len ?? -1);
-    return b >= 0 && q >= 0 && !r.io_failure && r.passed_first_pass && b < 80 && q <= 2 && (basePre <= 0 || Number(r.pre_push_test_sec || 0) <= basePre * 1.25);
-  });
-  const promoted = !regressed && verified.length >= 3;
-  return {
-    host_id: hostId, effective_max_writers: promoted ? MAX_CAP : BASE_CAP, promotion_eligible: promoted,
-    verified_multi_writer_runs: verified.length, baseline_pre_push_sec: basePre || null,
-    reason: regressed ? "io_or_prepush_regression_hold_2" : promoted ? "verified_multi_writer_io_ok_promote_3" : "need_3_verified_multi_writer_runs",
-    segmented_stats: segmentStats(metrics.runs || [], hostId),
-  };
+function evaluateDynamicCap(host, metrics) {
+  const active = Number(host.active_writers || 0);
+  const cpu = host.cpu_pct === undefined || host.cpu_pct === null ? -1 : Number(host.cpu_pct);
+  const ram = host.free_ram_gb === undefined || host.free_ram_gb === null ? -1 : Number(host.free_ram_gb);
+  const df = host.disk_free_gb === undefined || host.disk_free_gb === null ? -1 : Number(host.disk_free_gb);
+  const dio = String(host.disk_io_state || "UNKNOWN").toUpperCase();
+  const cooldown = Number(host.admission_cooldown_sec ?? DEFAULT_COOLDOWN_SEC);
+  const sinceLaunch = host.seconds_since_last_launch === undefined ? 999 : Number(host.seconds_since_last_launch);
+  const pruneReq = df >= 0 && df < PRE_PRUNE_GB;
+
+  if (df >= 0 && df < FLOOR_GB) return { cap: 0, backpressure: true, prune_required: true, reason: "disk_floor_blocked" };
+  if (dio === "RED") return { cap: 0, backpressure: true, prune_required: pruneReq, reason: "disk_io_red" };
+  if (cpu >= CPU_CEIL) return { cap: 0, backpressure: true, prune_required: pruneReq, reason: "cpu_ceiling_breached" };
+  if (ram >= 0 && ram < RAM_FLOOR_GB) return { cap: 0, backpressure: true, prune_required: pruneReq, reason: "free_ram_floor_breached" };
+
+  const telemetryUnknown = cpu < 0 || ram < 0 || df < 0 || dio === "UNKNOWN";
+  if (telemetryUnknown) {
+    return { cap: UNKNOWN_CAP, backpressure: active >= UNKNOWN_CAP, prune_required: pruneReq, reason: "unknown_telemetry_failsafe_2" };
+  }
+
+  const recent = (metrics.runs || []).filter((x) => x.host_id === host.id).slice(-3);
+  const ioReg = recent.some((x) => Boolean(x.io_failure));
+  if (ioReg || dio === "YELLOW" || cpu >= 70 || ram < 6) {
+    const cap = Math.max(REMOTE_MIN, Math.min(2, active));
+    return { cap: Math.max(2, cap), backpressure: active >= 2, prune_required: pruneReq, reason: ioReg ? "recent_io_failure_hold_2" : "pressure_caution_hold_2" };
+  }
+  if (active >= 2 && sinceLaunch < cooldown) {
+    return { cap: active, backpressure: true, prune_required: pruneReq, reason: "admission_hysteresis_hold" };
+  }
+  const nextCap = Math.min(REMOTE_MAX, Math.max(REMOTE_MIN, active + 1));
+  return { cap: REMOTE_MAX, target_admit: nextCap, backpressure: active >= REMOTE_MAX, prune_required: pruneReq, reason: "dynamic_pressure_green_scale_up" };
 }
 
 function classifyTask(input) {
@@ -82,12 +91,16 @@ function selectHost(input, metrics) {
   }
   for (const r of input.remote_hosts || []) {
     if (!r.reachable) { skipped.push({ id: r.id, reason: "unreachable" }); continue; }
-    const df = Number(r.disk_free_gb ?? -1), pruneReq = df >= 0 && df < PRE_PRUNE_GB;
-    if (df >= 0 && df < FLOOR_GB) { skipped.push({ id: r.id, reason: "disk_floor_blocked", prune_required: true }); continue; }
-    if (String(r.disk_io_state || "GREEN").toUpperCase() === "RED") { skipped.push({ id: r.id, reason: "disk_io_red" }); continue; }
-    const cap = evaluateCap(metrics, r.id).effective_max_writers;
-    if (Number(r.active_writers || 0) >= cap) { skipped.push({ id: r.id, reason: "remote_writer_cap_reached", cap }); continue; }
-    return { selected_host: r.id, fallback_used: false, task_class: taskClass, effective_max_writers: cap, prune_required: pruneReq, action: pruneReq ? "prune_then_dispatch" : "dispatch", skipped };
+    const ev = evaluateDynamicCap(r, metrics);
+    if (ev.backpressure || Number(r.active_writers || 0) >= ev.cap) {
+      skipped.push({ id: r.id, reason: ev.reason, cap: ev.cap, prune_required: ev.prune_required });
+      continue;
+    }
+    return {
+      selected_host: r.id, fallback_used: false, task_class: taskClass,
+      effective_max_writers: ev.cap, scale_reason: ev.reason, prune_required: ev.prune_required,
+      action: ev.prune_required ? "prune_then_dispatch" : "dispatch", skipped,
+    };
   }
   return {
     selected_host: localAvail ? local.id : null, fallback_used: true, task_class: taskClass,
@@ -143,9 +156,10 @@ if (cmd === "select-host") {
   const run = readJson(arg(rest, "--json")), m = loadMetrics(mf);
   m.runs.push({ ...run, ts: run.ts || new Date().toISOString() });
   atomicWrite(mf, m);
-  console.log(JSON.stringify(evaluateCap(m, run.host_id)));
+  console.log(JSON.stringify({ host_id: run.host_id, segmented_stats: segmentStats(m.runs, run.host_id) }));
 } else if (cmd === "evaluate-cap") {
-  console.log(JSON.stringify(evaluateCap(loadMetrics(mf), arg(rest, "--host"))));
+  const host = readJson(arg(rest, "--host-json") || JSON.stringify({ id: arg(rest, "--host") }));
+  console.log(JSON.stringify({ host_id: host.id, ...evaluateDynamicCap(host, loadMetrics(mf)), segmented_stats: segmentStats(loadMetrics(mf).runs, host.id) }));
 } else if (cmd === "prune-plan") {
   console.log(JSON.stringify(prunePlan(readJson(arg(rest, "--input")), arg(rest, "--lock-file"), Number(arg(rest, "--stale-lock-sec", "600")))));
 } else if (cmd === "prune-unlock") {

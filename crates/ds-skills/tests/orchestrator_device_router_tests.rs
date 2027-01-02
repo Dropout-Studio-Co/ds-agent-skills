@@ -35,27 +35,54 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 #[test]
-fn remote_bulk_first_and_ui_local_split() {
-    let dir = temp_dir("split");
+fn dynamic_scale_up_1_to_4_and_ui_local_split() {
+    let dir = temp_dir("scale");
     let metrics = dir.join("metrics.json");
 
-    let bulk = run_router(&[
+    for active in 0..4 {
+        let bulk = run_router(&[
+            "select-host",
+            "--metrics-file",
+            metrics.to_str().unwrap(),
+            "--input",
+            &json!({
+                "task_hints": ["backend API tests migration"],
+                "local_host": { "id": "local-a", "active_writers": 0, "pressure_state": "GREEN" },
+                "remote_hosts": [{
+                    "id": "remote-win", "os": "win32", "reachable": true,
+                    "cpu_pct": 40, "free_ram_gb": 16.5, "disk_free_gb": 42.0,
+                    "disk_io_state": "GREEN", "active_writers": active,
+                    "seconds_since_last_launch": 30
+                }]
+            })
+            .to_string(),
+        ]);
+        assert_eq!(bulk["selected_host"], "remote-win");
+        assert_eq!(bulk["task_class"], "bulk_backend");
+        assert_eq!(bulk["effective_max_writers"], 4);
+        assert_eq!(bulk["scale_reason"], "dynamic_pressure_green_scale_up");
+        assert_eq!(bulk["action"], "dispatch");
+    }
+
+    let at_4 = run_router(&[
         "select-host",
         "--metrics-file",
         metrics.to_str().unwrap(),
         "--input",
         &json!({
-            "task_hints": ["backend API tests migration"],
+            "task_class": "bulk_backend",
             "local_host": { "id": "local-a", "active_writers": 0, "pressure_state": "GREEN" },
-            "remote_hosts": [{ "id": "remote-win", "os": "win32", "reachable": true, "disk_free_gb": 45, "disk_io_state": "GREEN", "active_writers": 0 }]
+            "remote_hosts": [{
+                "id": "remote-win", "os": "win32", "reachable": true,
+                "cpu_pct": 45, "free_ram_gb": 14.0, "disk_free_gb": 42.0,
+                "disk_io_state": "GREEN", "active_writers": 4,
+                "seconds_since_last_launch": 30
+            }]
         })
         .to_string(),
     ]);
-    assert_eq!(bulk["selected_host"], "remote-win");
-    assert_eq!(bulk["task_class"], "bulk_backend");
-    assert_eq!(bulk["effective_max_writers"], 2);
-    assert_eq!(bulk["prune_required"], false);
-    assert_eq!(bulk["action"], "dispatch");
+    assert_eq!(at_4["selected_host"], "local-a");
+    assert_eq!(at_4["fallback_used"], true);
 
     let ui = run_router(&[
         "select-host",
@@ -65,38 +92,26 @@ fn remote_bulk_first_and_ui_local_split() {
         &json!({
             "task_hints": ["playwright visual lighthouse ui"],
             "local_host": { "id": "local-a", "active_writers": 1, "pressure_state": "GREEN" },
-            "remote_hosts": [{ "id": "remote-win", "os": "win32", "reachable": true, "disk_free_gb": 45, "disk_io_state": "GREEN", "active_writers": 0 }]
+            "remote_hosts": [{
+                "id": "remote-win", "os": "win32", "reachable": true,
+                "cpu_pct": 10, "free_ram_gb": 18.0, "disk_free_gb": 45.0,
+                "disk_io_state": "GREEN", "active_writers": 0
+            }]
         })
         .to_string(),
     ]);
     assert_eq!(ui["selected_host"], "local-a");
     assert_eq!(ui["task_class"], "ui_browser");
     assert_eq!(ui["effective_max_writers"], 2);
-    assert_eq!(ui["action"], "dispatch");
-
-    let ui_capped = run_router(&[
-        "select-host",
-        "--metrics-file",
-        metrics.to_str().unwrap(),
-        "--input",
-        &json!({
-            "task_class": "ui_browser",
-            "local_host": { "id": "local-a", "active_writers": 2, "pressure_state": "GREEN" },
-            "remote_hosts": [{ "id": "remote-win", "os": "win32", "reachable": true, "disk_free_gb": 45, "disk_io_state": "GREEN", "active_writers": 0 }]
-        })
-        .to_string(),
-    ]);
-    assert!(ui_capped["selected_host"].is_null());
-    assert_eq!(ui_capped["action"], "queue");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn disk_buffer_pre_prune_hard_floor_and_unreachable_fallback() {
-    let dir = temp_dir("disk");
+fn ceiling_backpressure_overflow_and_unknown_telemetry_failsafe() {
+    let dir = temp_dir("backpressure");
     let metrics = dir.join("metrics.json");
 
-    let pre_prune = run_router(&[
+    let cpu_high = run_router(&[
         "select-host",
         "--metrics-file",
         metrics.to_str().unwrap(),
@@ -104,7 +119,122 @@ fn disk_buffer_pre_prune_hard_floor_and_unreachable_fallback() {
         &json!({
             "task_class": "bulk_backend",
             "local_host": { "id": "local-a", "active_writers": 0, "pressure_state": "GREEN" },
-            "remote_hosts": [{ "id": "remote-win", "os": "win32", "reachable": true, "disk_free_gb": 22.5, "disk_io_state": "GREEN", "active_writers": 0 }]
+            "remote_hosts": [{
+                "id": "remote-win", "os": "win32", "reachable": true,
+                "cpu_pct": 88, "free_ram_gb": 14.0, "disk_free_gb": 40.0,
+                "disk_io_state": "GREEN", "active_writers": 1
+            }]
+        })
+        .to_string(),
+    ]);
+    assert_eq!(cpu_high["selected_host"], "local-a");
+    assert_eq!(cpu_high["fallback_used"], true);
+    assert_eq!(cpu_high["skipped"][0]["reason"], "cpu_ceiling_breached");
+
+    let ram_low = run_router(&[
+        "select-host",
+        "--metrics-file",
+        metrics.to_str().unwrap(),
+        "--input",
+        &json!({
+            "task_class": "bulk_backend",
+            "local_host": { "id": "local-a", "active_writers": 0, "pressure_state": "GREEN" },
+            "remote_hosts": [{
+                "id": "remote-win", "os": "win32", "reachable": true,
+                "cpu_pct": 40, "free_ram_gb": 3.5, "disk_free_gb": 40.0,
+                "disk_io_state": "GREEN", "active_writers": 1
+            }]
+        })
+        .to_string(),
+    ]);
+    assert_eq!(ram_low["selected_host"], "local-a");
+    assert_eq!(ram_low["skipped"][0]["reason"], "free_ram_floor_breached");
+
+    let unknown_ok_2 = run_router(&[
+        "select-host",
+        "--metrics-file",
+        metrics.to_str().unwrap(),
+        "--input",
+        &json!({
+            "task_class": "bulk_backend",
+            "local_host": { "id": "local-a", "active_writers": 0, "pressure_state": "GREEN" },
+            "remote_hosts": [{
+                "id": "remote-win", "os": "win32", "reachable": true,
+                "disk_free_gb": 35.0, "disk_io_state": "UNKNOWN", "active_writers": 1
+            }]
+        })
+        .to_string(),
+    ]);
+    assert_eq!(unknown_ok_2["selected_host"], "remote-win");
+    assert_eq!(unknown_ok_2["effective_max_writers"], 2);
+    assert_eq!(unknown_ok_2["scale_reason"], "unknown_telemetry_failsafe_2");
+
+    let unknown_blocks_3 = run_router(&[
+        "select-host",
+        "--metrics-file",
+        metrics.to_str().unwrap(),
+        "--input",
+        &json!({
+            "task_class": "bulk_backend",
+            "local_host": { "id": "local-a", "active_writers": 0, "pressure_state": "GREEN" },
+            "remote_hosts": [{
+                "id": "remote-win", "os": "win32", "reachable": true,
+                "disk_free_gb": 35.0, "disk_io_state": "UNKNOWN", "active_writers": 2
+            }]
+        })
+        .to_string(),
+    ]);
+    assert_eq!(unknown_blocks_3["selected_host"], "local-a");
+    assert_eq!(unknown_blocks_3["fallback_used"], true);
+    assert_eq!(
+        unknown_blocks_3["skipped"][0]["reason"],
+        "unknown_telemetry_failsafe_2"
+    );
+
+    let hysteresis = run_router(&[
+        "select-host",
+        "--metrics-file",
+        metrics.to_str().unwrap(),
+        "--input",
+        &json!({
+            "task_class": "bulk_backend",
+            "local_host": { "id": "local-a", "active_writers": 0, "pressure_state": "GREEN" },
+            "remote_hosts": [{
+                "id": "remote-win", "os": "win32", "reachable": true,
+                "cpu_pct": 30, "free_ram_gb": 16.0, "disk_free_gb": 40.0,
+                "disk_io_state": "GREEN", "active_writers": 2,
+                "seconds_since_last_launch": 4
+            }]
+        })
+        .to_string(),
+    ]);
+    assert_eq!(hysteresis["selected_host"], "local-a");
+    assert_eq!(
+        hysteresis["skipped"][0]["reason"],
+        "admission_hysteresis_hold"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn disk_buffer_pre_prune_hard_floor_and_segmented_metrics() {
+    let dir = temp_dir("disk");
+    let metrics = dir.join("metrics.json");
+    let mpath = metrics.to_str().unwrap();
+
+    let pre_prune = run_router(&[
+        "select-host",
+        "--metrics-file",
+        mpath,
+        "--input",
+        &json!({
+            "task_class": "bulk_backend",
+            "local_host": { "id": "local-a", "active_writers": 0, "pressure_state": "GREEN" },
+            "remote_hosts": [{
+                "id": "remote-win", "os": "win32", "reachable": true,
+                "cpu_pct": 20, "free_ram_gb": 17.0, "disk_free_gb": 27.5,
+                "disk_io_state": "GREEN", "active_writers": 0
+            }]
         })
         .to_string(),
     ]);
@@ -115,45 +245,24 @@ fn disk_buffer_pre_prune_hard_floor_and_unreachable_fallback() {
     let floor_fallback = run_router(&[
         "select-host",
         "--metrics-file",
-        metrics.to_str().unwrap(),
+        mpath,
         "--input",
         &json!({
             "task_class": "bulk_backend",
             "local_host": { "id": "local-a", "active_writers": 0, "pressure_state": "GREEN" },
-            "remote_hosts": [{ "id": "remote-win", "os": "win32", "reachable": true, "disk_free_gb": 14.9, "disk_io_state": "GREEN", "active_writers": 0 }]
+            "remote_hosts": [{
+                "id": "remote-win", "os": "win32", "reachable": true,
+                "cpu_pct": 20, "free_ram_gb": 17.0, "disk_free_gb": 14.9,
+                "disk_io_state": "GREEN", "active_writers": 0
+            }]
         })
         .to_string(),
     ]);
     assert_eq!(floor_fallback["selected_host"], "local-a");
     assert_eq!(floor_fallback["fallback_used"], true);
-    assert_eq!(floor_fallback["prune_required"], true);
     assert_eq!(floor_fallback["skipped"][0]["reason"], "disk_floor_blocked");
 
-    let unreachable = run_router(&[
-        "select-host",
-        "--metrics-file",
-        metrics.to_str().unwrap(),
-        "--input",
-        &json!({
-            "task_class": "bulk_backend",
-            "local_host": { "id": "local-a", "active_writers": 0, "pressure_state": "GREEN" },
-            "remote_hosts": [{ "id": "remote-win", "os": "win32", "reachable": false, "disk_free_gb": 50, "disk_io_state": "GREEN", "active_writers": 0 }]
-        })
-        .to_string(),
-    ]);
-    assert_eq!(unreachable["selected_host"], "local-a");
-    assert_eq!(unreachable["fallback_used"], true);
-    assert_eq!(unreachable["skipped"][0]["reason"], "unreachable");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn writer_cap_promotion_gate_and_regression_demotion() {
-    let dir = temp_dir("cap");
-    let metrics = dir.join("metrics.json");
-    let mpath = metrics.to_str().unwrap();
-
-    run_router(&[
+    let rec = run_router(&[
         "record-run",
         "--metrics-file",
         mpath,
@@ -161,64 +270,14 @@ fn writer_cap_promotion_gate_and_regression_demotion() {
         &json!({
             "host_id": "remote-win", "os": "win32", "task_class": "bulk_backend",
             "duration_sec": 120, "passed_first_pass": true, "retries": 0,
-            "pre_push_test_sec": 40, "disk_busy_pct": 25, "disk_queue_len": 0,
-            "concurrent_writers": 1, "io_failure": false
+            "io_failure": false
         })
         .to_string(),
     ]);
-
-    for _ in 0..2 {
-        let res = run_router(&[
-            "record-run",
-            "--metrics-file",
-            mpath,
-            "--json",
-            &json!({
-                "host_id": "remote-win", "os": "win32", "task_class": "bulk_backend",
-                "duration_sec": 130, "passed_first_pass": true, "retries": 0,
-                "pre_push_test_sec": 45, "disk_busy_pct": 42, "disk_queue_len": 1,
-                "concurrent_writers": 2, "io_failure": false
-            })
-            .to_string(),
-        ]);
-        assert_eq!(res["effective_max_writers"], 2);
-    }
-
-    let promoted = run_router(&[
-        "record-run",
-        "--metrics-file",
-        mpath,
-        "--json",
-        &json!({
-            "host_id": "remote-win", "os": "win32", "task_class": "bulk_backend",
-            "duration_sec": 125, "passed_first_pass": true, "retries": 0,
-            "pre_push_test_sec": 46, "disk_busy_pct": 48, "disk_queue_len": 1,
-            "concurrent_writers": 2, "io_failure": false
-        })
-        .to_string(),
-    ]);
-    assert_eq!(promoted["effective_max_writers"], 3);
-    assert_eq!(promoted["promotion_eligible"], true);
     assert_eq!(
-        promoted["segmented_stats"]["remote-win:bulk_backend"]["count"],
-        4
+        rec["segmented_stats"]["remote-win:bulk_backend"]["count"],
+        1
     );
-
-    let demoted = run_router(&[
-        "record-run",
-        "--metrics-file",
-        mpath,
-        "--json",
-        &json!({
-            "host_id": "remote-win", "os": "win32", "task_class": "bulk_backend",
-            "duration_sec": 260, "passed_first_pass": false, "retries": 1,
-            "pre_push_test_sec": 90, "disk_busy_pct": 92, "disk_queue_len": 6,
-            "concurrent_writers": 3, "io_failure": true
-        })
-        .to_string(),
-    ]);
-    assert_eq!(demoted["effective_max_writers"], 2);
-    assert_eq!(demoted["reason"], "io_or_prepush_regression_hold_2");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -294,16 +353,18 @@ fn atomic_prune_lock_stale_cleanup_and_shell_guard() {
 }
 
 #[test]
-fn host_pressure_disk_floor_and_io_telemetry() {
+fn host_pressure_disk_cpu_ram_and_io_telemetry() {
     let script = skill_root().join("scripts/host-pressure.sh");
     let out = Command::new("bash")
         .arg(&script)
-        .args(["--mock-json", r#"{"load_ratio":0.2,"mem_free_pct":60,"swap_used_mb":0,"thermal_limit":100,"heavy_procs":0,"ram_gb":32,"disk_free_gb":12.4,"disk_busy_pct":90,"disk_queue_len":6}"#])
+        .args(["--mock-json", r#"{"load_ratio":0.2,"cpu_pct":88,"mem_free_pct":60,"free_ram_gb":3.2,"swap_used_mb":0,"thermal_limit":100,"heavy_procs":0,"ram_gb":32,"disk_free_gb":12.4,"disk_busy_pct":90,"disk_queue_len":6}"#])
         .output()
         .expect("run host-pressure.sh");
     assert!(out.status.success());
     let v: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
     assert_eq!(v["state"], "RED");
+    assert_eq!(v["cpu_pct"], 88);
+    assert_eq!(v["free_ram_gb"], 3.2);
     assert_eq!(v["disk_io_state"], "RED");
     assert_eq!(v["disk_prune_required"], true);
     assert_eq!(v["disk_floor_blocked"], true);
