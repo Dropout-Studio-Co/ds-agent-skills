@@ -1647,12 +1647,15 @@ fn orchestrator_skill_contract() {
             "references/compounding-intelligence.md",
             "references/integration-and-verification.md",
             "references/priority-queue-schema.json",
+            "references/rollover-state-schema.json",
             "references/t3-primitives-and-templates.md",
+            "references/thread-rollover.md",
             "scripts/conflict-guard.mjs",
             "scripts/host-pressure.sh",
             "scripts/priority-queue.mjs",
+            "scripts/rollover-manager.mjs",
         ],
-        "the skill ships SKILL.md, the four reference files, and the three scripts"
+        "the skill ships SKILL.md, the six reference files, and the four scripts"
     );
 
     assert!(
@@ -1699,9 +1702,38 @@ fn orchestrator_skill_contract() {
         );
     }
 
+    let rollover_schema_val: Value =
+        serde_json::from_str(&read(&root.join("references/rollover-state-schema.json")))
+            .expect("rollover-state-schema.json must be valid JSON");
+    assert_eq!(
+        rollover_schema_val["properties"]["schema_version"]["const"],
+        serde_json::json!(1)
+    );
+    let rollover_schema_text = rollover_schema_val.to_string();
+    for required in [
+        "owner_thread_id",
+        "state_checksum",
+        "active_decisions_and_constraints",
+        "active_child_threads_local_and_multi_device",
+        "pending_callbacks",
+        "git_worktrees_and_diffs",
+        "active_temp_artifact_leases",
+        "queued_prompts_and_priority_order",
+        "settle_gates",
+    ] {
+        assert!(
+            rollover_schema_text.contains(required),
+            "rollover-state-schema.json must define {required}"
+        );
+    }
+
     let import_re =
         Regex::new(r#"(?m)^\s*import\b.*from\s+["']([^"']+)["']"#).expect("import regex");
-    for script_name in ["scripts/priority-queue.mjs", "scripts/conflict-guard.mjs"] {
+    for script_name in [
+        "scripts/priority-queue.mjs",
+        "scripts/conflict-guard.mjs",
+        "scripts/rollover-manager.mjs",
+    ] {
         let sp = root.join(script_name);
         let src = read(&sp);
         assert!(
@@ -2542,6 +2574,36 @@ fn orchestrator_skill_contract() {
         );
     }
 
+    // Zero-touch lossless ORCHESTRATOR thread rollover contract.
+    let rollover_doc = read(&root.join("references/thread-rollover.md")).to_lowercase();
+    let rollover_haystack = format!("{lower}\n{rollover_doc}");
+    for required in [
+        "scripts/rollover-manager.mjs",
+        "references/rollover-state-schema.json",
+        "references/thread-rollover.md",
+        "owner_thread_id",
+        "state_checksum",
+        "active_decisions_and_constraints",
+        "active_child_threads_local_and_multi_device",
+        "pending_callbacks",
+        "git_worktrees_and_diffs",
+        "active_temp_artifact_leases",
+        "queued_prompts_and_priority_order",
+        "settle_gates",
+        "verify-parity",
+        "check-trigger",
+        "lock-acquire",
+        "build-handoff",
+        "orchestrator [archived <timestamp>]",
+        "silent read-only drain mode",
+        "<= 15k",
+    ] {
+        assert!(
+            rollover_haystack.contains(required),
+            "ds-orchestrator must define rollover contract term: {required}"
+        );
+    }
+
     // AGENTS.md Layout registration.
     let agents_text = read(&repo.join("AGENTS.md"));
     let layout = agents_text
@@ -2556,8 +2618,12 @@ fn orchestrator_skill_contract() {
     assert!(layout.contains("host-pressure.sh"));
     assert!(layout.contains("priority-queue.mjs"));
     assert!(layout.contains("conflict-guard.mjs"));
+    assert!(layout.contains("rollover-manager.mjs"));
     assert!(layout.contains("priority-queue-schema.json"));
+    assert!(layout.contains("rollover-state-schema.json"));
+    assert!(layout.contains("thread-rollover.md"));
     assert!(layout.contains("orchestrator_scheduler_tests.rs"));
+    assert!(layout.contains("orchestrator_rollover_tests.rs"));
     assert!(layout.contains("t3-primitives-and-templates.md"));
     assert!(layout.contains("integration-and-verification.md"));
     assert!(layout.contains("compounding-intelligence.md"));
