@@ -1651,11 +1651,13 @@ fn orchestrator_skill_contract() {
             "references/t3-primitives-and-templates.md",
             "references/thread-rollover.md",
             "scripts/conflict-guard.mjs",
+            "scripts/device-router.mjs",
             "scripts/host-pressure.sh",
             "scripts/priority-queue.mjs",
+            "scripts/rollover-hook.mjs",
             "scripts/rollover-manager.mjs",
         ],
-        "the skill ships SKILL.md, the six reference files, and the four scripts"
+        "the skill ships SKILL.md, the six reference files, and the six scripts"
     );
 
     assert!(
@@ -1732,6 +1734,8 @@ fn orchestrator_skill_contract() {
     for script_name in [
         "scripts/priority-queue.mjs",
         "scripts/conflict-guard.mjs",
+        "scripts/device-router.mjs",
+        "scripts/rollover-hook.mjs",
         "scripts/rollover-manager.mjs",
     ] {
         let sp = root.join(script_name);

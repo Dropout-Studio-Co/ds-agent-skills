@@ -94,7 +94,7 @@ Dependencies: <workstreams that must integrate before this one>
 Verification command: <exact command and expected exit code>
 Acceptance commands: <exact commands and expected exit codes>
 Documentation version: <manifest/lockfile pinned version or doc-drift audit scope>
-Runtime hygiene: <frozen install, isolated port and database, .worktreeinclude settings>
+Runtime hygiene: <frozen install, isolated port and database, .worktreeinclude settings; on Windows avoid raw &&/||/export/rm -rf in PowerShell 5.1 — use Git Bash or separate statements with $LASTEXITCODE checks, verified via scripts/device-router.mjs check-shell>
 Stop conditions: <circuit breakers and human-only boundary>
 Reporting: <proof-first fields: raw commands, exit codes, changed paths, evidence files>
 Learning signals: <verified root causes, test/harness gaps, repeated friction, routing misses, or proven wins for parent synthesis>
