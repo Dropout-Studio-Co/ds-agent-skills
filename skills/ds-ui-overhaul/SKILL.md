@@ -16,7 +16,7 @@ reconcile their advice with the repository.
 Resolve conflicts in this order: explicit user instruction > repository `AGENTS.md`/`CLAUDE.md` or
 equivalent > accepted product requirements > canonical design-system and component contracts > repository
 `DESIGN.md` > existing intentional product identity and patterns > this skill > the machine-required UI
-skills (`ds-responsive`, `frontend-design`, `swiss-design`, `apple-design`) > other installed specialists >
+skills (`ds-responsive`, `gemini-frontend-design`, `swiss-design`, `apple-design`) > other installed specialists >
 generic design conventions.
 
 External skills never override project architecture, brand, design system, accepted direction, or safety
@@ -57,7 +57,7 @@ Unless a newer repository authority says otherwise:
 
 ## Required and specialist skills
 
-Read `ds-responsive`, `frontend-design`, `swiss-design`, and `apple-design` on every run — mandatory by
+Read `ds-responsive`, `gemini-frontend-design`, `swiss-design`, and `apple-design` on every run — mandatory by
 machine policy, never optional lenses. Read each installed skill directly from
 `~/.agents/skills/<name>/SKILL.md` by path so specialists with `disable-model-invocation: true` (such as
 `review-animations`) or skills omitted from a truncated index (such as `modern-web-guidance`) still load. If
@@ -93,7 +93,7 @@ continue with installed skills and native verification.
    (browser, simulator/emulator, desktop window, TV emulator/device); source-only judgments are
    insufficient for visual work.
 3. **Focused passes**, each reading only the specialist it needs:
-   - *Design craft* (`frontend-design`, `swiss-design`, `apple-design`): layout, hierarchy, spacing,
+   - *Design craft* (`gemini-frontend-design`, `swiss-design`, `apple-design`): layout, hierarchy, spacing,
      typography, visual consistency, components, states, interaction feedback, navigation, forms/inputs,
      information architecture — translated into the project's existing design language and ergonomics.
    - *Adaptive/responsive* (`ds-responsive` + `references/platforms.md`; `modern-web-guidance` on web):
@@ -101,11 +101,11 @@ continue with installed skills and native verification.
    - *Accessibility* (`ds-responsive`, `swiss-design`): platform semantics and assistive access, focus and
      traversal order, dialogs, forms/errors, contrast, reduced motion, target sizes. Automated checks never
      replace manual interaction evidence.
-   - *Resilience* (`frontend-design`; `modern-web-guidance` on web): loading, empty, error, success,
+   - *Resilience* (`gemini-frontend-design`; `modern-web-guidance` on web): loading, empty, error, success,
      offline/network failure, extreme content, long labels, large datasets, permissions, repeated
      submissions, unusual Unicode, currencies/dates, localization/RTL, zoom, and OS text scaling.
    - *Component and design-system reuse* (the repository's component specialist or native/desktop/TV toolkit
-     conventions, plus `frontend-design`/`swiss-design`): prefer existing primitives and fix systemic root
+     conventions, plus `gemini-frontend-design`/`swiss-design`): prefer existing primitives and fix systemic root
      causes; avoid hand-rolled duplicates and new UI frameworks.
    - *Motion* (`improve-animations`, `find-animation-opportunities`, `animation-vocabulary`, `animate`,
      `apple-design`): treat `improve-animations` as read-only when it declares an audit contract. Enforce
