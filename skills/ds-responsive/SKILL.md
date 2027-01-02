@@ -20,7 +20,7 @@ target minimums, performance signals, or verification matrices.
   layout, accessibility, and HIG/TV guidelines) plus installed `modern-web-guidance` for client HTML/CSS/JS and
   `svelte-code-writer` when Svelte is used; consult relevant passages only.
 - Project-authoritative colors, type roles, tokens, APIs, media, motion, and ownership take precedence over skill examples.
-  Where required, keep `swiss-design` as the structural baseline alongside `frontend-design` and `apple-design`, adopting
+  Where required, keep `swiss-design` as the structural baseline alongside `gemini-frontend-design` and `apple-design`, adopting
   `swiss-design`'s grid and typographic discipline without importing `swiss-design`'s example font/palette, twelve-track grid,
   device prefixes, or nonbreaking value/unit pairs. Ground and critique a task-sized color/type/layout/interaction plan; a
   behavior fix preserves the existing design.
