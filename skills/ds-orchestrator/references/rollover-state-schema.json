@@ -1,0 +1,184 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rollover-state-schema.json",
+  "title": "Orchestrator Zero-Touch Rollover Durable State",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "generation",
+    "updated_at",
+    "rollover_status",
+    "owner_thread_id",
+    "state_checksum",
+    "active_decisions_and_constraints",
+    "active_child_threads_local_and_multi_device",
+    "pending_callbacks",
+    "git_worktrees_and_diffs",
+    "active_temp_artifact_leases",
+    "queued_prompts_and_priority_order",
+    "settle_gates"
+  ],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "generation": { "type": "integer", "minimum": 0 },
+    "updated_at": { "type": "string", "minLength": 1 },
+    "last_rollover_at": { "type": ["string", "null"] },
+    "rollover_status": {
+      "type": "string",
+      "enum": ["active", "draining", "handing_off", "rolled_over"]
+    },
+    "owner_thread_id": { "type": "string", "minLength": 1 },
+    "state_checksum": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "active_decisions_and_constraints": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "summary", "scope"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "summary": { "type": "string", "minLength": 1 },
+          "rationale": { "type": "string" },
+          "scope": { "type": "string", "minLength": 1 },
+          "recorded_at": { "type": "string" }
+        }
+      }
+    },
+    "active_child_threads_local_and_multi_device": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["thread_id", "title", "environment_id", "project_id", "status"],
+        "properties": {
+          "thread_id": { "type": "string", "minLength": 1 },
+          "title": { "type": "string", "minLength": 1 },
+          "environment_id": { "type": "string", "minLength": 1 },
+          "project_id": { "type": "string", "minLength": 1 },
+          "branch": { "type": ["string", "null"] },
+          "worktree_path": { "type": ["string", "null"] },
+          "status": { "type": "string", "minLength": 1 },
+          "priority": { "type": "string", "enum": ["P0", "P1", "P2", "P3"] },
+          "client_request_id": { "type": ["string", "null"] },
+          "base_sha": { "type": ["string", "null"], "pattern": "^[0-9a-f]{40}$" },
+          "head_sha": { "type": ["string", "null"], "pattern": "^[0-9a-f]{40}$" }
+        }
+      }
+    },
+    "pending_callbacks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["callback_id", "source_thread_id", "environment_id", "kind", "status"],
+        "properties": {
+          "callback_id": { "type": "string", "minLength": 1 },
+          "source_thread_id": { "type": "string", "minLength": 1 },
+          "environment_id": { "type": "string", "minLength": 1 },
+          "kind": { "type": "string", "minLength": 1 },
+          "status": { "type": "string", "enum": ["pending", "delivered", "expired"] },
+          "registered_at": { "type": "string" },
+          "payload_ref": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "git_worktrees_and_diffs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["project_id", "environment_id", "worktree_path", "branch", "base_sha", "head_sha", "dirty"],
+        "properties": {
+          "project_id": { "type": "string", "minLength": 1 },
+          "environment_id": { "type": "string", "minLength": 1 },
+          "worktree_path": { "type": "string", "minLength": 1 },
+          "branch": { "type": "string", "minLength": 1 },
+          "base_sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+          "head_sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+          "dirty": { "type": "boolean" },
+          "diff_ref": { "type": ["string", "null"] },
+          "verified_sha": { "type": ["string", "null"], "pattern": "^[0-9a-f]{40}$" }
+        }
+      }
+    },
+    "active_temp_artifact_leases": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["lease_id", "owner_thread_id", "environment_id", "path", "purpose"],
+        "properties": {
+          "lease_id": { "type": "string", "minLength": 1 },
+          "owner_thread_id": { "type": "string", "minLength": 1 },
+          "environment_id": { "type": "string", "minLength": 1 },
+          "path": { "type": "string", "minLength": 1 },
+          "purpose": { "type": "string", "minLength": 1 },
+          "acquired_at": { "type": "string" },
+          "expires_at": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "queued_prompts_and_priority_order": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["prompt_id", "priority", "enqueued_at", "summary"],
+        "properties": {
+          "prompt_id": { "type": "string", "minLength": 1 },
+          "priority": { "type": "string", "enum": ["P0", "P1", "P2", "P3"] },
+          "enqueued_at": { "type": "string", "minLength": 1 },
+          "summary": { "type": "string", "minLength": 1 },
+          "target_project_id": { "type": ["string", "null"] },
+          "arrived_during_handoff": { "type": "boolean", "default": false },
+          "routed_to_thread_id": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "settle_gates": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "pending_children", "deferrals", "compounding_signals_count", "parent_auto_settle"],
+      "properties": {
+        "mode": { "type": "string", "enum": ["audit-and-finish", "audit-only"] },
+        "pending_children": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "deferrals": { "type": "array", "items": { "type": "object" } },
+        "compounding_signals_count": { "type": "integer", "minimum": 0 },
+        "parent_auto_settle": { "type": "boolean", "const": false }
+      }
+    },
+    "archived_threads": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["thread_id", "archived_title", "archived_at", "generation", "fallback_read_only"],
+        "properties": {
+          "thread_id": { "type": "string", "minLength": 1 },
+          "archived_title": { "type": "string", "minLength": 1 },
+          "archived_at": { "type": "string", "minLength": 1 },
+          "generation": { "type": "integer", "minimum": 0 },
+          "fallback_read_only": { "type": "boolean", "const": true }
+        }
+      }
+    },
+    "circuit_breaker": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_retries": { "type": "integer", "minimum": 1, "maximum": 2, "default": 2 },
+        "attempt_count": { "type": "integer", "minimum": 0, "default": 0 },
+        "last_error": { "type": ["string", "null"] },
+        "min_cooldown_sec": { "type": "integer", "minimum": 0, "default": 600 },
+        "max_generations_per_hour": { "type": "integer", "minimum": 1, "default": 4 }
+      }
+    },
+    "rollover_history": {
+      "type": "array",
+      "maxItems": 200,
+      "items": { "type": "object" }
+    }
+  }
+}
