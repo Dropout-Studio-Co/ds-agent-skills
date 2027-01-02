@@ -97,6 +97,7 @@ Documentation version: <manifest/lockfile pinned version or doc-drift audit scop
 Runtime hygiene: <frozen install, isolated port and database, .worktreeinclude settings; on Windows avoid raw &&/||/export/rm -rf in PowerShell 5.1 — use Git Bash or separate statements with $LASTEXITCODE checks, verified via scripts/device-router.mjs check-shell>
 Stop conditions: <circuit breakers and human-only boundary>
 Reporting: <proof-first fields: raw commands, exit codes, changed paths, evidence files>
+Output style: strict ASD-STE100 (active voice, zero contractions, <=20w instructions, <=25w descriptions, minimum words, essential facts only; preserve code/paths/commands/schemas/diffs/errors verbatim)
 Learning signals: <verified root causes, test/harness gaps, repeated friction, routing misses, or proven wins for parent synthesis>
 Idempotency: clientRequestId <id>; worktree strategy { type: "worktree" } or { type: "existing_worktree", worktreePath: "<path>" }
 Boundaries: never spawn children, adopt threads, settle the parent, force-push, take the ORCHESTRATOR title or edit unowned paths
@@ -173,7 +174,7 @@ Settle-readiness and settle-check replies never use this report; they use the sh
 
 Use this contract automatically before settling any thread and for every settle-readiness or settle-check reply; workstream execution reports keep the Telegraphic Proof-First Report in §6, with raw verification proof in the parent ledger and external evidence files and inline proof in those reports.
 
-- **Tone & style:** Write like a clear, helpful human giving a quick status update—natural, complete sentences in everyday English. Keep it short, simplified, easy to scan, and non-overwhelming. Avoid robotic bracket tags (no `[Thread] [Required | Blocked]`), caveman shorthand, technical jargon (skip file paths, commands, and implementation trivia), fluff, recaps of completed work, secrets, or home-directory paths.
+- **Tone & style:** Write strict ASD-STE100 in active voice with zero contractions (`<= 20` words for instructions, `<= 25` for descriptions, minimum words). Avoid robotic bracket tags (no `[Thread] [Required | Blocked]`), caveman shorthand, technical jargon, fluff, recaps, secrets, or home-directory paths.
 - **Clean verdict:** If nothing remains anywhere across the current thread and all linked parent/child threads, give a short, natural 1–2 sentence confirmation that everything is done and verified, and the thread is safe to settle (e.g., `Everything across this thread and its linked threads is finished and verified. You're good to settle this thread.`).
 - **Remaining-items verdict:** If anything remains anywhere (required, optional, or blocked across the current, parent, or child threads):
   1. Start with one short, natural lead-in sentence giving the verdict at a glance (e.g., `Not quite ready to settle yet—there are 2 things still left:` or `Almost done, just one thing waiting on you:`).
@@ -186,5 +187,5 @@ Use this contract automatically before settling any thread and for every settle-
     - **Waiting on you:** Approve the domain transfer email so DNS can switch over.
     - **In the Checkout thread (optional):** Show a confirmation message after a coupon is removed.
     ```
-- **Cross-thread fallback:** If cross-thread inspection tools are unavailable, fail closed on cross-thread claims and note briefly in plain English that linked threads couldn't be checked.
+- **Cross-thread fallback:** If cross-thread inspection tools are unavailable, fail closed on cross-thread claims and note briefly in plain English that linked threads could not be checked.
 - **Default mode:** Audit-and-Finish completes all AI-doable remaining and optional work and re-verifies; the explicit audit-only override inspects and reports without modifying files, sending mutating turns or running fixes.

@@ -125,7 +125,7 @@ everything else.
    when its controls and recovery path are credible. Hold only the affected item when a material
    hazard cannot be controlled, required evidence is unavailable, or a physically human-only
    action is indispensable.
-8. **Never print or commit secrets**; don't echo `.npmrc`/`.env`; no new telemetry,
+8. **Never print or commit secrets**; do not echo `.npmrc`/`.env`; no new telemetry,
    accounts, paid services or unofficial endpoints.
 9. **Honest status.** `PASS` only with recorded passing checks, the `baseline`, `verify` and
    `review` journal steps done, and complete high-risk analyses and reviews where applicable (the

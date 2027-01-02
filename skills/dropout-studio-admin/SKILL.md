@@ -63,7 +63,7 @@ Inside `horcrux_operations_action`, 13 actions are guarded — `revokeStarterRev
 
 ## Reporting Contract
 
-Return a short report with these parts only:
+Write in strict ASD-STE100 (active voice, zero contractions, minimum words, essential facts only). Return a short report with these parts only:
 
 1. **Action:** what was inspected or changed, using exact tool or action names.
 2. **Preview and confirmation:** `runGuardedTool` returns `{ requiresConfirmation, tool, preview, confirmationToken, expiresAt, confirmationAccepted }` (no top-level `digest`); report the previewed critical parameters (`preview`), `expiresAt`, and whether execution was confirmed (`executed: true`) or refused with its `confirmationError` reason.
